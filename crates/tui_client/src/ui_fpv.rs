@@ -2,62 +2,40 @@
 //! timeline bar, and branching action menu rendering.
 
 use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSector, FovVisibility};
-use game_core::state::{Enemy, EnemyState};
 use game_core::timeline::PlayerCommand;
 use game_core::SimulationWorld;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+
+use crate::i18n::I18n;
 
 pub fn render_fpv(
     frame: &mut Frame,
     world: &SimulationWorld,
     commands: &[PlayerCommand],
     selected_idx: usize,
+    i18n: &I18n,
 ) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
+    let s = i18n.s();
+    let root_chunks = Layout::default()
+        .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Min(10),   // 1. 1st-Person FOV + Blind-spot Radar
-            Constraint::Length(4), // 2. Timeline Bar
-            Constraint::Length(10), // 3. Action Menu
+            Constraint::Percentage(38), // Left: Tall scrollable Action Menu
+            Constraint::Percentage(62), // Right: 1st-Person FOV + Timeline Bar
         ])
         .split(frame.area());
 
-    // 1. First-person FOV & blind-spot audio radar
-    let fpv_lines = build_fpv_summary(world);
-    let fpv_widget = Paragraph::new(fpv_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" 1인칭 시야뷰 (±55° FOV) & 사각 청각 레이더 "),
-    );
-    frame.render_widget(fpv_widget, chunks[0]);
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(8),    // 1st-Person FOV + Blind-spot Radar
+            Constraint::Length(5), // Timeline Bar
+        ])
+        .split(root_chunks[1]);
 
-    // 2. Timeline bar
-    let escape_tag = if world.is_escape_unlocked() {
-        " [ESCAPE UNLOCKED!]"
-    } else {
-        ""
-    };
-    let timeline_text = format!(
-        "Tick: {} ({:.1}s) | HP: {}/{} | Look: {:.0}° | State: {:?}{}",
-        world.tick,
-        world.tick as f32 / 10.0,
-        world.player.hp,
-        world.player.max_hp,
-        world.player.look_angle_deg,
-        world.player.state,
-        escape_tag
-    );
-    let timeline_widget = Paragraph::new(timeline_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" 타임라인 바 "),
-    );
-    frame.render_widget(timeline_widget, chunks[1]);
-
-    // 3. Branching action menu
+    // Left: Scrollable Action Menu
     let items: Vec<ListItem> = commands
         .iter()
         .enumerate()
@@ -70,25 +48,70 @@ pub fn render_fpv(
             } else {
                 Style::default()
             };
-            ListItem::new(format!("{prefix}{cmd:?}")).style(style)
+            ListItem::new(format!("{prefix}{}", i18n.fmt_command(cmd))).style(style)
         })
         .collect();
 
-    let menu = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" 선택지 메뉴 (↑/↓ 이동, Enter 실행, q 종료) "),
-    );
-    frame.render_widget(menu, chunks[2]);
+    let menu_title = if commands.is_empty() {
+        s.menu_title.clone()
+    } else {
+        format!("{} [{}/{}] ", s.menu_title.trim_end(), selected_idx + 1, commands.len())
+    };
+
+    let menu = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(menu_title))
+        .highlight_symbol("");
+
+    let mut list_state = ListState::default();
+    if !commands.is_empty() {
+        list_state.select(Some(selected_idx.min(commands.len() - 1)));
+    }
+    frame.render_stateful_widget(menu, root_chunks[0], &mut list_state);
+
+    // Right Top: First-person FOV & blind-spot audio radar
+    let fpv_lines = build_fpv_summary(world, i18n);
+    let fpv_widget = Paragraph::new(fpv_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(s.fpv_title.as_str()),
+        );
+    frame.render_widget(fpv_widget, right_chunks[0]);
+
+    // Right Bottom: Timeline bar
+    let escape_tag = if world.is_escape_unlocked() {
+        s.escape_unlocked.as_str()
+    } else {
+        ""
+    };
+    let timeline_text = s
+        .timeline_bar
+        .replace("{tick}", &world.tick.to_string())
+        .replace("{sec}", &format!("{:.1}", world.tick as f32 / 10.0))
+        .replace("{hp}", &world.player.hp.to_string())
+        .replace("{max_hp}", &world.player.max_hp.to_string())
+        .replace("{look}", &format!("{:.0}", world.player.look_angle_deg))
+        .replace("{state}", &i18n.fmt_player_state(&world.player.state))
+        .replace("{escape}", escape_tag);
+    let timeline_widget = Paragraph::new(timeline_text)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(s.timeline_title.as_str()),
+        );
+    frame.render_widget(timeline_widget, right_chunks[1]);
 }
 
-fn build_fpv_summary(world: &SimulationWorld) -> String {
+fn build_fpv_summary(world: &SimulationWorld, i18n: &I18n) -> String {
+    let s = i18n.s();
     let mut lines = Vec::new();
     let mut left_cues = 0;
     let mut right_cues = 0;
     let mut rear_cues = 0;
 
-    lines.push("[IN_FOV 적 상태]".to_string());
+    lines.push(s.in_fov_header.clone());
     for enemy in &world.enemies {
         if !enemy.is_active() {
             continue;
@@ -104,14 +127,17 @@ fn build_fpv_summary(world: &SimulationWorld) -> String {
                     " "
                 };
                 lines.push(format!(
-                    " {target_mark}#{} {} ({:?}) | dist: {:.1}m | bearing: {:+.0}° | HP: {} | {}",
+                    " {target_mark}#{} {} ({}) | {}: {:.1}m | {}: {:+.0}° | {}: {} | {}",
                     enemy.id,
                     enemy.name,
-                    enemy.role,
+                    i18n.fmt_role(enemy.role),
+                    s.dist_label,
                     dist,
+                    s.bearing_label,
                     bearing,
+                    s.hp_label,
                     enemy.hp,
-                    format_enemy_gauge(enemy)
+                    i18n.fmt_enemy_state(&enemy.state)
                 ));
             }
             FovVisibility::OutOfFov => {
@@ -125,27 +151,16 @@ fn build_fpv_summary(world: &SimulationWorld) -> String {
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "[OUT_OF_FOV 청각 레이더]  좌측(L): {}  |  후방(REAR): {}  |  우측(R): {}",
-        left_cues, rear_cues, right_cues
-    ));
+    lines.push(
+        s.blind_radar_line
+            .replace("{left}", &left_cues.to_string())
+            .replace("{rear}", &rear_cues.to_string())
+            .replace("{right}", &right_cues.to_string()),
+    );
 
     if !world.pending_cues.is_empty() {
-        lines.push(format!("[최근 사각 단서] {:?}", world.pending_cues));
+        lines.push(format!("{} {:?}", s.recent_cues_prefix, world.pending_cues));
     }
 
     lines.join("\n")
-}
-
-fn format_enemy_gauge(enemy: &Enemy) -> String {
-    match enemy.state {
-        EnemyState::Stalk => "STALK".to_string(),
-        EnemyState::Advance { remaining_ticks } => format!("ADVANCE ({remaining_ticks}t)"),
-        EnemyState::Telegraph { remaining_ticks } => format!("!TELEGRAPH ({remaining_ticks}t)!"),
-        EnemyState::Strike { remaining_ticks } => format!("!!STRIKE ({remaining_ticks}t)!!"),
-        EnemyState::Recover { remaining_ticks } => format!("RECOVER ({remaining_ticks}t)"),
-        EnemyState::Stagger { remaining_ticks } => format!("STAGGER ({remaining_ticks}t)"),
-        EnemyState::Blocked => "BLOCKED (Body Block)".to_string(),
-        EnemyState::Neutralized => "NEUTRALIZED".to_string(),
-    }
 }

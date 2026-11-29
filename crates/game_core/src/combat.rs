@@ -1,10 +1,25 @@
 //! Temporary deterministic combat resolution rules, strike specs, and win/loss evaluation.
 
 use crate::fov::{classify_fov, FovVisibility};
-use crate::state::{Enemy, EnemyState, Player, PlayerState, StrikeZone};
+use crate::state::{Enemy, EnemyState, Player, PlayerState, StrikeZone, Vec2};
+
+/// Minimum physical separation (meters) so entities never overlap at `0.0m`.
+pub const MIN_COMBAT_DISTANCE_M: f32 = 0.35;
+
+/// Close-quarters engagement threshold (meters): enemies within `1.0m` must attack or defend.
+pub const CLOSE_COMBAT_RANGE_M: f32 = 1.0;
+
+/// Grapple / clinch threshold (meters): within `0.5m`, grappling is available alongside strike/guard.
+pub const GRAPPLE_RANGE_M: f32 = 0.5;
 
 /// Maximum melee strike distance in meters.
 pub const MELEE_RANGE_M: f32 = 1.5;
+
+/// Grapple frame data and impact specs.
+pub const GRAPPLE_WINDUP_TICKS: u64 = 4;
+pub const GRAPPLE_RECOVERY_TICKS: u64 = 5;
+pub const GRAPPLE_DAMAGE: i32 = 15;
+pub const GRAPPLE_STAGGER_TICKS: u64 = 24;
 
 /// Simultaneous incapacitation duration required to unlock `ESCAPE` (2.0s at 10 ticks/s).
 pub const ESCAPE_TICKS: u64 = 20;
@@ -105,7 +120,10 @@ pub fn resolve_player_strike(
                 stagger_ticks: counter_stagger,
             }
         }
-        EnemyState::Stalk | EnemyState::Advance { .. } | EnemyState::Blocked => {
+        EnemyState::Stalk
+        | EnemyState::Advance { .. }
+        | EnemyState::Guard { .. }
+        | EnemyState::Blocked => {
             if after_feint {
                 apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks);
                 StrikeResolution::Hit {
@@ -125,7 +143,7 @@ pub fn resolve_player_strike(
                 }
             }
         }
-        EnemyState::Strike { .. } => {
+        EnemyState::Strike { .. } | EnemyState::Grapple { .. } => {
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks);
             StrikeResolution::Hit {
                 damage: spec.damage,
@@ -146,6 +164,45 @@ fn apply_damage_and_stagger(enemy: &mut Enemy, damage: i32, stagger_ticks: u64) 
         enemy.state = EnemyState::Stagger {
             remaining_ticks: existing.max(stagger_ticks),
         };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrappleResolution {
+    Clinched { damage: i32, stagger_ticks: u64 },
+    OutOfRange,
+}
+
+/// Resolves a close-quarters grapple (`<= 0.5m`), bypassing enemy guard stances.
+pub fn resolve_player_grapple(player: &Player, enemy: &mut Enemy) -> GrappleResolution {
+    if !enemy.is_active() || player.pos.distance(enemy.pos) > GRAPPLE_RANGE_M {
+        return GrappleResolution::OutOfRange;
+    }
+
+    apply_damage_and_stagger(enemy, GRAPPLE_DAMAGE, GRAPPLE_STAGGER_TICKS);
+    GrappleResolution::Clinched {
+        damage: GRAPPLE_DAMAGE,
+        stagger_ticks: GRAPPLE_STAGGER_TICKS,
+    }
+}
+
+/// Enforces `MIN_COMBAT_DISTANCE_M` between the player and every active enemy so `0.0m` overlap never occurs.
+pub fn enforce_min_separation(player_pos: Vec2, enemies: &mut [Enemy]) {
+    for enemy in enemies {
+        if !enemy.is_active() {
+            continue;
+        }
+        let dx = enemy.pos.x - player_pos.x;
+        let dy = enemy.pos.y - player_pos.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < MIN_COMBAT_DISTANCE_M {
+            if dist <= f32::EPSILON {
+                enemy.pos = Vec2::new(player_pos.x + MIN_COMBAT_DISTANCE_M, player_pos.y);
+            } else {
+                let scale = MIN_COMBAT_DISTANCE_M / dist;
+                enemy.pos = Vec2::new(player_pos.x + dx * scale, player_pos.y + dy * scale);
+            }
+        }
     }
 }
 

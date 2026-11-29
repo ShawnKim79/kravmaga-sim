@@ -10,7 +10,7 @@ pub mod replay;
 pub mod state;
 pub mod timeline;
 
-use combat::{can_escape, evaluate_outcome, GameOutcome};
+use combat::{can_escape, enforce_min_separation, evaluate_outcome, GameOutcome};
 use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
 use replay::ReplayBuffer;
 use state::{Enemy, EnemyRole, EnemyState, Player, PlayerState, Tick, Vec2};
@@ -32,7 +32,8 @@ pub struct SimulationWorld {
 
 impl SimulationWorld {
     /// Creates a new scenario with the given player and enemy initial states.
-    pub fn new(player: Player, enemies: Vec<Enemy>) -> Self {
+    pub fn new(player: Player, mut enemies: Vec<Enemy>) -> Self {
+        enforce_min_separation(player.pos, &mut enemies);
         let mut world = Self {
             tick: 0,
             player,

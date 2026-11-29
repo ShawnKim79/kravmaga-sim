@@ -43,6 +43,16 @@ impl Vec2 {
             y: self.y + (target.y - self.y) * ratio,
         }
     }
+
+    /// Moves `self` toward `target` by up to `step` meters without getting closer than `min_dist`.
+    pub fn move_toward_min_dist(self, target: Self, step: f32, min_dist: f32) -> Self {
+        let dist = self.distance(target);
+        if dist <= min_dist {
+            return self;
+        }
+        let allowed_step = step.min(dist - min_dist);
+        self.move_toward(target, allowed_step)
+    }
 }
 
 /// Relative direction for head turns, slips, and audio sectors.
@@ -115,6 +125,11 @@ pub enum OffenseState {
         target_id: EntityId,
         remaining_ticks: u64,
     },
+    /// Close-quarters grapple/clinch available within `<= 0.5m`.
+    Grapple {
+        target_id: EntityId,
+        remaining_ticks: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,9 +188,13 @@ pub enum EnemyRole {
 pub enum EnemyState {
     Stalk,
     Advance { remaining_ticks: u64 },
+    /// Defensive guard stance (adopted within 1.0m).
+    Guard { remaining_ticks: u64 },
     /// Wind-up before strike; emits audio cue if `OUT_OF_FOV`.
     Telegraph { remaining_ticks: u64 },
     Strike { remaining_ticks: u64 },
+    /// Close-quarters grapple attempt (within 0.5m).
+    Grapple { remaining_ticks: u64 },
     Recover { remaining_ticks: u64 },
     Stagger { remaining_ticks: u64 },
     /// Occluded behind another enemy (Body Block rule).

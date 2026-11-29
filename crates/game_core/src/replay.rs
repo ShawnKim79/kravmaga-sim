@@ -88,8 +88,10 @@ fn format_enemy_state(state: &EnemyState) -> String {
     match state {
         EnemyState::Stalk => "STALK".to_string(),
         EnemyState::Advance { .. } => "ADVANCE".to_string(),
+        EnemyState::Guard { .. } => "GUARD".to_string(),
         EnemyState::Telegraph { .. } => "TELEGRAPH".to_string(),
         EnemyState::Strike { .. } => "STRIKE".to_string(),
+        EnemyState::Grapple { .. } => "GRAPPLE".to_string(),
         EnemyState::Recover { .. } => "RECOVER".to_string(),
         EnemyState::Stagger { .. } => "STAGGER".to_string(),
         EnemyState::Blocked => "BLOCKED".to_string(),

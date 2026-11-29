@@ -1,8 +1,10 @@
 //! Console TUI prototype entry point (`ratatui` + `crossterm`).
 
+mod i18n;
 mod ui_fpv;
 mod ui_replay;
 
+use std::env;
 use std::io;
 use std::time::Duration;
 
@@ -13,17 +15,21 @@ use crossterm::terminal::{
 };
 use game_core::combat::GameOutcome;
 use game_core::SimulationWorld;
+use i18n::{I18n, Locale};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 fn main() -> io::Result<()> {
+    let initial_locale = parse_cli_locale().unwrap_or(Locale::Ko);
+    let mut i18n = I18n::load(initial_locale);
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run_app(&mut terminal);
+    let res = run_app(&mut terminal, &mut i18n);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -32,7 +38,24 @@ fn main() -> io::Result<()> {
     res
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+fn parse_cli_locale() -> Option<Locale> {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            if let Some(val) = args.next() {
+                return Locale::from_arg(&val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            return Locale::from_arg(val);
+        }
+    }
+    None
+}
+
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    i18n: &mut I18n,
+) -> io::Result<()> {
     let mut world = SimulationWorld::default_1v3_scenario();
     let mut selected_idx: usize = 0;
     let mut replay_cursor: usize = 0;
@@ -45,9 +68,9 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
 
         terminal.draw(|frame| {
             if world.outcome == GameOutcome::Ongoing {
-                ui_fpv::render_fpv(frame, &world, &commands, selected_idx);
+                ui_fpv::render_fpv(frame, &world, &commands, selected_idx, i18n);
             } else {
-                ui_replay::render_replay(frame, &world, replay_cursor);
+                ui_replay::render_replay(frame, &world, replay_cursor, i18n);
             }
         })?;
 
@@ -61,8 +84,16 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
                     break;
                 }
 
+                if matches!(key.code, KeyCode::Char('L') | KeyCode::Tab) {
+                    i18n.toggle();
+                    continue;
+                }
+
                 if world.outcome == GameOutcome::Ongoing {
                     match key.code {
+                        KeyCode::Char('l') => {
+                            i18n.toggle();
+                        }
                         KeyCode::Up | KeyCode::Char('k') => {
                             selected_idx = selected_idx.saturating_sub(1);
                         }

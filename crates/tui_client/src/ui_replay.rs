@@ -5,43 +5,56 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-pub fn render_replay(frame: &mut Frame, world: &SimulationWorld, cursor: usize) {
+use crate::i18n::I18n;
+
+pub fn render_replay(frame: &mut Frame, world: &SimulationWorld, cursor: usize, i18n: &I18n) {
+    let s = i18n.s();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(10)])
         .split(frame.area());
 
     let total = world.replay.frames().len();
-    let header_text = format!(
-        "전투 종료: {:?} | 리플레이 프레임 {}/{} (←/→ 이동, r 재시작, q 종료)",
-        world.outcome,
-        cursor + 1,
-        total
+    let header_text = s
+        .replay_header
+        .replace("{outcome}", i18n.fmt_outcome(world.outcome))
+        .replace("{cur}", &(cursor + 1).to_string())
+        .replace("{total}", &total.to_string());
+    let header = Paragraph::new(header_text).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(s.replay_title.as_str()),
     );
-    let header = Paragraph::new(header_text)
-        .block(Block::default().borders(Borders::ALL).title(" 결과 및 리플레이 "));
     frame.render_widget(header, chunks[0]);
 
     let body_text = if let Some(f) = world.replay.frames().get(cursor) {
-        let mut lines = vec![format!(
-            "Tick {} | Player pos=({:.2}, {:.2}) look={:.0}° state={}",
-            f.tick, f.player_pos.x, f.player_pos.y, f.look_angle_deg, f.player_state_label
-        )];
+        let mut lines = vec![s
+            .replay_player_line
+            .replace("{tick}", &f.tick.to_string())
+            .replace("{x}", &format!("{:.2}", f.player_pos.x))
+            .replace("{y}", &format!("{:.2}", f.player_pos.y))
+            .replace("{look}", &format!("{:.0}", f.look_angle_deg))
+            .replace("{state}", &f.player_state_label)];
         for e in &f.enemies {
-            lines.push(format!(
-                "  Enemy #{} ({:?}) pos=({:.2}, {:.2}) HP={} state={}",
-                e.id, e.role, e.pos.x, e.pos.y, e.hp, e.state_label
-            ));
+            lines.push(
+                s.replay_enemy_line
+                    .replace("{id}", &e.id.to_string())
+                    .replace("{role}", i18n.fmt_role(e.role))
+                    .replace("{x}", &format!("{:.2}", e.pos.x))
+                    .replace("{y}", &format!("{:.2}", e.pos.y))
+                    .replace("{hp}", &e.hp.to_string())
+                    .replace("{state}", &e.state_label),
+            );
         }
         lines.join("\n")
     } else {
-        "리플레이 프레임이 없습니다.".to_string()
+        s.replay_empty.clone()
     };
 
     let body = Paragraph::new(body_text).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" 탑다운 리플레이 스냅샷 "),
+            .title(s.replay_body_title.as_str()),
     );
     frame.render_widget(body, chunks[1]);
 }
