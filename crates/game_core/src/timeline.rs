@@ -1,12 +1,15 @@
 //! Active-Pause tick loop, 4 Decision Point triggers, and player command dispatch.
 
 use crate::combat::{
-    can_escape, can_guard_attack, enforce_min_separation, resolve_player_grapple,
-    resolve_player_strike, GameOutcome, StrikeResolution, CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M,
-    GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS,
-    MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
+    can_escape, can_guard_attack, enforce_min_separation, GameOutcome, StrikeResolution,
+    CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS,
+    GUARDED_STRIKE_RECOVERY_TICKS, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M,
+    PARRY_SLIP_ENEMY_STAGGER_TICKS,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
+use crate::log::{
+    enemy_state_label, player_state_label, CombatEvent, EnemyAttackKind, EnemyAttackOutcome,
+};
 use crate::state::{
     DefenseState, Direction, EnemyRole, EnemyState, EngagingState, EntityId, OffenseState,
     PlayerState, StrikeZone, Tick, Vec2,
@@ -54,6 +57,18 @@ pub enum PlayerCommand {
 
 /// Lists valid commands for the current player state.
 pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
+    if world.player.hp <= 0 {
+        return Vec::new();
+    }
+    if let PlayerState::Stagger {
+        blind_hits_taken, ..
+    } = world.player.state
+    {
+        if blind_hits_taken >= 2 {
+            return Vec::new();
+        }
+    }
+
     let mut cmds = Vec::new();
 
     if can_escape(&world.player, &world.enemies) {
@@ -143,9 +158,15 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
     cmds
 }
 
-/// Applies a player command to transition the HFSM.
+/// Applies a player command to transition the HFSM and records structured combat logs.
 pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
-    match cmd {
+    world.audit_anomalies();
+
+    let available_command_count = available_commands(world).len();
+    let prev_player_state = player_state_label(&world.player.state);
+    let prev_outcome = world.outcome;
+
+    match cmd.clone() {
         PlayerCommand::Continue => {}
         PlayerCommand::Wait { ticks } => {
             world.player.state = PlayerState::Recovery {
@@ -172,18 +193,20 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
         PlayerCommand::Strike { target_id, zone } => {
             let after_feint = world.player.feint_primed;
             world.player.feint_primed = false;
-            world.player.state = PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
-                target_id,
-                zone,
-                remaining_ticks: zone.spec().windup_ticks,
-                after_feint,
-            }));
+            world.player.state =
+                PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
+                    target_id,
+                    zone,
+                    remaining_ticks: zone.spec().windup_ticks,
+                    after_feint,
+                }));
         }
         PlayerCommand::Feint { target_id } => {
-            world.player.state = PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint {
-                target_id,
-                remaining_ticks: 3,
-            }));
+            world.player.state =
+                PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint {
+                    target_id,
+                    remaining_ticks: 3,
+                }));
         }
         PlayerCommand::Grapple { target_id } => {
             world.player.state =
@@ -228,6 +251,7 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
             let rad = world.player.look_angle_deg.to_radians();
             world.player.pos.x -= rad.cos() * 1.0;
             world.player.pos.y -= rad.sin() * 1.0;
+            enforce_min_separation(world.player.pos, &mut world.enemies);
             world.player.state = PlayerState::Observe;
         }
         PlayerCommand::Escape => {
@@ -236,6 +260,30 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
             }
         }
     }
+
+    let next_player_state = player_state_label(&world.player.state);
+    world.push_log(CombatEvent::CommandApplied {
+        command: cmd,
+        prev_player_state: prev_player_state.to_string(),
+        next_player_state: next_player_state.to_string(),
+        available_command_count,
+    });
+
+    if prev_player_state != next_player_state {
+        world.push_log(CombatEvent::PlayerStateChanged {
+            from: prev_player_state.to_string(),
+            to: next_player_state.to_string(),
+        });
+    }
+
+    if prev_outcome != world.outcome {
+        world.push_log(CombatEvent::OutcomeChanged {
+            from: prev_outcome,
+            to: world.outcome,
+        });
+    }
+
+    world.audit_anomalies();
 }
 
 /// Advances player and enemy timers by 1 tick and returns any triggered Decision Point.
@@ -243,6 +291,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     let mut pause_reason: Option<DecisionPoint> = None;
 
     // 1. Advance player state timers
+    let prev_player_label = player_state_label(&world.player.state);
     let next_player_state = match world.player.state.clone() {
         PlayerState::TurnHead {
             dir,
@@ -299,6 +348,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     0.35,
                     MIN_COMBAT_DISTANCE_M,
                 );
+                enforce_min_separation(world.player.pos, &mut world.enemies);
             }
             if remaining_ticks <= 1 {
                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
@@ -333,12 +383,10 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         })) => {
             if remaining_ticks <= 1 {
                 let mut recovery = zone.spec().recovery_ticks;
-                if let Some(enemy) = world.enemies.iter_mut().find(|e| e.id == target_id) {
-                    if let StrikeResolution::Guarded { .. } =
-                        resolve_player_strike(&world.player, enemy, zone, after_feint)
-                    {
-                        recovery = GUARDED_STRIKE_RECOVERY_TICKS;
-                    }
+                if let StrikeResolution::Guarded { .. } =
+                    world.resolve_player_strike(target_id, zone, after_feint)
+                {
+                    recovery = GUARDED_STRIKE_RECOVERY_TICKS;
                 }
                 PlayerState::Recovery {
                     remaining_ticks: recovery,
@@ -357,9 +405,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             remaining_ticks,
         })) => {
             if remaining_ticks <= 1 {
-                if let Some(enemy) = world.enemies.iter_mut().find(|e| e.id == target_id) {
-                    resolve_player_grapple(&world.player, enemy);
-                }
+                world.resolve_player_grapple(target_id);
                 PlayerState::Recovery {
                     remaining_ticks: GRAPPLE_RECOVERY_TICKS,
                 }
@@ -400,6 +446,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     world.player.pos.x + side_angle.cos() * PARRY_SLIP_DISTANCE_M,
                     world.player.pos.y + side_angle.sin() * PARRY_SLIP_DISTANCE_M,
                 );
+                enforce_min_separation(world.player.pos, &mut world.enemies);
                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
                 PlayerState::Observe
             } else {
@@ -412,26 +459,41 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         other => other,
     };
     world.player.state = next_player_state;
+    let next_player_label = player_state_label(&world.player.state);
+    if next_player_label != prev_player_label {
+        world.push_log(CombatEvent::PlayerStateChanged {
+            from: prev_player_label.to_string(),
+            to: next_player_label.to_string(),
+        });
+    }
 
     // 2. Advance enemy AI timers & check threat / blind-spot / intercept triggers
     let player_pos = world.player.pos;
     let look_angle = world.player.look_angle_deg;
     let current_tick = world.tick;
 
-    for enemy in &mut world.enemies {
-        if !enemy.is_active() {
+    for idx in 0..world.enemies.len() {
+        if !world.enemies[idx].is_active() {
             continue;
         }
 
-        let vis = classify_fov(player_pos, look_angle, enemy.pos);
-        if vis == FovVisibility::InFov {
-            enemy.last_seen_pos = Some(enemy.pos);
-        }
-        let dist = enemy.pos.distance(player_pos);
+        let enemy_id = world.enemies[idx].id;
+        let enemy_role = world.enemies[idx].role;
+        let prev_enemy_label = enemy_state_label(&world.enemies[idx].state);
+        let prev_player_label_in_loop = player_state_label(&world.player.state);
+        let player_hp_before = world.player.hp;
 
-        match enemy.state.clone() {
+        let vis = classify_fov(player_pos, look_angle, world.enemies[idx].pos);
+        if vis == FovVisibility::InFov {
+            world.enemies[idx].last_seen_pos = Some(world.enemies[idx].pos);
+        }
+        let dist = world.enemies[idx].pos.distance(player_pos);
+
+        let mut enemy_attack_log: Option<(EnemyAttackKind, f32, EnemyAttackOutcome)> = None;
+
+        match world.enemies[idx].state.clone() {
             EnemyState::Stagger { remaining_ticks } => {
-                enemy.state = if remaining_ticks <= 1 {
+                world.enemies[idx].state = if remaining_ticks <= 1 {
                     EnemyState::Stalk
                 } else {
                     EnemyState::Stagger {
@@ -440,7 +502,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 };
             }
             EnemyState::Recover { remaining_ticks } => {
-                enemy.state = if remaining_ticks <= 1 {
+                world.enemies[idx].state = if remaining_ticks <= 1 {
                     EnemyState::Stalk
                 } else {
                     EnemyState::Recover {
@@ -449,7 +511,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 };
             }
             EnemyState::Guard { remaining_ticks } => {
-                enemy.state = if remaining_ticks <= 1 {
+                world.enemies[idx].state = if remaining_ticks <= 1 {
                     EnemyState::Stalk
                 } else {
                     EnemyState::Guard {
@@ -459,55 +521,53 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             }
             EnemyState::Stalk => {
                 if dist <= CLOSE_COMBAT_RANGE_M {
-                    let next_state = choose_close_combat_state(enemy.id, current_tick, dist);
+                    let next_state = choose_close_combat_state(enemy_id, current_tick, dist);
                     let is_attack_windup = matches!(
                         next_state,
                         EnemyState::Telegraph { .. } | EnemyState::Grapple { .. }
                     );
-                    enemy.state = next_state;
+                    world.enemies[idx].state = next_state;
                     if is_attack_windup {
                         if vis == FovVisibility::InFov {
                             if pause_reason.is_none() {
-                                pause_reason =
-                                    Some(DecisionPoint::InFovThreatStarted { enemy_id: enemy.id });
+                                pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
                             }
                         } else {
-                            let sector = audio_sector(player_pos, look_angle, enemy.pos);
+                            let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
                             world.pending_cues.push(BlindSpotCue::TelegraphAudio {
-                                enemy_id: enemy.id,
+                                enemy_id,
                                 sector,
                             });
                             if pause_reason.is_none() {
-                                pause_reason =
-                                    Some(DecisionPoint::BlindSpotAudioCue { enemy_id: enemy.id });
+                                pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
                             }
                         }
                     }
-                } else if enemy.role == EnemyRole::Engager && dist > 1.4 {
-                    enemy.state = EnemyState::Advance { remaining_ticks: 4 };
+                } else if enemy_role == EnemyRole::Engager && dist > 1.4 {
+                    world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
                     if vis == FovVisibility::InFov && pause_reason.is_none() {
-                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id: enemy.id });
+                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
                     }
-                } else if enemy.role == EnemyRole::Engager && dist <= 1.5 {
-                    enemy.state = EnemyState::Telegraph { remaining_ticks: 5 };
+                } else if enemy_role == EnemyRole::Engager && dist <= 1.5 {
+                    world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
                     if vis == FovVisibility::InFov {
-                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id: enemy.id });
+                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
                     } else {
-                        let sector = audio_sector(player_pos, look_angle, enemy.pos);
+                        let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
                         world.pending_cues.push(BlindSpotCue::TelegraphAudio {
-                            enemy_id: enemy.id,
+                            enemy_id,
                             sector,
                         });
-                        pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id: enemy.id });
+                        pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
                     }
-                } else if enemy.role == EnemyRole::Flanker {
-                    enemy.pos = enemy
+                } else if enemy_role == EnemyRole::Flanker {
+                    world.enemies[idx].pos = world.enemies[idx]
                         .pos
                         .move_toward_min_dist(player_pos, 0.18, MIN_COMBAT_DISTANCE_M);
                     if vis == FovVisibility::OutOfFov && dist <= 2.2 {
-                        let sector = audio_sector(player_pos, look_angle, enemy.pos);
+                        let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
                         world.pending_cues.push(BlindSpotCue::Footstep {
-                            enemy_id: enemy.id,
+                            enemy_id,
                             sector,
                             approaching_fast: true,
                         });
@@ -518,25 +578,26 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         ) {
                             world.player.state =
                                 PlayerState::Engaging(EngagingState::InterceptReact {
-                                    intruder_id: enemy.id,
+                                    intruder_id: enemy_id,
                                     interrupted_target: world.player.target_id,
                                 });
                             pause_reason = Some(DecisionPoint::ThirdPartyIntercept {
-                                intruder_id: enemy.id,
+                                intruder_id: enemy_id,
                             });
                         }
                     }
                 }
             }
             EnemyState::Advance { remaining_ticks } => {
-                enemy.pos = enemy
+                world.enemies[idx].pos = world.enemies[idx]
                     .pos
                     .move_toward_min_dist(player_pos, 0.25, MIN_COMBAT_DISTANCE_M);
-                let new_dist = enemy.pos.distance(player_pos);
+                let new_dist = world.enemies[idx].pos.distance(player_pos);
                 if new_dist <= CLOSE_COMBAT_RANGE_M {
-                    enemy.state = choose_close_combat_state(enemy.id, current_tick, new_dist);
+                    world.enemies[idx].state =
+                        choose_close_combat_state(enemy_id, current_tick, new_dist);
                 } else {
-                    enemy.state = if remaining_ticks <= 1 {
+                    world.enemies[idx].state = if remaining_ticks <= 1 {
                         EnemyState::Telegraph { remaining_ticks: 5 }
                     } else {
                         EnemyState::Advance {
@@ -546,7 +607,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 }
             }
             EnemyState::Telegraph { remaining_ticks } => {
-                enemy.state = if remaining_ticks <= 1 {
+                world.enemies[idx].state = if remaining_ticks <= 1 {
                     EnemyState::Strike { remaining_ticks: 1 }
                 } else {
                     EnemyState::Telegraph {
@@ -555,74 +616,160 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 };
             }
             EnemyState::Strike { .. } => {
-                let in_range = enemy.pos.distance(player_pos) <= 1.6;
+                let strike_dist = world.enemies[idx].pos.distance(player_pos);
+                let in_range = strike_dist <= 1.6;
                 if in_range {
-                    match &world.player.state {
+                    let guarded = matches!(
+                        world.player.state,
+                        PlayerState::Engaging(EngagingState::Defense(
+                            DefenseState::GuardCounter { .. }
+                        ))
+                    ) && can_guard_attack(&world.player, &world.enemies[idx]);
+
+                    if matches!(
+                        world.player.state,
                         PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
                             ..
-                        })) => {
-                            enemy.state = EnemyState::Stagger {
-                                remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                            };
-                            continue;
-                        }
-                        PlayerState::Engaging(EngagingState::Defense(
-                            DefenseState::GuardCounter { .. },
-                        )) if can_guard_attack(&world.player, enemy) => {
-                            enemy.state = EnemyState::Recover { remaining_ticks: 6 };
-                            continue;
-                        }
-                        _ => {
-                            world.player.hp = (world.player.hp - 18).max(0);
-                            let prev_blind = match world.player.state {
-                                PlayerState::Stagger {
-                                    blind_hits_taken, ..
-                                } => blind_hits_taken,
-                                _ => 0,
-                            };
-                            let added_blind = u32::from(vis == FovVisibility::OutOfFov);
-                            world.player.state = PlayerState::Stagger {
-                                remaining_ticks: 5,
-                                blind_hits_taken: prev_blind + added_blind,
-                            };
-                        }
-                    }
-                }
-                enemy.state = EnemyState::Recover { remaining_ticks: 6 };
-            }
-            EnemyState::Grapple { remaining_ticks } => {
-                if remaining_ticks <= 1 {
-                    if dist <= GRAPPLE_RANGE_M + 0.15 {
-                        if matches!(
-                            world.player.state,
-                            PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip { .. }))
-                        ) {
-                            enemy.state = EnemyState::Stagger {
-                                remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                            };
-                            continue;
-                        }
-                        world.player.hp = (world.player.hp - 12).max(0);
+                        }))
+                    ) {
+                        world.enemies[idx].state = EnemyState::Stagger {
+                            remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                        };
+                        enemy_attack_log = Some((
+                            EnemyAttackKind::Strike,
+                            strike_dist,
+                            EnemyAttackOutcome::SlippedByPlayer {
+                                enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                            },
+                        ));
+                    } else if guarded {
+                        world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 6 };
+                        enemy_attack_log = Some((
+                            EnemyAttackKind::Strike,
+                            strike_dist,
+                            EnemyAttackOutcome::GuardedByPlayer,
+                        ));
+                    } else {
+                        world.player.hp = (world.player.hp - 18).max(0);
                         let prev_blind = match world.player.state {
                             PlayerState::Stagger {
                                 blind_hits_taken, ..
                             } => blind_hits_taken,
                             _ => 0,
                         };
-                        let added_blind = u32::from(vis == FovVisibility::OutOfFov);
+                        let blind_spot = vis == FovVisibility::OutOfFov;
+                        let added_blind = u32::from(blind_spot);
                         world.player.state = PlayerState::Stagger {
-                            remaining_ticks: 6,
+                            remaining_ticks: 5,
                             blind_hits_taken: prev_blind + added_blind,
                         };
+                        world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 6 };
+                        enemy_attack_log = Some((
+                            EnemyAttackKind::Strike,
+                            strike_dist,
+                            EnemyAttackOutcome::HitPlayer {
+                                damage: 18,
+                                blind_spot,
+                            },
+                        ));
                     }
-                    enemy.state = EnemyState::Recover { remaining_ticks: 6 };
                 } else {
-                    enemy.state = EnemyState::Grapple {
+                    world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 6 };
+                    enemy_attack_log = Some((
+                        EnemyAttackKind::Strike,
+                        strike_dist,
+                        EnemyAttackOutcome::MissedOutOfRange,
+                    ));
+                }
+            }
+            EnemyState::Grapple { remaining_ticks } => {
+                if remaining_ticks <= 1 {
+                    if dist <= GRAPPLE_RANGE_M + 0.15 {
+                        if matches!(
+                            world.player.state,
+                            PlayerState::Engaging(EngagingState::Defense(
+                                DefenseState::ParrySlip { .. }
+                            ))
+                        ) {
+                            world.enemies[idx].state = EnemyState::Stagger {
+                                remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                            };
+                            enemy_attack_log = Some((
+                                EnemyAttackKind::Grapple,
+                                dist,
+                                EnemyAttackOutcome::SlippedByPlayer {
+                                    enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                },
+                            ));
+                        } else {
+                            world.player.hp = (world.player.hp - 12).max(0);
+                            let prev_blind = match world.player.state {
+                                PlayerState::Stagger {
+                                    blind_hits_taken, ..
+                                } => blind_hits_taken,
+                                _ => 0,
+                            };
+                            let blind_spot = vis == FovVisibility::OutOfFov;
+                            let added_blind = u32::from(blind_spot);
+                            world.player.state = PlayerState::Stagger {
+                                remaining_ticks: 6,
+                                blind_hits_taken: prev_blind + added_blind,
+                            };
+                            world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 6 };
+                            enemy_attack_log = Some((
+                                EnemyAttackKind::Grapple,
+                                dist,
+                                EnemyAttackOutcome::HitPlayer {
+                                    damage: 12,
+                                    blind_spot,
+                                },
+                            ));
+                        }
+                    } else {
+                        world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 6 };
+                        enemy_attack_log = Some((
+                            EnemyAttackKind::Grapple,
+                            dist,
+                            EnemyAttackOutcome::MissedOutOfRange,
+                        ));
+                    }
+                } else {
+                    world.enemies[idx].state = EnemyState::Grapple {
                         remaining_ticks: remaining_ticks - 1,
                     };
                 }
             }
             EnemyState::Blocked | EnemyState::Neutralized => {}
+        }
+
+        if let Some((kind, attack_dist, outcome)) = enemy_attack_log {
+            world.push_log(CombatEvent::EnemyAttackResolved {
+                enemy_id,
+                kind,
+                distance_m: attack_dist,
+                outcome,
+                player_hp_before,
+                player_hp_after: world.player.hp,
+            });
+        }
+
+        let after_player_label = player_state_label(&world.player.state);
+        if after_player_label != prev_player_label_in_loop {
+            world.push_log(CombatEvent::PlayerStateChanged {
+                from: prev_player_label_in_loop.to_string(),
+                to: after_player_label.to_string(),
+            });
+        }
+
+        let after_enemy_label = enemy_state_label(&world.enemies[idx].state);
+        if after_enemy_label != prev_enemy_label {
+            let dist_after = world.player.pos.distance(world.enemies[idx].pos);
+            world.push_log(CombatEvent::EnemyStateChanged {
+                enemy_id,
+                from: prev_enemy_label.to_string(),
+                to: after_enemy_label.to_string(),
+                distance_m: dist_after,
+            });
         }
     }
 

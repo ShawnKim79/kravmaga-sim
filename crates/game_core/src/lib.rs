@@ -6,26 +6,35 @@
 
 pub mod combat;
 pub mod fov;
+pub mod log;
 pub mod replay;
 pub mod state;
 pub mod timeline;
 
-use combat::{can_escape, enforce_min_separation, evaluate_outcome, GameOutcome};
+use combat::{
+    can_escape, enforce_min_separation, evaluate_outcome, GameOutcome, GrappleResolution,
+    StrikeResolution,
+};
 use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
+pub use log::{AnomalyKind, CombatEvent, CombatHealthReport, CombatLogEntry};
+use log::{
+    enemy_state_label, inspect_world_anomalies, player_state_label, snapshot_enemy_distances,
+};
 use replay::ReplayBuffer;
-use state::{Enemy, EnemyRole, EnemyState, Player, PlayerState, Tick, Vec2};
+use state::{Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeZone, Tick, Vec2};
 use timeline::{DecisionPoint, PlayerCommand, TickStepResult};
 
 /// Default occlusion half-angle (degrees) used for the Body Block rule.
 pub const BODY_BLOCK_HALF_ANGLE_DEG: f32 = 15.0;
 
-/// Root simulation state containing the player, enemies, tick clock, and replay log.
+/// Root simulation state containing the player, enemies, tick clock, replay log, and structured combat log.
 #[derive(Debug, Clone)]
 pub struct SimulationWorld {
     pub tick: Tick,
     pub player: Player,
     pub enemies: Vec<Enemy>,
     pub replay: ReplayBuffer,
+    pub combat_logs: Vec<CombatLogEntry>,
     pub pending_cues: Vec<BlindSpotCue>,
     pub outcome: GameOutcome,
 }
@@ -39,10 +48,16 @@ impl SimulationWorld {
             player,
             enemies,
             replay: ReplayBuffer::new(),
+            combat_logs: Vec::new(),
             pending_cues: Vec::new(),
             outcome: GameOutcome::Ongoing,
         };
         world.replay.record(world.tick, &world.player, &world.enemies);
+        world.push_log(CombatEvent::ScenarioInitialized {
+            player_hp: world.player.hp,
+            enemy_count: world.enemies.len(),
+        });
+        world.audit_anomalies();
         world
     }
 
@@ -55,6 +70,174 @@ impl SimulationWorld {
             Enemy::new(3, "Circler", Vec2::new(3.2, -1.8), 75, EnemyRole::Circler),
         ];
         Self::new(player, enemies)
+    }
+
+    /// Appends a structured [`CombatEvent`] to `combat_logs` with live distance snapshots.
+    pub fn push_log(&mut self, event: CombatEvent) {
+        let (nearest_enemy_distance_m, enemy_distances) =
+            snapshot_enemy_distances(self.player.pos, &self.enemies);
+        let anomaly = match &event {
+            CombatEvent::AnomalyDetected { kind } => Some(kind.clone()),
+            _ => None,
+        };
+        let entry = CombatLogEntry {
+            seq: self.combat_logs.len() as u64,
+            tick: self.tick,
+            event,
+            nearest_enemy_distance_m,
+            enemy_distances,
+            anomaly,
+        };
+        self.combat_logs.push(entry);
+    }
+
+    /// Explicitly records an [`AnomalyKind`] into `combat_logs`.
+    pub fn record_anomaly(&mut self, kind: AnomalyKind) {
+        self.push_log(CombatEvent::AnomalyDetected { kind });
+    }
+
+    /// Returns all structured log entries representing detected anomalies.
+    pub fn anomalies(&self) -> Vec<&CombatLogEntry> {
+        self.combat_logs
+            .iter()
+            .filter(|entry| entry.is_anomaly())
+            .collect()
+    }
+
+    /// Returns `true` when zero anomalies have been recorded AND current world state satisfies all invariants.
+    pub fn is_healthy(&self) -> bool {
+        self.anomalies().is_empty() && inspect_world_anomalies(self).is_empty()
+    }
+
+    /// Builds an aggregated [`CombatHealthReport`] covering all recorded events and live invariants.
+    pub fn health_report(&self) -> CombatHealthReport {
+        CombatHealthReport::from_world(self)
+    }
+
+    /// Inspects current world invariants and appends any violations not yet logged on this tick.
+    pub fn audit_anomalies(&mut self) -> Vec<AnomalyKind> {
+        let found = inspect_world_anomalies(self);
+        let current_tick = self.tick;
+        let mut newly_recorded = Vec::new();
+        for kind in found {
+            let already_logged_this_tick = self
+                .combat_logs
+                .iter()
+                .any(|entry| entry.tick == current_tick && entry.anomaly.as_ref() == Some(&kind));
+            if !already_logged_this_tick {
+                self.record_anomaly(kind.clone());
+                newly_recorded.push(kind);
+            }
+        }
+        newly_recorded
+    }
+
+    /// Serializes all recorded `combat_logs` as newline-delimited JSON.
+    pub fn combat_logs_jsonl(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.combat_logs {
+            out.push_str(&entry.to_json_line());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Resolves a player strike against `target_id` and records structured resolution & state transition logs.
+    pub fn resolve_player_strike(
+        &mut self,
+        target_id: EntityId,
+        zone: StrikeZone,
+        after_feint: bool,
+    ) -> StrikeResolution {
+        self.audit_anomalies();
+        let res = if let Some(idx) = self.enemies.iter().position(|e| e.id == target_id) {
+            let dist = self.player.pos.distance(self.enemies[idx].pos);
+            let hp_before = self.enemies[idx].hp;
+            let prev_state = enemy_state_label(&self.enemies[idx].state);
+            let res = combat::resolve_player_strike(
+                &self.player,
+                &mut self.enemies[idx],
+                zone,
+                after_feint,
+            );
+            let hp_after = self.enemies[idx].hp;
+            let next_state = enemy_state_label(&self.enemies[idx].state);
+
+            self.push_log(CombatEvent::PlayerStrikeResolved {
+                target_id,
+                zone,
+                after_feint,
+                distance_m: Some(dist),
+                resolution: res,
+                enemy_hp_before: Some(hp_before),
+                enemy_hp_after: Some(hp_after),
+            });
+
+            if prev_state != next_state {
+                self.push_log(CombatEvent::EnemyStateChanged {
+                    enemy_id: target_id,
+                    from: prev_state.to_string(),
+                    to: next_state.to_string(),
+                    distance_m: dist,
+                });
+            }
+            res
+        } else {
+            self.push_log(CombatEvent::PlayerStrikeResolved {
+                target_id,
+                zone,
+                after_feint,
+                distance_m: None,
+                resolution: StrikeResolution::OutOfRange,
+                enemy_hp_before: None,
+                enemy_hp_after: None,
+            });
+            StrikeResolution::OutOfRange
+        };
+        self.audit_anomalies();
+        res
+    }
+
+    /// Resolves a player grapple against `target_id` and records structured resolution & state transition logs.
+    pub fn resolve_player_grapple(&mut self, target_id: EntityId) -> GrappleResolution {
+        self.audit_anomalies();
+        let res = if let Some(idx) = self.enemies.iter().position(|e| e.id == target_id) {
+            let dist = self.player.pos.distance(self.enemies[idx].pos);
+            let hp_before = self.enemies[idx].hp;
+            let prev_state = enemy_state_label(&self.enemies[idx].state);
+            let res = combat::resolve_player_grapple(&self.player, &mut self.enemies[idx]);
+            let hp_after = self.enemies[idx].hp;
+            let next_state = enemy_state_label(&self.enemies[idx].state);
+
+            self.push_log(CombatEvent::PlayerGrappleResolved {
+                target_id,
+                distance_m: Some(dist),
+                resolution: res,
+                enemy_hp_before: Some(hp_before),
+                enemy_hp_after: Some(hp_after),
+            });
+
+            if prev_state != next_state {
+                self.push_log(CombatEvent::EnemyStateChanged {
+                    enemy_id: target_id,
+                    from: prev_state.to_string(),
+                    to: next_state.to_string(),
+                    distance_m: dist,
+                });
+            }
+            res
+        } else {
+            self.push_log(CombatEvent::PlayerGrappleResolved {
+                target_id,
+                distance_m: None,
+                resolution: GrappleResolution::OutOfRange,
+                enemy_hp_before: None,
+                enemy_hp_after: None,
+            });
+            GrappleResolution::OutOfRange
+        };
+        self.audit_anomalies();
+        res
     }
 
     /// Returns whether the `ESCAPE` action is currently unlocked.
@@ -75,26 +258,49 @@ impl SimulationWorld {
             .map(|e| (e.id, e.pos, e.is_active()))
             .collect();
 
+        let mut transitions: Vec<(EntityId, &'static str, &'static str, f32)> = Vec::new();
+        let player_pos = self.player.pos;
+
         for enemy in &mut self.enemies {
             if !enemy.is_active() {
                 continue;
             }
+            let prev_label = enemy_state_label(&enemy.state);
             let blocked_by_other = positions.iter().any(|&(other_id, other_pos, other_active)| {
                 other_id != enemy.id
                     && other_active
                     && is_body_blocked(
-                        self.player.pos,
+                        player_pos,
                         other_pos,
                         enemy.pos,
                         BODY_BLOCK_HALF_ANGLE_DEG,
                     )
             });
 
-            if blocked_by_other && !matches!(enemy.state, EnemyState::Stagger { .. } | EnemyState::Neutralized) {
+            if blocked_by_other
+                && !matches!(
+                    enemy.state,
+                    EnemyState::Stagger { .. } | EnemyState::Neutralized
+                )
+            {
                 enemy.state = EnemyState::Blocked;
             } else if matches!(enemy.state, EnemyState::Blocked) && !blocked_by_other {
                 enemy.state = EnemyState::Stalk;
             }
+
+            let next_label = enemy_state_label(&enemy.state);
+            if prev_label != next_label {
+                transitions.push((enemy.id, prev_label, next_label, player_pos.distance(enemy.pos)));
+            }
+        }
+
+        for (enemy_id, from, to, distance_m) in transitions {
+            self.push_log(CombatEvent::EnemyStateChanged {
+                enemy_id,
+                from: from.to_string(),
+                to: to.to_string(),
+                distance_m,
+            });
         }
     }
 
@@ -106,6 +312,7 @@ impl SimulationWorld {
     /// Advances the simulation by a single tick and checks for Decision Points.
     pub fn step_tick(&mut self) -> TickStepResult {
         if self.outcome != GameOutcome::Ongoing {
+            self.audit_anomalies();
             return TickStepResult {
                 tick: self.tick,
                 paused_at: None,
@@ -114,11 +321,40 @@ impl SimulationWorld {
         }
 
         self.tick += 1;
+        self.audit_anomalies();
+
         self.pending_cues.clear();
         self.update_body_blocks();
 
         let paused_at = timeline::advance_one_tick(self);
+        let prev_outcome = self.outcome;
         self.outcome = evaluate_outcome(&self.player, &self.enemies);
+
+        if self.outcome != prev_outcome {
+            self.push_log(CombatEvent::OutcomeChanged {
+                from: prev_outcome,
+                to: self.outcome,
+            });
+        }
+
+        if let Some(ref reason) = paused_at {
+            self.push_log(CombatEvent::DecisionPointTriggered {
+                reason: reason.clone(),
+            });
+        }
+
+        let active_enemies = self.enemies.iter().filter(|e| e.is_active()).count();
+        self.push_log(CombatEvent::TickStepped {
+            player_state: player_state_label(&self.player.state).to_string(),
+            player_hp: self.player.hp,
+            player_pos: self.player.pos,
+            active_enemies,
+            cues_emitted: self.pending_cues.len(),
+            paused_at: paused_at.clone(),
+            outcome: self.outcome,
+        });
+
+        self.audit_anomalies();
         self.replay.record(self.tick, &self.player, &self.enemies);
 
         TickStepResult {
