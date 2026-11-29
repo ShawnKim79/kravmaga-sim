@@ -1,0 +1,1341 @@
+//! 3D HUD overlay, scrollable & clickable command menu, `OUT_OF_FOV` blind-spot radar badges,
+//! `SimulationWorld::is_healthy()` health/anomaly badge, keyboard/mouse input dispatch,
+//! and post-combat 3D Replay controls.
+
+use std::fs;
+
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::prelude::*;
+use game_core::timeline::PlayerCommand;
+
+use crate::state::{
+    format_anomaly, format_command, format_enemy_state, format_outcome, format_player_state,
+    ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale,
+};
+
+const COMMAND_ROW_STRIDE_PX: f32 = 38.0;
+const COMMAND_VIEWPORT_HEIGHT_PX: f32 = 340.0;
+
+/// Loaded UI font handle (prefers system CJK-capable font such as Windows Malgun Gothic,
+/// with automatic fallback to Bevy's built-in font + English locale if unavailable).
+#[derive(Resource, Clone)]
+pub struct UiFontHandle {
+    pub font: Handle<Font>,
+    pub supports_korean: bool,
+}
+
+/// Cached signature of the currently spawned command button list so buttons are only
+/// rebuilt when `available_commands()`, `locale`, or replay mode changes.
+#[derive(Resource, Default)]
+pub struct CommandMenuCache {
+    pub commands: Vec<PlayerCommand>,
+    pub locale: Option<UiLocale>,
+    pub in_replay: Option<bool>,
+}
+
+/// Dynamic text slots updated in-place each frame without query borrow conflicts.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudTextSlot {
+    LeftTitle,
+    PlayerStateSummary,
+    VisibleThreatsBody,
+    FooterLegend,
+    TopStatsLine,
+    EscapeBadge,
+    HealthBadge,
+    AnomalyDetails,
+    BlindLeft,
+    BlindRear,
+    BlindRight,
+    BlindCueLine,
+    RingLegend,
+    RecentLogsBody,
+    ReplayHeader,
+    ReplayFrameBody,
+    ReplayPrevBtnLabel,
+    ReplayPlayBtnLabel,
+    ReplayNextBtnLabel,
+    ReplayCamBtnLabel,
+    ReplayRestartBtnLabel,
+}
+
+/// Dynamic styled container slots updated in-place each frame.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudBoxSlot {
+    EscapeBadge,
+    HealthBadge,
+    BlindLeft,
+    BlindRear,
+    BlindRight,
+    ReplayPanel,
+    Crosshair,
+    EdgeWarnLeft,
+    EdgeWarnRight,
+    EdgeWarnRear,
+}
+
+/// Scrollable container holding [`CommandButtonItem`] rows.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CommandScrollContainer;
+
+/// Interactive command row button inside [`CommandScrollContainer`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CommandButtonItem {
+    pub index: usize,
+}
+
+/// Interactive replay control buttons shown when `GameOutcome != Ongoing`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayActionButton {
+    StepPrev,
+    TogglePlay,
+    StepNext,
+    ToggleCamera,
+    Restart,
+}
+
+/// Loads a CJK-capable system font if present on disk so Korean HUD text renders crisply,
+/// falling back gracefully to Bevy's default font + English locale otherwise.
+pub fn load_ui_font(mut commands: Commands, mut fonts: ResMut<Assets<Font>>, mut client: ResMut<ClientState>) {
+    let candidate_paths = [
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/malgunbd.ttf",
+        "C:/Windows/Fonts/gulim.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ];
+
+    for path in candidate_paths {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(font) = Font::try_from_bytes(bytes) {
+                let handle = fonts.add(font);
+                commands.insert_resource(UiFontHandle {
+                    font: handle,
+                    supports_korean: true,
+                });
+                return;
+            }
+        }
+    }
+
+    client.locale = UiLocale::En;
+    commands.insert_resource(UiFontHandle {
+        font: Handle::default(),
+        supports_korean: false,
+    });
+}
+
+/// Spawns the full HUD layout:
+/// - Left: Tactical Command HUD (scrollable & clickable list + `IN_FOV` threat list)
+/// - Top-Right: `Tick`, `HP`, `ESCAPE` badge, `is_healthy()` badge, `OUT_OF_FOV` Left/Rear/Right audio badges, recent logs
+/// - Bottom-Center: Post-combat 3D Replay control bar & frame inspector (`GameOutcome != Ongoing`)
+/// - Center & Edges: 1st-person reticle & directional blind-spot edge flashes
+pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
+    let font = ui_font.font.clone();
+
+    // Screen-edge blind-spot directional bars + center crosshair
+    commands.spawn((
+        HudBoxSlot::EdgeWarnLeft,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Percent(25.0),
+            width: Val::Px(6.0),
+            height: Val::Percent(50.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(1.0, 0.25, 0.20, 0.85)),
+        BorderColor(Color::NONE),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        HudBoxSlot::EdgeWarnRight,
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(0.0),
+            top: Val::Percent(25.0),
+            width: Val::Px(6.0),
+            height: Val::Percent(50.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(1.0, 0.25, 0.20, 0.85)),
+        BorderColor(Color::NONE),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        HudBoxSlot::EdgeWarnRear,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(35.0),
+            bottom: Val::Px(0.0),
+            width: Val::Percent(30.0),
+            height: Val::Px(6.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(1.0, 0.25, 0.20, 0.85)),
+        BorderColor(Color::NONE),
+        Visibility::Hidden,
+    ));
+    commands.spawn((
+        HudBoxSlot::Crosshair,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(50.0),
+            width: Val::Px(8.0),
+            height: Val::Px(8.0),
+            margin: UiRect {
+                left: Val::Px(-4.0),
+                top: Val::Px(-4.0),
+                ..default()
+            },
+            border: UiRect::all(Val::Px(1.5)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.85, 0.96, 1.0, 0.55)),
+        BorderColor(Color::srgba(0.15, 0.25, 0.35, 0.8)),
+        BorderRadius::all(Val::Px(4.0)),
+        Visibility::Visible,
+    ));
+
+    // Left Panel: Scrollable Command Selection HUD + IN_FOV Threats
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(14.0),
+                top: Val::Px(14.0),
+                bottom: Val::Px(14.0),
+                width: Val::Px(360.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(12.0)),
+                row_gap: Val::Px(8.0),
+                border: UiRect::all(Val::Px(1.5)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.08, 0.13, 0.84)),
+            BorderColor(Color::srgba(0.26, 0.42, 0.62, 0.80)),
+            BorderRadius::all(Val::Px(8.0)),
+        ))
+        .with_children(|left| {
+            left.spawn((
+                HudTextSlot::LeftTitle,
+                Text::new("Krav Maga Tactical HUD"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 17.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.92, 0.96, 1.0)),
+            ));
+
+            left.spawn((
+                HudTextSlot::PlayerStateSummary,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 13.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.68, 0.86, 0.98)),
+            ));
+
+            // IN_FOV threat summary card
+            left.spawn((
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.09, 0.13, 0.19, 0.88)),
+                BorderColor(Color::srgba(0.22, 0.34, 0.48, 0.7)),
+                BorderRadius::all(Val::Px(6.0)),
+            ))
+            .with_children(|fov_box| {
+                fov_box.spawn((
+                    HudTextSlot::VisibleThreatsBody,
+                    Text::new(""),
+                    TextFont {
+                        font: font.clone(),
+                        font_size: 12.5,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.86, 0.91, 0.96)),
+                ));
+            });
+
+            // Scrollable Command List Container
+            left.spawn((
+                CommandScrollContainer,
+                Node {
+                    flex_grow: 1.0,
+                    min_height: Val::Px(180.0),
+                    max_height: Val::Px(COMMAND_VIEWPORT_HEIGHT_PX),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    padding: UiRect::all(Val::Px(6.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.86)),
+                BorderColor(Color::srgba(0.24, 0.38, 0.54, 0.75)),
+                BorderRadius::all(Val::Px(6.0)),
+            ));
+
+            left.spawn((
+                HudTextSlot::FooterLegend,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 11.8,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.64, 0.74, 0.86)),
+            ));
+        });
+
+    // Top-Right Panel: Tick, HP, ESCAPE badge, Health/Anomaly badge, Blind-Spot Left/Rear/Right radar, Recent Logs
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(14.0),
+                top: Val::Px(14.0),
+                width: Val::Px(415.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(12.0)),
+                row_gap: Val::Px(8.0),
+                border: UiRect::all(Val::Px(1.5)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.08, 0.13, 0.84)),
+            BorderColor(Color::srgba(0.26, 0.42, 0.62, 0.80)),
+            BorderRadius::all(Val::Px(8.0)),
+        ))
+        .with_children(|right| {
+            // Tick & HP headline
+            right.spawn((
+                HudTextSlot::TopStatsLine,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 16.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.95, 0.97, 1.0)),
+            ));
+
+            // Row of ESCAPE badge + SimulationWorld::is_healthy() badge
+            right
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|badge_row| {
+                    badge_row
+                        .spawn((
+                            HudBoxSlot::EscapeBadge,
+                            Node {
+                                flex_grow: 1.0,
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                                border: UiRect::all(Val::Px(1.5)),
+                                justify_content: JustifyContent::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.14, 0.18, 0.24, 0.9)),
+                            BorderColor(Color::srgba(0.32, 0.40, 0.50, 0.8)),
+                            BorderRadius::all(Val::Px(5.0)),
+                            Visibility::Visible,
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                HudTextSlot::EscapeBadge,
+                                Text::new(""),
+                                TextFont {
+                                    font: font.clone(),
+                                    font_size: 12.8,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+
+                    badge_row
+                        .spawn((
+                            HudBoxSlot::HealthBadge,
+                            Node {
+                                flex_grow: 1.0,
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                                border: UiRect::all(Val::Px(1.5)),
+                                justify_content: JustifyContent::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.08, 0.34, 0.20, 0.92)),
+                            BorderColor(Color::srgba(0.24, 0.86, 0.52, 0.9)),
+                            BorderRadius::all(Val::Px(5.0)),
+                            Visibility::Visible,
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                HudTextSlot::HealthBadge,
+                                Text::new(""),
+                                TextFont {
+                                    font: font.clone(),
+                                    font_size: 12.8,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                });
+
+            // Pinned anomaly details (shown when !is_healthy)
+            right.spawn((
+                HudTextSlot::AnomalyDetails,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 12.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.42, 0.42)),
+            ));
+
+            // OUT_OF_FOV Blind-Spot Audio Warning Row: Left | Rear | Right
+            right
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                })
+                .with_children(|radar_row| {
+                    for (box_slot, txt_slot) in [
+                        (HudBoxSlot::BlindLeft, HudTextSlot::BlindLeft),
+                        (HudBoxSlot::BlindRear, HudTextSlot::BlindRear),
+                        (HudBoxSlot::BlindRight, HudTextSlot::BlindRight),
+                    ] {
+                        radar_row
+                            .spawn((
+                                box_slot,
+                                Node {
+                                    flex_grow: 1.0,
+                                    padding: UiRect::axes(Val::Px(6.0), Val::Px(5.0)),
+                                    border: UiRect::all(Val::Px(1.5)),
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.11, 0.14, 0.19, 0.88)),
+                                BorderColor(Color::srgba(0.28, 0.34, 0.42, 0.75)),
+                                BorderRadius::all(Val::Px(5.0)),
+                                Visibility::Visible,
+                            ))
+                            .with_children(|cell| {
+                                cell.spawn((
+                                    txt_slot,
+                                    Text::new(""),
+                                    TextFont {
+                                        font: font.clone(),
+                                        font_size: 12.2,
+                                        ..default()
+                                    },
+                                    TextColor(Color::WHITE),
+                                ));
+                            });
+                    }
+                });
+
+            right.spawn((
+                HudTextSlot::BlindCueLine,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 12.2,
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.78, 0.28)),
+            ));
+
+            right.spawn((
+                HudTextSlot::RingLegend,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 11.8,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.76, 0.84, 0.94)),
+            ));
+
+            // Recent combat log box
+            right
+                .spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(Val::Px(7.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.84)),
+                    BorderColor(Color::srgba(0.20, 0.32, 0.46, 0.7)),
+                    BorderRadius::all(Val::Px(5.0)),
+                ))
+                .with_children(|log_box| {
+                    log_box.spawn((
+                        HudTextSlot::RecentLogsBody,
+                        Text::new(""),
+                        TextFont {
+                            font: font.clone(),
+                            font_size: 11.4,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.80, 0.87, 0.94)),
+                    ));
+                });
+        });
+
+    // Bottom-Right / Center Post-Combat 3D Replay Overlay Panel (visible when GameOutcome != Ongoing)
+    commands
+        .spawn((
+            HudBoxSlot::ReplayPanel,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(390.0),
+                right: Val::Px(14.0),
+                bottom: Val::Px(14.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(12.0)),
+                row_gap: Val::Px(8.0),
+                border: UiRect::all(Val::Px(2.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.06, 0.10, 0.16, 0.92)),
+            BorderColor(Color::srgba(0.35, 0.78, 0.96, 0.92)),
+            BorderRadius::all(Val::Px(8.0)),
+            Visibility::Hidden,
+        ))
+        .with_children(|replay| {
+            replay.spawn((
+                HudTextSlot::ReplayHeader,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 16.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.95, 0.98, 1.0)),
+            ));
+
+            replay.spawn((
+                HudTextSlot::ReplayFrameBody,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 12.4,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.84, 0.92, 0.98)),
+            ));
+
+            // Interactive Replay Control Buttons
+            replay
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(8.0),
+                    flex_wrap: FlexWrap::Wrap,
+                    ..default()
+                })
+                .with_children(|btns| {
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::StepPrev,
+                        "<- Prev",
+                        Some(HudTextSlot::ReplayPrevBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::TogglePlay,
+                        "Play / Pause (Space)",
+                        Some(HudTextSlot::ReplayPlayBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::StepNext,
+                        "Next ->",
+                        Some(HudTextSlot::ReplayNextBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::ToggleCamera,
+                        "3D Cam (C)",
+                        Some(HudTextSlot::ReplayCamBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::Restart,
+                        "Restart (R)",
+                        Some(HudTextSlot::ReplayRestartBtnLabel),
+                    );
+                });
+        });
+}
+
+fn spawn_replay_button(
+    parent: &mut ChildBuilder,
+    font: &Handle<Font>,
+    action: ReplayActionButton,
+    initial_label: &str,
+    dynamic_slot: Option<HudTextSlot>,
+) {
+    parent
+        .spawn((
+            Button,
+            action,
+            Node {
+                padding: UiRect::axes(Val::Px(11.0), Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.5)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.14, 0.24, 0.36, 0.95)),
+            BorderColor(Color::srgba(0.38, 0.64, 0.88, 0.85)),
+            BorderRadius::all(Val::Px(5.0)),
+        ))
+        .with_children(|b| {
+            let mut entity = b.spawn((
+                Text::new(initial_label),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 12.6,
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+            ));
+            if let Some(slot) = dynamic_slot {
+                entity.insert(slot);
+            }
+        });
+}
+
+/// Handles keyboard shortcuts & mouse-wheel scrolling for both Live Combat and 3D Replay modes.
+pub fn handle_keyboard_and_scroll_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut mouse_wheel: EventReader<MouseWheel>,
+    mut client: ResMut<ClientState>,
+    ui_font: Option<Res<UiFontHandle>>,
+    mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
+) {
+    // Global controls: Restart (R), Camera perspective toggle (C), Locale toggle (Tab / L)
+    if keys.just_pressed(KeyCode::KeyR) {
+        client.restart_default_scenario();
+        if let Ok(mut sp) = scroll_q.get_single_mut() {
+            sp.offset_y = 0.0;
+        }
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::KeyC) {
+        if client.is_replay_mode() {
+            client.replay.camera_mode = client.replay.camera_mode.toggle();
+        } else {
+            client.live_camera = client.live_camera.toggle();
+        }
+        client.snap_visuals = true;
+    }
+
+    if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyL) {
+        let can_ko = ui_font.as_ref().map(|f| f.supports_korean).unwrap_or(false);
+        if can_ko {
+            client.locale = client.locale.toggle();
+        } else {
+            client.locale = UiLocale::En;
+        }
+    }
+
+    // Mouse-wheel scrolling on the command list
+    let mut wheel_delta_px = 0.0_f32;
+    for ev in mouse_wheel.read() {
+        wheel_delta_px += match ev.unit {
+            MouseScrollUnit::Line => ev.y * COMMAND_ROW_STRIDE_PX,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if wheel_delta_px.abs() > f32::EPSILON {
+        if let Ok(mut sp) = scroll_q.get_single_mut() {
+            let max_scroll = ((client.world.available_commands().len() as f32)
+                * COMMAND_ROW_STRIDE_PX
+                - COMMAND_VIEWPORT_HEIGHT_PX
+                + 24.0)
+                .max(0.0);
+            sp.offset_y = (sp.offset_y - wheel_delta_px).clamp(0.0, max_scroll);
+        }
+    }
+
+    if client.is_replay_mode() {
+        let total = client.world.replay.frames().len();
+        if keys.just_pressed(KeyCode::ArrowLeft) {
+            client.replay.step_prev(total);
+            client.snap_visuals = true;
+        }
+        if keys.just_pressed(KeyCode::ArrowRight) {
+            client.replay.step_next(total);
+            client.snap_visuals = true;
+        }
+        if keys.just_pressed(KeyCode::Space) {
+            client.replay.toggle_autoplay(total);
+        }
+        return;
+    }
+
+    // Live combat controls: ↑ / ↓ command selection, Enter / Space / Digit1..9 execution
+    let cmds = client.world.available_commands();
+    if cmds.is_empty() {
+        return;
+    }
+
+    let mut selection_changed = false;
+    if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyK) {
+        client.selected_idx = client.selected_idx.saturating_sub(1);
+        selection_changed = true;
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyJ) {
+        client.selected_idx = (client.selected_idx + 1).min(cmds.len() - 1);
+        selection_changed = true;
+    }
+
+    if selection_changed {
+        if let Ok(mut sp) = scroll_q.get_single_mut() {
+            let item_top = (client.selected_idx as f32) * COMMAND_ROW_STRIDE_PX;
+            let item_bottom = item_top + COMMAND_ROW_STRIDE_PX;
+            if item_top < sp.offset_y {
+                sp.offset_y = item_top;
+            } else if item_bottom > sp.offset_y + COMMAND_VIEWPORT_HEIGHT_PX - 16.0 {
+                sp.offset_y = (item_bottom - COMMAND_VIEWPORT_HEIGHT_PX + 16.0).max(0.0);
+            }
+        }
+    }
+
+    let quick_keys = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    for (idx, code) in quick_keys.into_iter().enumerate() {
+        if keys.just_pressed(code) && idx < cmds.len() {
+            client.selected_idx = idx;
+            client.execute_selected_command();
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        client.execute_selected_command();
+        if let Ok(mut sp) = scroll_q.get_single_mut() {
+            sp.offset_y = 0.0;
+        }
+    }
+}
+
+/// Handles mouse hover & click execution on command rows and replay control buttons.
+pub fn handle_hud_button_interactions(
+    mut client: ResMut<ClientState>,
+    cmd_buttons: Query<(&Interaction, &CommandButtonItem), Changed<Interaction>>,
+    replay_buttons: Query<(&Interaction, &ReplayActionButton), Changed<Interaction>>,
+    mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
+) {
+    for (interaction, item) in &cmd_buttons {
+        match *interaction {
+            Interaction::Hovered => {
+                let len = client.world.available_commands().len();
+                if item.index < len {
+                    client.selected_idx = item.index;
+                }
+            }
+            Interaction::Pressed => {
+                let cmds = client.world.available_commands();
+                if item.index < cmds.len() {
+                    client.selected_idx = item.index;
+                    client.execute_selected_command();
+                    if let Ok(mut sp) = scroll_q.get_single_mut() {
+                        sp.offset_y = 0.0;
+                    }
+                    return;
+                }
+            }
+            Interaction::None => {}
+        }
+    }
+
+    for (interaction, action) in &replay_buttons {
+        if *interaction == Interaction::Pressed {
+            let total = client.world.replay.frames().len();
+            match *action {
+                ReplayActionButton::StepPrev => {
+                    client.replay.step_prev(total);
+                    client.snap_visuals = true;
+                }
+                ReplayActionButton::TogglePlay => {
+                    client.replay.toggle_autoplay(total);
+                }
+                ReplayActionButton::StepNext => {
+                    client.replay.step_next(total);
+                    client.snap_visuals = true;
+                }
+                ReplayActionButton::ToggleCamera => {
+                    client.replay.camera_mode = client.replay.camera_mode.toggle();
+                    client.snap_visuals = true;
+                }
+                ReplayActionButton::Restart => {
+                    client.restart_default_scenario();
+                }
+            }
+        }
+    }
+}
+
+/// Rebuilds the scrollable command button children when the available command set changes,
+/// and updates selection/hover visual highlights on every frame.
+pub fn sync_command_menu_buttons(
+    mut commands: Commands,
+    client: Res<ClientState>,
+    ui_font: Res<UiFontHandle>,
+    mut cache: ResMut<CommandMenuCache>,
+    container_q: Query<Entity, With<CommandScrollContainer>>,
+    mut button_q: Query<
+        (&CommandButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
+        With<Button>,
+    >,
+) {
+    let Ok(container) = container_q.get_single() else {
+        return;
+    };
+
+    let available = if client.is_replay_mode() {
+        Vec::new()
+    } else {
+        client.world.available_commands()
+    };
+
+    let needs_rebuild = cache.commands != available
+        || cache.locale != Some(client.locale)
+        || cache.in_replay != Some(client.is_replay_mode());
+
+    if needs_rebuild {
+        cache.commands = available.clone();
+        cache.locale = Some(client.locale);
+        cache.in_replay = Some(client.is_replay_mode());
+
+        commands.entity(container).despawn_descendants();
+        commands.entity(container).with_children(|list| {
+            if client.is_replay_mode() {
+                let msg = match client.locale {
+                    UiLocale::Ko => {
+                        "전투 종료 — 우측 하단 3D 리플레이 컨트롤러\n(←/→ 스텝, Space 자동 재생, C 시점, R 재시작)"
+                    }
+                    UiLocale::En => {
+                        "Combat Ended — Use 3D Replay Controls\n(<-/-> Step, Space Auto-Play, C Cam, R Restart)"
+                    }
+                };
+                list.spawn((
+                    Text::new(msg),
+                    TextFont {
+                        font: ui_font.font.clone(),
+                        font_size: 13.0,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.68, 0.86, 0.98)),
+                ));
+            } else {
+                for (idx, cmd) in available.iter().enumerate() {
+                    let shortcut = if idx < 9 {
+                        format!("[{}] ", idx + 1)
+                    } else {
+                        "    ".to_string()
+                    };
+                    let label = format!("{shortcut}{}", format_command(cmd, client.locale));
+                    let is_escape = matches!(cmd, PlayerCommand::Escape);
+                    list.spawn((
+                        Button,
+                        CommandButtonItem { index: idx },
+                        Node {
+                            width: Val::Percent(100.0),
+                            min_height: Val::Px(33.0),
+                            padding: UiRect::axes(Val::Px(9.0), Val::Px(6.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.10, 0.15, 0.22, 0.90)),
+                        BorderColor(Color::srgba(0.24, 0.34, 0.46, 0.75)),
+                        BorderRadius::all(Val::Px(5.0)),
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            Text::new(label),
+                            TextFont {
+                                font: ui_font.font.clone(),
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TextColor(if is_escape {
+                                Color::srgb(0.45, 1.0, 0.68)
+                            } else {
+                                Color::srgb(0.92, 0.95, 0.99)
+                            }),
+                        ));
+                    });
+                }
+            }
+        });
+        return;
+    }
+
+    for (item, interaction, mut bg, mut border) in &mut button_q {
+        let is_selected = item.index == client.selected_idx;
+        match (*interaction, is_selected) {
+            (Interaction::Pressed, _) => {
+                *bg = BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98));
+                *border = BorderColor(Color::srgb(0.85, 0.96, 1.0));
+            }
+            (_, true) => {
+                *bg = BackgroundColor(Color::srgba(0.20, 0.38, 0.60, 0.96));
+                *border = BorderColor(Color::srgb(0.98, 0.82, 0.24));
+            }
+            (Interaction::Hovered, false) => {
+                *bg = BackgroundColor(Color::srgba(0.15, 0.24, 0.36, 0.94));
+                *border = BorderColor(Color::srgba(0.48, 0.68, 0.90, 0.9));
+            }
+            (Interaction::None, false) => {
+                *bg = BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88));
+                *border = BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70));
+            }
+        }
+    }
+}
+
+/// Synchronizes all HUD text labels, warning badges, health/anomaly badges, and 3D replay panels.
+pub fn sync_hud_panels(
+    client: Res<ClientState>,
+    mut texts: Query<(&HudTextSlot, &mut Text, &mut TextColor)>,
+    mut boxes: Query<(&HudBoxSlot, &mut BackgroundColor, &mut BorderColor, &mut Visibility)>,
+) {
+    let locale = client.locale;
+    let snap = HudSnapshot::from_world(&client.world, locale);
+    let cmds = client.world.available_commands();
+    let in_replay = client.is_replay_mode();
+
+    // Update styled badge containers & edge indicators
+    for (slot, mut bg, mut border, mut vis) in &mut boxes {
+        match *slot {
+            HudBoxSlot::EscapeBadge => {
+                if snap.escape_unlocked {
+                    *bg = BackgroundColor(Color::srgba(0.10, 0.46, 0.26, 0.96));
+                    *border = BorderColor(Color::srgb(0.32, 0.98, 0.62));
+                } else {
+                    *bg = BackgroundColor(Color::srgba(0.14, 0.17, 0.23, 0.88));
+                    *border = BorderColor(Color::srgba(0.32, 0.38, 0.46, 0.80));
+                }
+            }
+            HudBoxSlot::HealthBadge => {
+                if snap.is_healthy {
+                    *bg = BackgroundColor(Color::srgba(0.08, 0.38, 0.22, 0.95));
+                    *border = BorderColor(Color::srgb(0.26, 0.92, 0.56));
+                } else {
+                    *bg = BackgroundColor(Color::srgba(0.56, 0.10, 0.12, 0.96));
+                    *border = BorderColor(Color::srgb(1.0, 0.30, 0.30));
+                }
+            }
+            HudBoxSlot::BlindLeft => {
+                style_blind_sector_box(
+                    snap.blind_spot.left_enemies,
+                    snap.blind_spot.left_urgent_cue,
+                    &mut bg,
+                    &mut border,
+                );
+            }
+            HudBoxSlot::BlindRear => {
+                style_blind_sector_box(
+                    snap.blind_spot.rear_enemies,
+                    snap.blind_spot.rear_urgent_cue,
+                    &mut bg,
+                    &mut border,
+                );
+            }
+            HudBoxSlot::BlindRight => {
+                style_blind_sector_box(
+                    snap.blind_spot.right_enemies,
+                    snap.blind_spot.right_urgent_cue,
+                    &mut bg,
+                    &mut border,
+                );
+            }
+            HudBoxSlot::ReplayPanel => {
+                *vis = if in_replay {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            HudBoxSlot::Crosshair => {
+                *vis = if !in_replay && client.live_camera == LiveCameraMode::FirstPerson {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            HudBoxSlot::EdgeWarnLeft => {
+                *vis = if !in_replay && snap.blind_spot.has_left_warning() {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            HudBoxSlot::EdgeWarnRight => {
+                *vis = if !in_replay && snap.blind_spot.has_right_warning() {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            HudBoxSlot::EdgeWarnRear => {
+                *vis = if !in_replay && snap.blind_spot.has_rear_warning() {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
+        }
+    }
+
+    // Update all text slots
+    for (slot, mut text, mut color) in &mut texts {
+        match *slot {
+            HudTextSlot::LeftTitle => {
+                if in_replay {
+                    **text = match locale {
+                        UiLocale::Ko => "전투 종료 · 3D 리플레이 모드".to_string(),
+                        UiLocale::En => "Post-Combat · 3D Replay Mode".to_string(),
+                    };
+                } else {
+                    let cur = if cmds.is_empty() {
+                        0
+                    } else {
+                        client.selected_idx.min(cmds.len() - 1) + 1
+                    };
+                    **text = match locale {
+                        UiLocale::Ko => format!("전술 커맨드 선택 [{cur}/{}]", cmds.len()),
+                        UiLocale::En => format!("Tactical Commands [{cur}/{}]", cmds.len()),
+                    };
+                }
+            }
+            HudTextSlot::PlayerStateSummary => {
+                let cam_tag = if in_replay {
+                    match (locale, client.replay.camera_mode) {
+                        (UiLocale::Ko, ReplayCameraMode::ThirdPersonOrbit) => "3D 오빗 카메라",
+                        (UiLocale::Ko, ReplayCameraMode::TopDown) => "3D 탑다운 카메라",
+                        (UiLocale::En, ReplayCameraMode::ThirdPersonOrbit) => "3D Orbit Cam",
+                        (UiLocale::En, ReplayCameraMode::TopDown) => "3D Top-Down Cam",
+                    }
+                } else {
+                    match (locale, client.live_camera) {
+                        (UiLocale::Ko, LiveCameraMode::FirstPerson) => "1인칭 FPV (±55°)",
+                        (UiLocale::Ko, LiveCameraMode::ThirdPerson) => "3인칭 전술 뷰",
+                        (UiLocale::En, LiveCameraMode::FirstPerson) => "1st-Person (±55°)",
+                        (UiLocale::En, LiveCameraMode::ThirdPerson) => "3rd-Person View",
+                    }
+                };
+                let target_tag = match client.world.player.target_id {
+                    Some(id) => format!("#{id}"),
+                    None => "-".to_string(),
+                };
+                let p_state = format_player_state(&client.world.player.state, locale);
+                **text = match locale {
+                    UiLocale::Ko => format!("상태: {p_state}\n타겟: {target_tag}  |  시점: {cam_tag}"),
+                    UiLocale::En => format!("State: {p_state}\nTarget: {target_tag}  |  Cam: {cam_tag}"),
+                };
+            }
+            HudTextSlot::VisibleThreatsBody => {
+                let mut lines = Vec::new();
+                lines.push(match locale {
+                    UiLocale::Ko => format!(
+                        "시야 내 위협 (IN_FOV ±55°): {}명",
+                        snap.visible_enemies.len()
+                    ),
+                    UiLocale::En => {
+                        format!("IN_FOV Threats (±55°): {}", snap.visible_enemies.len())
+                    }
+                });
+                if snap.visible_enemies.is_empty() {
+                    lines.push(match locale {
+                        UiLocale::Ko => "  전방 시야 내 활성 적 없음 (사각 주의!)".to_string(),
+                        UiLocale::En => "  No active enemy in front FOV".to_string(),
+                    });
+                } else {
+                    for e in &snap.visible_enemies {
+                        let mark = if e.is_target { "★" } else { "•" };
+                        lines.push(format!(
+                            "{mark} #{} {} | {:.2}m ({:+.0}°) | HP {} | {}",
+                            e.id,
+                            e.name,
+                            e.distance_m,
+                            e.bearing_deg,
+                            e.hp,
+                            format_enemy_state(&e.state, locale),
+                        ));
+                    }
+                }
+                **text = lines.join("\n");
+            }
+            HudTextSlot::FooterLegend => {
+                **text = match locale {
+                    UiLocale::Ko => {
+                        "↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | C: 카메라 | R: 재시작 | Tab: 한/영"
+                            .to_string()
+                    }
+                    UiLocale::En => {
+                        "Up/Down/Wheel: Select | Enter/Click/1-9: Run | C: Cam | R: Reset | Tab: KO/EN"
+                            .to_string()
+                    }
+                };
+            }
+            HudTextSlot::TopStatsLine => {
+                let sec = snap.tick as f32 / 10.0;
+                **text = match locale {
+                    UiLocale::Ko => format!(
+                        "TICK {:04} ({sec:.1}s)   |   HP {} / {}   |   시선 {:+.0}°",
+                        snap.tick, snap.player_hp, snap.player_max_hp, snap.look_angle_deg
+                    ),
+                    UiLocale::En => format!(
+                        "TICK {:04} ({sec:.1}s)   |   HP {} / {}   |   Yaw {:+.0}°",
+                        snap.tick, snap.player_hp, snap.player_max_hp, snap.look_angle_deg
+                    ),
+                };
+                *color = if snap.player_hp <= 30 {
+                    TextColor(Color::srgb(1.0, 0.36, 0.36))
+                } else if snap.player_hp <= 60 {
+                    TextColor(Color::srgb(1.0, 0.82, 0.28))
+                } else {
+                    TextColor(Color::srgb(0.94, 0.98, 1.0))
+                };
+            }
+            HudTextSlot::EscapeBadge => {
+                **text = match (locale, snap.escape_unlocked) {
+                    (UiLocale::Ko, true) => "★ ESCAPE 해금 (탈출 가능!)".to_string(),
+                    (UiLocale::Ko, false) => "ESCAPE 잠김 (교전 중)".to_string(),
+                    (UiLocale::En, true) => "★ ESCAPE UNLOCKED".to_string(),
+                    (UiLocale::En, false) => "ESCAPE LOCKED".to_string(),
+                };
+            }
+            HudTextSlot::HealthBadge => {
+                if snap.is_healthy {
+                    **text = match locale {
+                        UiLocale::Ko => format!(
+                            "● 정상 (HEALTHY · {}건)",
+                            snap.health_report.total_log_entries
+                        ),
+                        UiLocale::En => format!(
+                            "● HEALTHY ({} logs)",
+                            snap.health_report.total_log_entries
+                        ),
+                    };
+                } else {
+                    **text = match locale {
+                        UiLocale::Ko => format!(
+                            "▲ 이상 감지! (ANOMALY · {}건)",
+                            snap.health_report.anomaly_count
+                        ),
+                        UiLocale::En => format!(
+                            "▲ ANOMALY ({})",
+                            snap.health_report.anomaly_count
+                        ),
+                    };
+                }
+            }
+            HudTextSlot::AnomalyDetails => {
+                if snap.is_healthy {
+                    **text = String::new();
+                } else {
+                    let start = snap.health_report.anomalies.len().saturating_sub(2);
+                    let msgs: Vec<String> = snap.health_report.anomalies[start..]
+                        .iter()
+                        .map(|a| format!("! {}", format_anomaly(a, locale)))
+                        .collect();
+                    **text = msgs.join("\n");
+                }
+            }
+            HudTextSlot::BlindLeft => {
+                **text = match locale {
+                    UiLocale::Ko => format!("◀ 좌측 사각: {}", snap.blind_spot.left_enemies),
+                    UiLocale::En => format!("◀ LEFT: {}", snap.blind_spot.left_enemies),
+                };
+            }
+            HudTextSlot::BlindRear => {
+                **text = match locale {
+                    UiLocale::Ko => format!("▼ 후방 사각: {}", snap.blind_spot.rear_enemies),
+                    UiLocale::En => format!("▼ REAR: {}", snap.blind_spot.rear_enemies),
+                };
+            }
+            HudTextSlot::BlindRight => {
+                **text = match locale {
+                    UiLocale::Ko => format!("우측 사각: {} ▶", snap.blind_spot.right_enemies),
+                    UiLocale::En => format!("RIGHT: {} ▶", snap.blind_spot.right_enemies),
+                };
+            }
+            HudTextSlot::BlindCueLine => {
+                if !snap.blind_spot.cue_descriptions.is_empty() {
+                    **text = snap.blind_spot.cue_descriptions.join(" | ");
+                    *color = TextColor(Color::srgb(1.0, 0.38, 0.32));
+                } else if snap.blind_spot.total_out_of_fov() > 0 {
+                    **text = match locale {
+                        UiLocale::Ko => format!(
+                            "OUT_OF_FOV 사각 주의: 시야 밖 적 {}명 기동 중",
+                            snap.blind_spot.total_out_of_fov()
+                        ),
+                        UiLocale::En => format!(
+                            "OUT_OF_FOV Alert: {} enemy(s) outside ±55° cone",
+                            snap.blind_spot.total_out_of_fov()
+                        ),
+                    };
+                    *color = TextColor(Color::srgb(1.0, 0.80, 0.28));
+                } else {
+                    **text = match locale {
+                        UiLocale::Ko => "OUT_OF_FOV 사각 청각 레이더: 이상 없음".to_string(),
+                        UiLocale::En => "OUT_OF_FOV Blind-Spot Audio: Clear".to_string(),
+                    };
+                    *color = TextColor(Color::srgb(0.56, 0.72, 0.64));
+                }
+            }
+            HudTextSlot::RingLegend => {
+                **text = match locale {
+                    UiLocale::Ko => {
+                        "거리 링: [보라 0.5m 잡기] [황색 1.0m 근접] [적색 1.5m 타격] [녹색 4.0m 도주]"
+                            .to_string()
+                    }
+                    UiLocale::En => {
+                        "Rings: [0.5m Grapple] [1.0m Close] [1.5m Strike] [4.0m Escape]"
+                            .to_string()
+                    }
+                };
+            }
+            HudTextSlot::RecentLogsBody => {
+                if snap.recent_logs.is_empty() {
+                    **text = match locale {
+                        UiLocale::Ko => "최근 전투 로그 없음".to_string(),
+                        UiLocale::En => "No combat events yet".to_string(),
+                    };
+                } else {
+                    **text = snap.recent_logs.join("\n");
+                }
+            }
+            HudTextSlot::ReplayHeader => {
+                let total = client.world.replay.frames().len();
+                let cur = if total == 0 {
+                    0
+                } else {
+                    client.replay.cursor.min(total - 1) + 1
+                };
+                let play_tag = match (locale, client.replay.playing) {
+                    (UiLocale::Ko, true) => "▶ 자동 재생 중",
+                    (UiLocale::Ko, false) => "⏸ 일시정지 (스텝 모드)",
+                    (UiLocale::En, true) => "▶ AUTO-PLAYING",
+                    (UiLocale::En, false) => "⏸ PAUSED",
+                };
+                **text = format!(
+                    "{}   |   Frame {cur}/{total}   |   {play_tag}",
+                    format_outcome(client.world.outcome, locale)
+                );
+            }
+            HudTextSlot::ReplayFrameBody => {
+                if let Some(frame) = client.active_replay_frame() {
+                    let mut lines = vec![format!(
+                        "[Tick {:04}] Player pos=({:.2}, {:.2})m  yaw={:+.0}°  state={}",
+                        frame.tick, frame.player_pos.x, frame.player_pos.y, frame.look_angle_deg, frame.player_state_label
+                    )];
+                    let enemy_summary: Vec<String> = frame
+                        .enemies
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "#{} ({:.1},{:.1})m HP:{} [{}]",
+                                e.id, e.pos.x, e.pos.y, e.hp, e.state_label
+                            )
+                        })
+                        .collect();
+                    lines.push(enemy_summary.join("   |   "));
+                    **text = lines.join("\n");
+                } else {
+                    **text = String::new();
+                }
+            }
+            HudTextSlot::ReplayPrevBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "◀ 이전 (←)".to_string(),
+                    UiLocale::En => "<- Prev".to_string(),
+                };
+            }
+            HudTextSlot::ReplayPlayBtnLabel => {
+                **text = match (locale, client.replay.playing) {
+                    (UiLocale::Ko, true) => "⏸ 일시정지 (Space)".to_string(),
+                    (UiLocale::Ko, false) => "▶ 자동 재생 (Space)".to_string(),
+                    (UiLocale::En, true) => "Pause (Space)".to_string(),
+                    (UiLocale::En, false) => "Auto-Play (Space)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayNextBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "다음 (→) ▶".to_string(),
+                    UiLocale::En => "Next ->".to_string(),
+                };
+            }
+            HudTextSlot::ReplayCamBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "시점 전환 (C)".to_string(),
+                    UiLocale::En => "3D Cam (C)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayRestartBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "새 전투 (R)".to_string(),
+                    UiLocale::En => "Restart (R)".to_string(),
+                };
+            }
+        }
+    }
+}
+
+fn style_blind_sector_box(
+    enemy_count: usize,
+    urgent_cue: bool,
+    bg: &mut BackgroundColor,
+    border: &mut BorderColor,
+) {
+    if urgent_cue {
+        *bg = BackgroundColor(Color::srgba(0.62, 0.10, 0.12, 0.96));
+        *border = BorderColor(Color::srgb(1.0, 0.30, 0.28));
+    } else if enemy_count > 0 {
+        *bg = BackgroundColor(Color::srgba(0.46, 0.30, 0.06, 0.94));
+        *border = BorderColor(Color::srgb(1.0, 0.76, 0.18));
+    } else {
+        *bg = BackgroundColor(Color::srgba(0.10, 0.14, 0.19, 0.86));
+        *border = BorderColor(Color::srgba(0.26, 0.34, 0.44, 0.72));
+    }
+}

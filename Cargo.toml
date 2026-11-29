@@ -3,9 +3,16 @@ resolver = "2"
 members = [
     "crates/game_core",
     "crates/tui_client",
+    "crates/bevy_client",
 ]
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
