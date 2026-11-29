@@ -1,4 +1,5 @@
-//! Post-combat top-down replay viewer rendering frames from `ReplayBuffer`.
+//! Post-combat top-down replay viewer rendering frames from `ReplayBuffer`
+//! alongside the session health verdict and recent combat event log.
 
 use game_core::SimulationWorld;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -6,12 +7,23 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::i18n::I18n;
+use crate::ui_fpv::render_log_panel;
 
-pub fn render_replay(frame: &mut Frame, world: &SimulationWorld, cursor: usize, i18n: &I18n) {
+pub fn render_replay(
+    frame: &mut Frame,
+    world: &SimulationWorld,
+    cursor: usize,
+    i18n: &I18n,
+    log_path: &str,
+) {
     let s = i18n.s();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(10)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(9),
+        ])
         .split(frame.area());
 
     let total = world.replay.frames().len();
@@ -57,4 +69,48 @@ pub fn render_replay(frame: &mut Frame, world: &SimulationWorld, cursor: usize, 
             .title(s.replay_body_title.as_str()),
     );
     frame.render_widget(body, chunks[1]);
+
+    render_log_panel(frame, chunks[2], world, i18n, log_path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Locale;
+    use game_core::combat::GameOutcome;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn replay_screen_renders_log_panel_and_saved_path_in_ko_and_en() {
+        let mut world = SimulationWorld::default_1v3_scenario();
+        world.outcome = GameOutcome::VictoryEscape;
+
+        for (locale, expected) in [
+            (Locale::Ko, "자동 저장 파일: logs/combat_replay.jsonl"),
+            (Locale::En, "Session Log File: logs/combat_replay.jsonl"),
+        ] {
+            let i18n = I18n::load(locale);
+            let backend = TestBackend::new(120, 28);
+            let mut terminal = Terminal::new(backend).expect("TestBackend");
+            terminal
+                .draw(|frame| {
+                    render_replay(frame, &world, 0, &i18n, "logs/combat_replay.jsonl");
+                })
+                .expect("render_replay");
+
+            let buf = terminal.backend().buffer();
+            let mut screen = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    screen.push_str(sym);
+                    x += if sym.chars().any(|c| c > '\u{2E7F}') { 2 } else { 1 };
+                }
+                screen.push('\n');
+            }
+            assert!(screen.contains(expected));
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! Console TUI prototype entry point (`ratatui` + `crossterm`).
 
 mod i18n;
+mod logger;
 mod ui_fpv;
 mod ui_replay;
 
@@ -16,6 +17,7 @@ use crossterm::terminal::{
 use game_core::combat::GameOutcome;
 use game_core::SimulationWorld;
 use i18n::{I18n, Locale};
+use logger::SessionLogger;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -57,6 +59,8 @@ fn run_app(
     i18n: &mut I18n,
 ) -> io::Result<()> {
     let mut world = SimulationWorld::default_1v3_scenario();
+    let mut logger = SessionLogger::default_logs_dir()?;
+    logger.sync_world(&world)?;
     let mut selected_idx: usize = 0;
     let mut replay_cursor: usize = 0;
 
@@ -65,12 +69,13 @@ fn run_app(
         if selected_idx >= commands.len() && !commands.is_empty() {
             selected_idx = commands.len() - 1;
         }
+        let log_path = logger.display_path();
 
         terminal.draw(|frame| {
             if world.outcome == GameOutcome::Ongoing {
-                ui_fpv::render_fpv(frame, &world, &commands, selected_idx, i18n);
+                ui_fpv::render_fpv(frame, &world, &commands, selected_idx, i18n, &log_path);
             } else {
-                ui_replay::render_replay(frame, &world, replay_cursor, i18n);
+                ui_replay::render_replay(frame, &world, replay_cursor, i18n, &log_path);
             }
         })?;
 
@@ -106,6 +111,7 @@ fn run_app(
                             if let Some(cmd) = commands.get(selected_idx).cloned() {
                                 world.apply_command(cmd);
                                 world.run_until_decision(40);
+                                logger.sync_world(&world)?;
                                 selected_idx = 0;
                             }
                         }
@@ -123,7 +129,10 @@ fn run_app(
                             }
                         }
                         KeyCode::Char('r') => {
+                            logger.finalize(&world)?;
                             world = SimulationWorld::default_1v3_scenario();
+                            logger = SessionLogger::default_logs_dir()?;
+                            logger.sync_world(&world)?;
                             selected_idx = 0;
                             replay_cursor = 0;
                         }
@@ -134,5 +143,6 @@ fn run_app(
         }
     }
 
+    logger.finalize(&world)?;
     Ok(())
 }

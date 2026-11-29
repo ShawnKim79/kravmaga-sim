@@ -3,12 +3,15 @@
 use std::fs;
 use std::path::Path;
 
-use game_core::combat::GameOutcome;
+use game_core::combat::{GameOutcome, GrappleResolution, StrikeResolution};
+use game_core::log::{
+    AnomalyKind, CombatEvent, CombatLogEntry, EnemyAttackKind, EnemyAttackOutcome,
+};
 use game_core::state::{
     DefenseState, Direction, EnemyRole, EnemyState, EngagingState, OffenseState, PlayerState,
     StrikeZone,
 };
-use game_core::timeline::PlayerCommand;
+use game_core::timeline::{DecisionPoint, PlayerCommand};
 use serde::Deserialize;
 
 const EN_EMBEDDED: &str = include_str!("../locales/en.json");
@@ -106,6 +109,59 @@ pub struct LocaleStrings {
     pub player_intercept_react: String,
     pub player_recovery: String,
     pub player_stagger: String,
+    pub log_panel_title: String,
+    pub health_status_healthy: String,
+    pub health_status_anomaly: String,
+    pub log_file_path_line: String,
+    pub log_empty: String,
+    pub anomaly_alert_prefix: String,
+    pub anomaly_min_dist: String,
+    pub anomaly_empty_cmds: String,
+    pub anomaly_invalid_hp_player: String,
+    pub anomaly_invalid_hp_enemy: String,
+    pub anomaly_non_finite_player: String,
+    pub anomaly_non_finite_enemy: String,
+    pub anomaly_inconsistent_neutralized: String,
+    pub log_init: String,
+    pub log_cmd: String,
+    pub log_player_state: String,
+    pub log_enemy_state: String,
+    pub log_player_strike: String,
+    pub log_player_grapple: String,
+    pub log_enemy_attack: String,
+    pub log_decision: String,
+    pub log_outcome: String,
+    pub log_tick: String,
+    pub log_anomaly: String,
+    pub strike_res_hit: String,
+    pub strike_res_counter: String,
+    pub strike_res_guarded: String,
+    pub res_out_of_range: String,
+    pub grapple_res_clinched: String,
+    pub enemy_atk_strike: String,
+    pub enemy_atk_grapple: String,
+    pub enemy_res_hit: String,
+    pub enemy_res_blind_hit: String,
+    pub enemy_res_guarded: String,
+    pub enemy_res_slipped: String,
+    pub decision_action_done: String,
+    pub decision_fov_threat: String,
+    pub decision_blind_cue: String,
+    pub decision_intercept: String,
+    pub state_code_turn_head: String,
+    pub state_code_approach: String,
+    pub state_code_strike: String,
+    pub state_code_feint: String,
+    pub state_code_grapple: String,
+    pub state_code_guard_counter: String,
+    pub state_code_parry_slip: String,
+    pub state_code_intercept_react: String,
+    pub state_code_recovery: String,
+    pub state_code_stagger: String,
+    pub state_code_advance: String,
+    pub state_code_guard: String,
+    pub state_code_telegraph: String,
+    pub state_code_recover: String,
 }
 
 /// Holds both English and Korean resource bundles loaded from `locales/*.json`.
@@ -307,6 +363,268 @@ impl I18n {
                 .replace("{ticks}", &remaining_ticks.to_string()),
         }
     }
+
+    /// Formats canonical state label strings emitted in `CombatEvent` transitions.
+    pub fn fmt_state_code<'a>(&'a self, code: &'a str) -> &'a str {
+        let s = self.s();
+        match code {
+            "OBSERVE" => &s.player_observe,
+            "TURN_HEAD" => &s.state_code_turn_head,
+            "TARGET_SELECT" => &s.player_target_select,
+            "APPROACH" => &s.state_code_approach,
+            "STRIKE" => &s.state_code_strike,
+            "FEINT" => &s.state_code_feint,
+            "GRAPPLE" => &s.state_code_grapple,
+            "GUARD_COUNTER" => &s.state_code_guard_counter,
+            "PARRY_SLIP" => &s.state_code_parry_slip,
+            "INTERCEPT_REACT" => &s.state_code_intercept_react,
+            "RECOVERY" => &s.state_code_recovery,
+            "STAGGER" => &s.state_code_stagger,
+            "STALK" => &s.enemy_stalk,
+            "ADVANCE" => &s.state_code_advance,
+            "GUARD" => &s.state_code_guard,
+            "TELEGRAPH" => &s.state_code_telegraph,
+            "RECOVER" => &s.state_code_recover,
+            "BLOCKED" => &s.enemy_blocked,
+            "NEUTRALIZED" => &s.enemy_neutralized,
+            other => other,
+        }
+    }
+
+    /// Formats a simulation [`AnomalyKind`] into localized Korean or English text.
+    pub fn fmt_anomaly(&self, kind: &AnomalyKind) -> String {
+        let s = self.s();
+        match kind {
+            AnomalyKind::MinDistanceViolation {
+                enemy_id,
+                distance_m,
+                min_allowed_m,
+            } => s
+                .anomaly_min_dist
+                .replace("{id}", &enemy_id.to_string())
+                .replace("{dist}", &format!("{distance_m:.2}"))
+                .replace("{min}", &format!("{min_allowed_m:.2}")),
+            AnomalyKind::EmptyCommandsWhileOngoing => s.anomaly_empty_cmds.clone(),
+            AnomalyKind::InvalidHpRange {
+                entity_id: None,
+                hp,
+                max_hp,
+            } => s
+                .anomaly_invalid_hp_player
+                .replace("{hp}", &hp.to_string())
+                .replace("{max_hp}", &max_hp.to_string()),
+            AnomalyKind::InvalidHpRange {
+                entity_id: Some(id),
+                hp,
+                max_hp,
+            } => s
+                .anomaly_invalid_hp_enemy
+                .replace("{id}", &id.to_string())
+                .replace("{hp}", &hp.to_string())
+                .replace("{max_hp}", &max_hp.to_string()),
+            AnomalyKind::NonFiniteSpatialState { entity_id: None } => {
+                s.anomaly_non_finite_player.clone()
+            }
+            AnomalyKind::NonFiniteSpatialState {
+                entity_id: Some(id),
+            } => s.anomaly_non_finite_enemy.replace("{id}", &id.to_string()),
+            AnomalyKind::InconsistentNeutralizedState {
+                enemy_id,
+                hp,
+                state_label,
+            } => s
+                .anomaly_inconsistent_neutralized
+                .replace("{id}", &enemy_id.to_string())
+                .replace("{state}", self.fmt_state_code(state_label))
+                .replace("{hp}", &hp.to_string()),
+        }
+    }
+
+    /// Formats a single [`CombatLogEntry`] line in the active locale.
+    pub fn fmt_combat_log(&self, entry: &CombatLogEntry) -> String {
+        let s = self.s();
+        let tick_str = format!("{:04}", entry.tick);
+        match &entry.event {
+            CombatEvent::ScenarioInitialized {
+                player_hp,
+                enemy_count,
+            } => s
+                .log_init
+                .replace("{tick}", &tick_str)
+                .replace("{hp}", &player_hp.to_string())
+                .replace("{enemies}", &enemy_count.to_string()),
+            CombatEvent::CommandApplied {
+                command,
+                prev_player_state,
+                next_player_state,
+                ..
+            } => s
+                .log_cmd
+                .replace("{tick}", &tick_str)
+                .replace("{cmd}", &self.fmt_command(command))
+                .replace("{from}", self.fmt_state_code(prev_player_state))
+                .replace("{to}", self.fmt_state_code(next_player_state)),
+            CombatEvent::PlayerStateChanged { from, to } => s
+                .log_player_state
+                .replace("{tick}", &tick_str)
+                .replace("{from}", self.fmt_state_code(from))
+                .replace("{to}", self.fmt_state_code(to)),
+            CombatEvent::EnemyStateChanged {
+                enemy_id,
+                from,
+                to,
+                distance_m,
+            } => s
+                .log_enemy_state
+                .replace("{tick}", &tick_str)
+                .replace("{id}", &enemy_id.to_string())
+                .replace("{from}", self.fmt_state_code(from))
+                .replace("{to}", self.fmt_state_code(to))
+                .replace("{dist}", &format!("{distance_m:.2}")),
+            CombatEvent::PlayerStrikeResolved {
+                target_id,
+                zone,
+                resolution,
+                ..
+            } => s
+                .log_player_strike
+                .replace("{tick}", &tick_str)
+                .replace("{id}", &target_id.to_string())
+                .replace("{zone}", self.fmt_zone(*zone))
+                .replace("{res}", &self.fmt_strike_resolution(*resolution)),
+            CombatEvent::PlayerGrappleResolved {
+                target_id,
+                resolution,
+                ..
+            } => s
+                .log_player_grapple
+                .replace("{tick}", &tick_str)
+                .replace("{id}", &target_id.to_string())
+                .replace("{res}", &self.fmt_grapple_resolution(*resolution)),
+            CombatEvent::EnemyAttackResolved {
+                enemy_id,
+                kind,
+                outcome,
+                player_hp_before,
+                player_hp_after,
+                ..
+            } => s
+                .log_enemy_attack
+                .replace("{tick}", &tick_str)
+                .replace("{id}", &enemy_id.to_string())
+                .replace("{kind}", self.fmt_enemy_attack_kind(*kind))
+                .replace("{res}", &self.fmt_enemy_attack_outcome(*outcome))
+                .replace("{before}", &player_hp_before.to_string())
+                .replace("{after}", &player_hp_after.to_string()),
+            CombatEvent::DecisionPointTriggered { reason } => s
+                .log_decision
+                .replace("{tick}", &tick_str)
+                .replace("{reason}", &self.fmt_decision_point(reason)),
+            CombatEvent::OutcomeChanged { from, to } => s
+                .log_outcome
+                .replace("{tick}", &tick_str)
+                .replace("{from}", self.fmt_outcome(*from))
+                .replace("{to}", self.fmt_outcome(*to)),
+            CombatEvent::TickStepped {
+                player_state,
+                player_hp,
+                active_enemies,
+                ..
+            } => s
+                .log_tick
+                .replace("{tick}", &tick_str)
+                .replace("{state}", self.fmt_state_code(player_state))
+                .replace("{hp}", &player_hp.to_string())
+                .replace("{enemies}", &active_enemies.to_string()),
+            CombatEvent::AnomalyDetected { kind } => s
+                .log_anomaly
+                .replace("{tick}", &tick_str)
+                .replace("{desc}", &self.fmt_anomaly(kind)),
+        }
+    }
+
+    fn fmt_strike_resolution(&self, res: StrikeResolution) -> String {
+        let s = self.s();
+        match res {
+            StrikeResolution::Hit {
+                damage,
+                stagger_ticks,
+            } => s
+                .strike_res_hit
+                .replace("{dmg}", &damage.to_string())
+                .replace("{stagger}", &stagger_ticks.to_string()),
+            StrikeResolution::CounterHit {
+                damage,
+                stagger_ticks,
+            } => s
+                .strike_res_counter
+                .replace("{dmg}", &damage.to_string())
+                .replace("{stagger}", &stagger_ticks.to_string()),
+            StrikeResolution::Guarded { penetrated_stagger } => s
+                .strike_res_guarded
+                .replace("{stagger}", &penetrated_stagger.to_string()),
+            StrikeResolution::OutOfRange => s.res_out_of_range.clone(),
+        }
+    }
+
+    fn fmt_grapple_resolution(&self, res: GrappleResolution) -> String {
+        let s = self.s();
+        match res {
+            GrappleResolution::Clinched {
+                damage,
+                stagger_ticks,
+            } => s
+                .grapple_res_clinched
+                .replace("{dmg}", &damage.to_string())
+                .replace("{stagger}", &stagger_ticks.to_string()),
+            GrappleResolution::OutOfRange => s.res_out_of_range.clone(),
+        }
+    }
+
+    fn fmt_enemy_attack_kind(&self, kind: EnemyAttackKind) -> &str {
+        let s = self.s();
+        match kind {
+            EnemyAttackKind::Strike => &s.enemy_atk_strike,
+            EnemyAttackKind::Grapple => &s.enemy_atk_grapple,
+        }
+    }
+
+    fn fmt_enemy_attack_outcome(&self, outcome: EnemyAttackOutcome) -> String {
+        let s = self.s();
+        match outcome {
+            EnemyAttackOutcome::HitPlayer {
+                damage,
+                blind_spot: true,
+            } => s.enemy_res_blind_hit.replace("{dmg}", &damage.to_string()),
+            EnemyAttackOutcome::HitPlayer {
+                damage,
+                blind_spot: false,
+            } => s.enemy_res_hit.replace("{dmg}", &damage.to_string()),
+            EnemyAttackOutcome::GuardedByPlayer => s.enemy_res_guarded.clone(),
+            EnemyAttackOutcome::SlippedByPlayer {
+                enemy_stagger_ticks,
+            } => s
+                .enemy_res_slipped
+                .replace("{stagger}", &enemy_stagger_ticks.to_string()),
+            EnemyAttackOutcome::MissedOutOfRange => s.res_out_of_range.clone(),
+        }
+    }
+
+    fn fmt_decision_point(&self, reason: &DecisionPoint) -> String {
+        let s = self.s();
+        match reason {
+            DecisionPoint::PlayerActionComplete => s.decision_action_done.clone(),
+            DecisionPoint::InFovThreatStarted { enemy_id } => {
+                s.decision_fov_threat.replace("{id}", &enemy_id.to_string())
+            }
+            DecisionPoint::BlindSpotAudioCue { enemy_id } => {
+                s.decision_blind_cue.replace("{id}", &enemy_id.to_string())
+            }
+            DecisionPoint::ThirdPartyIntercept { intruder_id } => s
+                .decision_intercept
+                .replace("{id}", &intruder_id.to_string()),
+        }
+    }
 }
 
 fn load_bundle(filename: &str, fallback: &str) -> LocaleStrings {
@@ -324,4 +642,234 @@ fn load_bundle(filename: &str, fallback: &str) -> LocaleStrings {
     }
 
     serde_json::from_str(fallback).expect("embedded locale resource must be valid JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_and_disk_locale_bundles_parse_cleanly_for_ko_and_en() {
+        let en: LocaleStrings =
+            serde_json::from_str(EN_EMBEDDED).expect("embedded en.json must parse");
+        let ko: LocaleStrings =
+            serde_json::from_str(KO_EMBEDDED).expect("embedded ko.json must parse");
+
+        assert!(en.log_panel_title.contains("Recent Combat Events"));
+        assert!(ko.log_panel_title.contains("최근 전투 이벤트"));
+        assert!(en.health_status_healthy.contains("HEALTHY"));
+        assert!(ko.health_status_healthy.contains("정상"));
+        assert!(en.health_status_anomaly.contains("ANOMALY"));
+        assert!(ko.health_status_anomaly.contains("이상"));
+        assert!(en.log_file_path_line.contains("{path}"));
+        assert!(ko.log_file_path_line.contains("{path}"));
+    }
+
+    #[test]
+    fn formats_combat_events_and_anomalies_in_both_locales() {
+        let mut i18n = I18n::load(Locale::Ko);
+
+        let strike_entry = CombatLogEntry {
+            seq: 4,
+            tick: 12,
+            event: CombatEvent::PlayerStrikeResolved {
+                target_id: 1,
+                zone: StrikeZone::Low,
+                after_feint: true,
+                distance_m: Some(0.8),
+                resolution: StrikeResolution::CounterHit {
+                    damage: 25,
+                    stagger_ticks: 42,
+                },
+                enemy_hp_before: Some(80),
+                enemy_hp_after: Some(55),
+            },
+            nearest_enemy_distance_m: Some(0.8),
+            enemy_distances: vec![(1, 0.8)],
+            anomaly: None,
+        };
+
+        let anomaly = AnomalyKind::MinDistanceViolation {
+            enemy_id: 2,
+            distance_m: 0.12,
+            min_allowed_m: 0.35,
+        };
+        let anomaly_entry = CombatLogEntry {
+            seq: 5,
+            tick: 13,
+            event: CombatEvent::AnomalyDetected {
+                kind: anomaly.clone(),
+            },
+            nearest_enemy_distance_m: Some(0.12),
+            enemy_distances: vec![(2, 0.12)],
+            anomaly: Some(anomaly.clone()),
+        };
+
+        let ko_strike = i18n.fmt_combat_log(&strike_entry);
+        assert!(ko_strike.contains("[T0012]"));
+        assert!(ko_strike.contains("타격 판정"));
+        assert!(ko_strike.contains("카운터 적중"));
+
+        let ko_anom = i18n.fmt_combat_log(&anomaly_entry);
+        assert!(ko_anom.contains("이상 감지"));
+        assert!(ko_anom.contains("최소 교전 거리 위반"));
+        assert!(i18n
+            .fmt_anomaly(&AnomalyKind::EmptyCommandsWhileOngoing)
+            .contains("선택 가능한 행동"));
+
+        i18n.toggle();
+        assert_eq!(i18n.locale, Locale::En);
+
+        let en_strike = i18n.fmt_combat_log(&strike_entry);
+        assert!(en_strike.contains("[T0012]"));
+        assert!(en_strike.contains("Strike -> Enemy #1"));
+        assert!(en_strike.contains("Counter Hit"));
+
+        let en_anom = i18n.fmt_combat_log(&anomaly_entry);
+        assert!(en_anom.contains("[ANOMALY]"));
+        assert!(en_anom.contains("Min combat distance violation"));
+        assert!(i18n
+            .fmt_anomaly(&AnomalyKind::EmptyCommandsWhileOngoing)
+            .contains("No available commands"));
+    }
+
+    #[test]
+    fn all_event_and_anomaly_variants_leave_no_unreplaced_placeholders() {
+        use game_core::state::Vec2;
+
+        let sample_anomalies = vec![
+            AnomalyKind::MinDistanceViolation {
+                enemy_id: 1,
+                distance_m: 0.20,
+                min_allowed_m: 0.35,
+            },
+            AnomalyKind::EmptyCommandsWhileOngoing,
+            AnomalyKind::InvalidHpRange {
+                entity_id: None,
+                hp: -1,
+                max_hp: 100,
+            },
+            AnomalyKind::InvalidHpRange {
+                entity_id: Some(2),
+                hp: 999,
+                max_hp: 70,
+            },
+            AnomalyKind::NonFiniteSpatialState { entity_id: None },
+            AnomalyKind::NonFiniteSpatialState {
+                entity_id: Some(3),
+            },
+            AnomalyKind::InconsistentNeutralizedState {
+                enemy_id: 1,
+                hp: 0,
+                state_label: "STALK".to_string(),
+            },
+        ];
+
+        let sample_events = vec![
+            CombatEvent::ScenarioInitialized {
+                player_hp: 100,
+                enemy_count: 3,
+            },
+            CombatEvent::CommandApplied {
+                command: PlayerCommand::Approach { target_id: 1 },
+                prev_player_state: "OBSERVE".to_string(),
+                next_player_state: "APPROACH".to_string(),
+                available_command_count: 5,
+            },
+            CombatEvent::PlayerStateChanged {
+                from: "APPROACH".to_string(),
+                to: "RECOVERY".to_string(),
+            },
+            CombatEvent::EnemyStateChanged {
+                enemy_id: 1,
+                from: "STALK".to_string(),
+                to: "TELEGRAPH".to_string(),
+                distance_m: 0.95,
+            },
+            CombatEvent::PlayerStrikeResolved {
+                target_id: 1,
+                zone: StrikeZone::High,
+                after_feint: false,
+                distance_m: Some(0.95),
+                resolution: StrikeResolution::Guarded {
+                    penetrated_stagger: 0,
+                },
+                enemy_hp_before: Some(80),
+                enemy_hp_after: Some(80),
+            },
+            CombatEvent::PlayerGrappleResolved {
+                target_id: 1,
+                distance_m: Some(0.45),
+                resolution: GrappleResolution::Clinched {
+                    damage: 15,
+                    stagger_ticks: 24,
+                },
+                enemy_hp_before: Some(80),
+                enemy_hp_after: Some(65),
+            },
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 2,
+                kind: EnemyAttackKind::Strike,
+                distance_m: 1.1,
+                outcome: EnemyAttackOutcome::HitPlayer {
+                    damage: 18,
+                    blind_spot: true,
+                },
+                player_hp_before: 100,
+                player_hp_after: 82,
+            },
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 1,
+                kind: EnemyAttackKind::Grapple,
+                distance_m: 0.45,
+                outcome: EnemyAttackOutcome::SlippedByPlayer {
+                    enemy_stagger_ticks: 12,
+                },
+                player_hp_before: 82,
+                player_hp_after: 82,
+            },
+            CombatEvent::DecisionPointTriggered {
+                reason: DecisionPoint::ThirdPartyIntercept { intruder_id: 2 },
+            },
+            CombatEvent::OutcomeChanged {
+                from: GameOutcome::Ongoing,
+                to: GameOutcome::VictoryEscape,
+            },
+            CombatEvent::TickStepped {
+                player_state: "OBSERVE".to_string(),
+                player_hp: 82,
+                player_pos: Vec2::ZERO,
+                active_enemies: 3,
+                cues_emitted: 1,
+                paused_at: Some(DecisionPoint::PlayerActionComplete),
+                outcome: GameOutcome::Ongoing,
+            },
+        ];
+
+        for locale in [Locale::Ko, Locale::En] {
+            let i18n = I18n::load(locale);
+            for kind in &sample_anomalies {
+                let text = i18n.fmt_anomaly(kind);
+                assert!(
+                    !text.contains('{') && !text.contains('}'),
+                    "unreplaced placeholder in {locale:?} anomaly: {text}"
+                );
+            }
+            for (idx, event) in sample_events.iter().enumerate() {
+                let entry = CombatLogEntry {
+                    seq: idx as u64,
+                    tick: idx as u64,
+                    event: event.clone(),
+                    nearest_enemy_distance_m: Some(0.95),
+                    enemy_distances: vec![(1, 0.95)],
+                    anomaly: None,
+                };
+                let text = i18n.fmt_combat_log(&entry);
+                assert!(
+                    !text.contains('{') && !text.contains('}'),
+                    "unreplaced placeholder in {locale:?} log: {text}"
+                );
+            }
+        }
+    }
 }
