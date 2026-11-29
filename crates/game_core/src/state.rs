@@ -1,0 +1,231 @@
+//! Player HFSM, Enemy FSM, roles, and spatial primitives.
+
+pub type Tick = u64;
+pub type EntityId = u32;
+
+/// 2D world-space coordinate / vector in meters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn distance(self, other: Self) -> f32 {
+        let dx = other.x - self.x;
+        let dy = other.y - self.y;
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Angle in degrees from `self` toward `other` in `[-180, 180]`.
+    /// `0°` points along `+X`, `90°` along `+Y`.
+    pub fn angle_to_deg(self, other: Self) -> f32 {
+        let dx = other.x - self.x;
+        let dy = other.y - self.y;
+        dy.atan2(dx).to_degrees()
+    }
+
+    /// Moves `self` toward `target` by up to `step` meters.
+    pub fn move_toward(self, target: Self, step: f32) -> Self {
+        let dist = self.distance(target);
+        if dist <= step || dist <= f32::EPSILON {
+            return target;
+        }
+        let ratio = step / dist;
+        Self {
+            x: self.x + (target.x - self.x) * ratio,
+            y: self.y + (target.y - self.y) * ratio,
+        }
+    }
+}
+
+/// Relative direction for head turns, slips, and audio sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Back,
+    Front,
+}
+
+/// Krav Maga strike target zones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrikeZone {
+    /// Face / neck
+    High,
+    /// Solar plexus / abdomen
+    Mid,
+    /// Groin / knee (50% stagger penetration through frontal guard)
+    Low,
+}
+
+/// Player Hierarchical Finite State Machine (HFSM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerState {
+    /// Default hub: waiting or scanning surroundings.
+    Observe,
+    /// Turning head toward a direction (leaves frontal defense open).
+    TurnHead {
+        dir: Direction,
+        remaining_ticks: u64,
+    },
+    /// Selecting or switching primary target among `IN_FOV` enemies.
+    TargetSelect,
+    /// Active engagement sub-states.
+    Engaging(EngagingState),
+    /// Post-action recovery (no defense/evasion allowed).
+    Recovery { remaining_ticks: u64 },
+    /// Hit-stun / stagger (no defense/evasion allowed).
+    Stagger {
+        remaining_ticks: u64,
+        blind_hits_taken: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngagingState {
+    Approach {
+        target_id: EntityId,
+        remaining_ticks: u64,
+    },
+    Offense(OffenseState),
+    Defense(DefenseState),
+    /// Forced timeline pause when a third-party enemy (`Enemy_B`) intrudes.
+    InterceptReact {
+        intruder_id: EntityId,
+        interrupted_target: Option<EntityId>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffenseState {
+    Strike {
+        target_id: EntityId,
+        zone: StrikeZone,
+        remaining_ticks: u64,
+        after_feint: bool,
+    },
+    Feint {
+        target_id: EntityId,
+        remaining_ticks: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefenseState {
+    GuardCounter {
+        remaining_ticks: u64,
+        counter_ready: bool,
+    },
+    ParrySlip {
+        dir: Direction,
+        remaining_ticks: u64,
+    },
+}
+
+/// Player entity state.
+#[derive(Debug, Clone)]
+pub struct Player {
+    pub pos: Vec2,
+    /// Facing angle in degrees (`0°` = +X).
+    pub look_angle_deg: f32,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub target_id: Option<EntityId>,
+    pub state: PlayerState,
+    /// True immediately after a completed `FEINT` so the next `STRIKE` bypasses guard.
+    pub feint_primed: bool,
+}
+
+impl Player {
+    pub fn new(pos: Vec2, look_angle_deg: f32, max_hp: i32) -> Self {
+        Self {
+            pos,
+            look_angle_deg,
+            hp: max_hp,
+            max_hp,
+            target_id: None,
+            state: PlayerState::Observe,
+            feint_primed: false,
+        }
+    }
+}
+
+/// 1:N AI role slots preventing unfair simultaneous dogpiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnemyRole {
+    /// Max 1: frontal engagement.
+    Engager,
+    /// Max 1: flanks into `OUT_OF_FOV` to attempt `INTERCEPT`.
+    Flanker,
+    /// Remaining enemies: circle at mid-range waiting for openings.
+    Circler,
+}
+
+/// Enemy Finite State Machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnemyState {
+    Stalk,
+    Advance { remaining_ticks: u64 },
+    /// Wind-up before strike; emits audio cue if `OUT_OF_FOV`.
+    Telegraph { remaining_ticks: u64 },
+    Strike { remaining_ticks: u64 },
+    Recover { remaining_ticks: u64 },
+    Stagger { remaining_ticks: u64 },
+    /// Occluded behind another enemy (Body Block rule).
+    Blocked,
+    /// Permanently neutralized (`HP <= 0`).
+    Neutralized,
+}
+
+/// Enemy entity state.
+#[derive(Debug, Clone)]
+pub struct Enemy {
+    pub id: EntityId,
+    pub name: String,
+    pub pos: Vec2,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub role: EnemyRole,
+    pub state: EnemyState,
+    /// Last known position/velocity remembered by the player before leaving FOV.
+    pub last_seen_pos: Option<Vec2>,
+}
+
+impl Enemy {
+    pub fn new(
+        id: EntityId,
+        name: impl Into<String>,
+        pos: Vec2,
+        max_hp: i32,
+        role: EnemyRole,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            pos,
+            hp: max_hp,
+            max_hp,
+            role,
+            state: EnemyState::Stalk,
+            last_seen_pos: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.hp > 0 && !matches!(self.state, EnemyState::Neutralized)
+    }
+
+    pub fn stagger_remaining(&self) -> u64 {
+        match self.state {
+            EnemyState::Stagger { remaining_ticks } => remaining_ticks,
+            _ => 0,
+        }
+    }
+}
