@@ -13,10 +13,221 @@ use game_core::state::{Enemy, EnemyRole, EnemyState, EntityId, PlayerState};
 /// Base world-Y height (meters) of the pelvis pivot when standing with `hip_offset_y = 0.0`.
 pub const PELVIS_BASE_HEIGHT_M: f32 = 0.84;
 
-const UPPER_ARM_LEN_M: f32 = 0.26;
-const FOREARM_LEN_M: f32 = 0.24;
-const THIGH_LEN_M: f32 = 0.40;
-const SHIN_LEN_M: f32 = 0.39;
+pub const UPPER_ARM_LEN_M: f32 = 0.26;
+pub const FOREARM_LEN_M: f32 = 0.24;
+pub const FIST_TIP_OFFSET_Y: f32 = -FOREARM_LEN_M - 0.035;
+pub const THIGH_LEN_M: f32 = 0.40;
+pub const SHIN_LEN_M: f32 = 0.39;
+pub const FOOT_HALF_HEIGHT_M: f32 = 0.040;
+pub const FOOT_SOLE_OFFSET_Y: f32 = -0.070;
+
+pub const HIP_PIVOT_X: f32 = 0.105;
+pub const HIP_PIVOT_Y: f32 = -0.03;
+pub const WAIST_PIVOT_Y: f32 = 0.11;
+pub const HEAD_PIVOT_Y: f32 = 0.45;
+pub const SHOULDER_PIVOT_X: f32 = 0.235;
+pub const SHOULDER_PIVOT_Y: f32 = 0.40;
+
+/// Core torso cylinder parameters in `EnemyTorsoJoint` local space `(center_y_min, center_y_max, z_offset, core_radius_m)`.
+pub const TORSO_CORE_Y_MIN_M: f32 = 0.02;
+pub const TORSO_CORE_Y_MAX_M: f32 = 0.44;
+pub const TORSO_CORE_Z_OFFSET_M: f32 = -0.01;
+pub const TORSO_CORE_RADIUS_M: f32 = 0.105;
+
+/// Head collision sphere parameters in `EnemyHeadJoint` local space.
+pub const HEAD_SPHERE_CENTER_LOCAL: Vec3 = Vec3::new(0.0, 0.195, -0.012);
+pub const HEAD_SPHERE_RADIUS_M: f32 = 0.105;
+
+/// Validates that an [`EnemyPoseSpec`] obeys human anatomical joint Range-of-Motion (ROM) limits.
+///
+/// Enforces:
+/// - All angles and offsets are finite.
+/// - Elbows (`left_elbow_pitch_rad`, `right_elbow_pitch_rad`): `[-0.05, 2.50]` rad (no backward hyperextension).
+/// - Knees (`left_knee_pitch_rad`, `right_knee_pitch_rad`): `[-2.50, 0.05]` rad (no bird-knee forward hyperextension).
+/// - Waist `(pitch, yaw, roll)` and head `(pitch, yaw, roll)` within realistic human spinal/cervical ranges.
+/// - Hips `(pitch, yaw, roll)` within realistic martial-arts kick/lunge ranges.
+/// - Shoulders `(pitch, yaw, roll)` and pelvis offsets/orientations within realistic standing or downed ranges.
+pub fn validate_pose_biomechanics(
+    name: &str,
+    pose: &EnemyPoseSpec,
+    is_downed: bool,
+) -> Result<(), String> {
+    let check_finite = |label: &str, v: f32| -> Result<(), String> {
+        if !v.is_finite() {
+            Err(format!("{name}: {label} is non-finite ({v})"))
+        } else {
+            Ok(())
+        }
+    };
+    let check_range = |label: &str, v: f32, min: f32, max: f32| -> Result<(), String> {
+        check_finite(label, v)?;
+        if v < min || v > max {
+            Err(format!(
+                "{name}: {label} = {v:.3} rad/m out of anatomical ROM [{min:.3}, {max:.3}]"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    // Pelvis / whole-body posture bounds
+    if is_downed {
+        check_range("hip_offset_y (downed)", pose.hip_offset_y, -0.85, 0.25)?;
+        check_range("lunge_offset_z (downed)", pose.lunge_offset_z, -0.85, 0.85)?;
+        check_range("torso_pitch_rad (downed)", pose.torso_pitch_rad, -1.80, 1.80)?;
+        check_range(
+            "torso_yaw_rad (downed)",
+            pose.torso_yaw_rad,
+            -std::f32::consts::PI,
+            std::f32::consts::PI,
+        )?;
+        check_range("torso_roll_rad (downed)", pose.torso_roll_rad, -1.60, 1.60)?;
+    } else {
+        check_range("hip_offset_y (standing)", pose.hip_offset_y, -0.45, 0.25)?;
+        check_range("lunge_offset_z (standing)", pose.lunge_offset_z, -0.65, 0.65)?;
+        check_range("torso_pitch_rad (standing)", pose.torso_pitch_rad, -0.75, 0.65)?;
+        check_range("torso_yaw_rad (standing)", pose.torso_yaw_rad, -1.60, 1.60)?;
+        check_range("torso_roll_rad (standing)", pose.torso_roll_rad, -0.60, 0.60)?;
+    }
+
+    // Waist (thoracolumbar spine relative to pelvis)
+    check_range("waist_pitch", pose.waist_euler[0], -0.65, 0.45)?;
+    check_range("waist_yaw", pose.waist_euler[1], -0.85, 0.85)?;
+    check_range("waist_roll", pose.waist_euler[2], -0.45, 0.45)?;
+
+    // Head (cervical spine relative to upper torso)
+    check_range("head_pitch", pose.head_euler[0], -0.75, 0.75)?;
+    check_range("head_yaw", pose.head_euler[1], -1.25, 1.25)?;
+    check_range("head_roll", pose.head_euler[2], -0.55, 0.55)?;
+
+    // Shoulders
+    for (side, arm) in [("left", pose.left_arm_euler), ("right", pose.right_arm_euler)] {
+        check_range(&format!("{side}_arm_pitch"), arm[0], -1.05, 3.15)?;
+        check_range(&format!("{side}_arm_yaw"), arm[1], -1.60, 1.60)?;
+        check_range(&format!("{side}_arm_roll"), arm[2], -2.60, 2.60)?;
+    }
+
+    // Elbows: flexion only (no backward hyperextension)
+    check_range("left_elbow_pitch_rad", pose.left_elbow_pitch_rad, -0.05, 2.50)?;
+    check_range("right_elbow_pitch_rad", pose.right_elbow_pitch_rad, -0.05, 2.50)?;
+
+    // Hips: martial-arts kick/lunge range (roll abduction outward vs limited adduction inward)
+    check_range("left_hip_pitch", pose.left_hip_euler[0], -0.85, 2.10)?;
+    check_range("left_hip_yaw", pose.left_hip_euler[1], -0.85, 0.85)?;
+    check_range("left_hip_roll", pose.left_hip_euler[2], -1.35, 0.45)?;
+
+    check_range("right_hip_pitch", pose.right_hip_euler[0], -0.85, 2.10)?;
+    check_range("right_hip_yaw", pose.right_hip_euler[1], -0.85, 0.85)?;
+    check_range("right_hip_roll", pose.right_hip_euler[2], -0.45, 1.35)?;
+
+    // Knees: backward flexion only (no bird-knee forward hyperextension)
+    check_range("left_knee_pitch_rad", pose.left_knee_pitch_rad, -2.50, 0.05)?;
+    check_range("right_knee_pitch_rad", pose.right_knee_pitch_rad, -2.50, 0.05)?;
+
+    Ok(())
+}
+
+/// Measured world-space kinematic metrics from Bevy `GlobalTransform` forward kinematics on a VF1 rig.
+#[derive(Debug, Clone, Copy)]
+pub struct RigKinematicsMetrics {
+    pub lowest_foot_y: f32,
+    pub left_ankle_y: f32,
+    pub right_ankle_y: f32,
+    pub left_fist_world: Vec3,
+    pub right_fist_world: Vec3,
+    pub min_torso_clearance_m: f32,
+    pub min_head_clearance_m: f32,
+}
+
+/// Evaluates world-space foot grounding and fist-to-torso/head self-clipping from real Bevy
+/// `GlobalTransform` matrices computed for a spawned VF1 rig.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rig_global_transforms(
+    name: &str,
+    torso_gtf: &GlobalTransform,
+    head_gtf: &GlobalTransform,
+    left_elbow_gtf: &GlobalTransform,
+    right_elbow_gtf: &GlobalTransform,
+    left_knee_gtf: &GlobalTransform,
+    right_knee_gtf: &GlobalTransform,
+    check_grounding: bool,
+) -> Result<RigKinematicsMetrics, String> {
+    let left_ankle_world = left_knee_gtf.transform_point(Vec3::new(0.0, -SHIN_LEN_M, 0.0));
+    let right_ankle_world = right_knee_gtf.transform_point(Vec3::new(0.0, -SHIN_LEN_M, 0.0));
+    let lowest_foot_y = left_ankle_world.y.min(right_ankle_world.y) - FOOT_HALF_HEIGHT_M;
+
+    if check_grounding && !(lowest_foot_y >= -0.05 && lowest_foot_y <= 0.22) {
+        return Err(format!(
+            "{name}: standing foot grounding violation: lowest_foot_y={lowest_foot_y:.4}m \
+             (left_ankle_y={:.4}m, right_ankle_y={:.4}m), expected [-0.05, 0.22]m",
+            left_ankle_world.y, right_ankle_world.y
+        ));
+    }
+
+    let left_fist_world = left_elbow_gtf.transform_point(Vec3::new(0.0, FIST_TIP_OFFSET_Y, 0.0));
+    let right_fist_world = right_elbow_gtf.transform_point(Vec3::new(0.0, FIST_TIP_OFFSET_Y, 0.0));
+
+    let torso_inv = torso_gtf.affine().inverse();
+    let head_inv = head_gtf.affine().inverse();
+
+    let mut min_torso_clearance_m = f32::INFINITY;
+    let mut min_head_clearance_m = f32::INFINITY;
+
+    for (side, fist_world) in [("left", left_fist_world), ("right", right_fist_world)] {
+        let p_torso = torso_inv.transform_point3(fist_world);
+        let dx = p_torso.x;
+        let dz = p_torso.z - TORSO_CORE_Z_OFFSET_M;
+        let radial = (dx * dx + dz * dz).sqrt();
+        let dy_outside = if p_torso.y < TORSO_CORE_Y_MIN_M {
+            TORSO_CORE_Y_MIN_M - p_torso.y
+        } else if p_torso.y > TORSO_CORE_Y_MAX_M {
+            p_torso.y - TORSO_CORE_Y_MAX_M
+        } else {
+            0.0
+        };
+        let torso_clearance = if dy_outside > 0.0 {
+            let dr = (radial - TORSO_CORE_RADIUS_M).max(0.0);
+            (dr * dr + dy_outside * dy_outside).sqrt()
+        } else {
+            radial - TORSO_CORE_RADIUS_M
+        };
+        min_torso_clearance_m = min_torso_clearance_m.min(torso_clearance);
+
+        if p_torso.y >= TORSO_CORE_Y_MIN_M
+            && p_torso.y <= TORSO_CORE_Y_MAX_M
+            && radial < TORSO_CORE_RADIUS_M
+        {
+            return Err(format!(
+                "{name}: {side} fist penetrates torso core cylinder: \
+                 local=({:.3}, {:.3}, {:.3}), radial={radial:.3}m < core_r={TORSO_CORE_RADIUS_M:.3}m",
+                p_torso.x, p_torso.y, p_torso.z
+            ));
+        }
+
+        let p_head = head_inv.transform_point3(fist_world);
+        let head_dist = (p_head - HEAD_SPHERE_CENTER_LOCAL).length();
+        let head_clearance = head_dist - HEAD_SPHERE_RADIUS_M;
+        min_head_clearance_m = min_head_clearance_m.min(head_clearance);
+
+        if head_dist < HEAD_SPHERE_RADIUS_M {
+            return Err(format!(
+                "{name}: {side} fist penetrates head sphere: \
+                 local=({:.3}, {:.3}, {:.3}), dist={head_dist:.3}m < head_r={HEAD_SPHERE_RADIUS_M:.3}m",
+                p_head.x, p_head.y, p_head.z
+            ));
+        }
+    }
+
+    Ok(RigKinematicsMetrics {
+        lowest_foot_y,
+        left_ankle_y: left_ankle_world.y,
+        right_ankle_y: right_ankle_world.y,
+        left_fist_world,
+        right_fist_world,
+        min_torso_clearance_m,
+        min_head_clearance_m,
+    })
+}
 
 /// Target joint angles and offsets for an articulated humanoid rig.
 ///
@@ -235,7 +446,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.94, 0.58, 0.16],
             emissive_linear: [0.18, 0.07, 0.01],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.05,
+                hip_offset_y: -0.02,
                 lunge_offset_z: -0.12,
                 torso_pitch_rad: -0.22,
                 torso_yaw_rad: 0.14,
@@ -257,7 +468,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.16, 0.78, 0.96],
             emissive_linear: [0.02, 0.18, 0.28],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.06,
+                hip_offset_y: -0.01,
                 lunge_offset_z: 0.04,
                 torso_pitch_rad: -0.10,
                 torso_yaw_rad: 0.0,
@@ -280,16 +491,16 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [1.00, 0.80, 0.10],
             emissive_linear: [0.55, 0.34, 0.02],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.04,
+                hip_offset_y: -0.02,
                 lunge_offset_z: 0.10,
-                // Exaggerated wind-up: coiled back onto rear bent knee with rear arm cocked
+                // Exaggerated wind-up: coiled back onto rear bent knee with rear arm cocked outside torso
                 torso_pitch_rad: 0.28,
                 torso_yaw_rad: -0.46,
                 torso_roll_rad: -0.08,
                 waist_euler: [0.10, -0.30, -0.06],
                 head_euler: [-0.30, 0.68, 0.08],
                 left_arm_euler: [1.35, -0.28, 0.14],
-                right_arm_euler: [-0.62, 0.34, -0.42],
+                right_arm_euler: [-0.48, 0.38, 0.38],
                 left_elbow_pitch_rad: 0.55,
                 right_elbow_pitch_rad: 1.48,
                 left_hip_euler: [0.18, 0.12, -0.10],
@@ -303,7 +514,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.96, 0.16, 0.18],
             emissive_linear: [0.75, 0.05, 0.06],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.08,
+                hip_offset_y: -0.05,
                 lunge_offset_z: -0.28,
                 // Explosive VF1 lunge: front knee bent, rear leg driven back, torso twisted into extended cross
                 torso_pitch_rad: -0.34,
@@ -326,7 +537,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.88, 0.24, 0.78],
             emissive_linear: [0.42, 0.05, 0.36],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.16,
+                hip_offset_y: -0.11,
                 lunge_offset_z: -0.20,
                 // Low clinch shoot with deep bent knees and wide hooking arms
                 torso_pitch_rad: -0.40,
@@ -338,10 +549,10 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_arm_euler: [1.45, 0.42, 0.22],
                 left_elbow_pitch_rad: 0.95,
                 right_elbow_pitch_rad: 0.95,
-                left_hip_euler: [1.05, -0.12, -0.14],
-                right_hip_euler: [0.65, 0.12, 0.14],
-                left_knee_pitch_rad: -1.15,
-                right_knee_pitch_rad: -1.05,
+                left_hip_euler: [1.10, -0.12, -0.14],
+                right_hip_euler: [0.72, 0.12, 0.14],
+                left_knee_pitch_rad: -1.18,
+                right_knee_pitch_rad: -1.10,
             },
         },
         "RECOVER" => EnemyVisualSpec {
@@ -349,7 +560,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.64, 0.68, 0.36],
             emissive_linear: [0.05, 0.06, 0.02],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.06,
+                hip_offset_y: -0.01,
                 lunge_offset_z: -0.06,
                 torso_pitch_rad: -0.18,
                 torso_yaw_rad: 0.12,
@@ -371,7 +582,7 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.76, 0.34, 0.98],
             emissive_linear: [0.30, 0.08, 0.48],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.07,
+                hip_offset_y: -0.03,
                 lunge_offset_z: 0.16,
                 // Hit-stunned backward reel: head & torso snapped back, arms wide, knees buckled
                 torso_pitch_rad: 0.42,
@@ -866,11 +1077,11 @@ fn spawn_vf1_rig_hierarchy(
 
         // Left & Right Hip -> Thigh -> Knee -> Shin + Foot
         for (is_left, hip_x, hip_rot, knee_rot) in [
-            (true, -0.105_f32, pose.left_hip_rotation(), pose.left_knee_rotation()),
-            (false, 0.105_f32, pose.right_hip_rotation(), pose.right_knee_rotation()),
+            (true, -HIP_PIVOT_X, pose.left_hip_rotation(), pose.left_knee_rotation()),
+            (false, HIP_PIVOT_X, pose.right_hip_rotation(), pose.right_knee_rotation()),
         ] {
             let mut hip_cmd = pivot.spawn((
-                Transform::from_xyz(hip_x, -0.03, 0.0).with_rotation(hip_rot),
+                Transform::from_xyz(hip_x, HIP_PIVOT_Y, 0.0).with_rotation(hip_rot),
                 Visibility::Inherited,
             ));
             if let Some(id) = enemy_id {
@@ -923,7 +1134,7 @@ fn spawn_vf1_rig_hierarchy(
 
         // Upper Torso / Waist twist joint -> Torso + Crest + Head + Arms
         let mut torso_cmd = pivot.spawn((
-            Transform::from_xyz(0.0, 0.11, 0.0).with_rotation(pose.waist_rotation()),
+            Transform::from_xyz(0.0, WAIST_PIVOT_Y, 0.0).with_rotation(pose.waist_rotation()),
             Visibility::Inherited,
         ));
         if let Some(id) = enemy_id {
@@ -946,7 +1157,7 @@ fn spawn_vf1_rig_hierarchy(
 
             // Head & Neck + Visor
             let mut head_cmd = torso.spawn((
-                Transform::from_xyz(0.0, 0.45, 0.0).with_rotation(pose.head_rotation()),
+                Transform::from_xyz(0.0, HEAD_PIVOT_Y, 0.0).with_rotation(pose.head_rotation()),
                 Visibility::Inherited,
             ));
             if let Some(id) = enemy_id {
@@ -967,11 +1178,11 @@ fn spawn_vf1_rig_hierarchy(
 
             // Left & Right Shoulder -> Upper Arm -> Elbow -> Forearm + Fist
             for (is_left, shoulder_x, arm_rot, elbow_rot) in [
-                (true, -0.235_f32, pose.left_arm_rotation(), pose.left_elbow_rotation()),
-                (false, 0.235_f32, pose.right_arm_rotation(), pose.right_elbow_rotation()),
+                (true, -SHOULDER_PIVOT_X, pose.left_arm_rotation(), pose.left_elbow_rotation()),
+                (false, SHOULDER_PIVOT_X, pose.right_arm_rotation(), pose.right_elbow_rotation()),
             ] {
                 let mut shoulder_cmd = torso.spawn((
-                    Transform::from_xyz(shoulder_x, 0.40, 0.0).with_rotation(arm_rot),
+                    Transform::from_xyz(shoulder_x, SHOULDER_PIVOT_Y, 0.0).with_rotation(arm_rot),
                     Visibility::Inherited,
                 ));
                 if let Some(id) = enemy_id {
@@ -1016,7 +1227,7 @@ fn spawn_vf1_rig_hierarchy(
                         elbow.spawn((
                             Mesh3d(assets.fist_mesh.clone()),
                             MeshMaterial3d(assets.dark_trim_mat.clone()),
-                            Transform::from_xyz(0.0, -FOREARM_LEN_M - 0.035, 0.0),
+                            Transform::from_xyz(0.0, FIST_TIP_OFFSET_Y, 0.0),
                         ));
                     });
                 });

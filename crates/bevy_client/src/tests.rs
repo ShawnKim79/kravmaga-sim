@@ -23,13 +23,14 @@ use crate::coords::{
     DEFAULT_ASPECT_RATIO, PLAYER_EYE_HEIGHT_M, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    pose_and_style_for_enemy_state, pose_and_style_for_state_label, EnemyArmJoint,
-    EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot,
-    EnemyTorsoJoint, EnemyVisualRoot, HumanoidMeshAssets, PlayerVisualRoot,
+    player_guard_pose, pose_and_style_for_enemy_state, pose_and_style_for_state_label,
+    validate_pose_biomechanics, validate_rig_global_transforms, EnemyArmJoint, EnemyElbowJoint,
+    EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyPoseSpec,
+    EnemyTorsoJoint, EnemyVisualRoot, HumanoidMeshAssets, PlayerVisualRoot, RigKinematicsMetrics,
 };
 use crate::scene::{MainSceneCamera, RangeRingAnchor, TACTICAL_RINGS};
 use crate::state::{replay_frame_at, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
-use crate::CoreScenePlugin;
+use crate::{ClientSystemSet, CoreScenePlugin};
 
 #[test]
 fn sim_to_world_3d_roundtrip_preserves_distances_and_camera_handedness() {
@@ -575,4 +576,357 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
             .advance_by_delta(Duration::from_millis(250), total_frames);
         assert_eq!(client.replay.cursor, 2);
     }
+}
+
+#[derive(Resource, Default)]
+struct TestPoseOverride(Option<EnemyPoseSpec>);
+
+#[allow(clippy::type_complexity)]
+fn apply_test_pose_override(
+    override_pose: Res<TestPoseOverride>,
+    mut joints: Query<(
+        &mut Transform,
+        Option<&EnemyPosePivot>,
+        Option<&EnemyTorsoJoint>,
+        Option<&EnemyHeadJoint>,
+        Option<&EnemyArmJoint>,
+        Option<&EnemyElbowJoint>,
+        Option<&EnemyHipJoint>,
+        Option<&EnemyKneeJoint>,
+    )>,
+) {
+    let Some(pose) = override_pose.0 else {
+        return;
+    };
+    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints {
+        if pivot.is_some() {
+            j_tf.translation = pose.pivot_translation();
+            j_tf.rotation = pose.pivot_rotation();
+        } else if torso.is_some() {
+            j_tf.rotation = pose.waist_rotation();
+        } else if head.is_some() {
+            j_tf.rotation = pose.head_rotation();
+        } else if let Some(arm) = arm {
+            j_tf.rotation = if arm.is_left {
+                pose.left_arm_rotation()
+            } else {
+                pose.right_arm_rotation()
+            };
+        } else if let Some(elbow) = elbow {
+            j_tf.rotation = if elbow.is_left {
+                pose.left_elbow_rotation()
+            } else {
+                pose.right_elbow_rotation()
+            };
+        } else if let Some(hip) = hip {
+            j_tf.rotation = if hip.is_left {
+                pose.left_hip_rotation()
+            } else {
+                pose.right_hip_rotation()
+            };
+        } else if let Some(knee) = knee {
+            j_tf.rotation = if knee.is_left {
+                pose.left_knee_rotation()
+            } else {
+                pose.right_knee_rotation()
+            };
+        }
+    }
+}
+
+fn combat_transition_sequences() -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        // Stalk -> Telegraph -> Strike -> Recover -> Stalk
+        ("STALK", "TELEGRAPH", true),
+        ("TELEGRAPH", "STRIKE", true),
+        ("STRIKE", "RECOVER", true),
+        ("RECOVER", "STALK", true),
+        // Stalk -> Guard -> Stagger -> Neutralized
+        ("STALK", "GUARD", true),
+        ("GUARD", "STAGGER", true),
+        ("STAGGER", "NEUTRALIZED", false),
+        // Advance -> Grapple -> Recover
+        ("ADVANCE", "GRAPPLE", true),
+        ("GRAPPLE", "RECOVER", true),
+    ]
+}
+
+#[test]
+fn all_poses_and_combat_transitions_pass_biomechanical_rom_limits() {
+    let all_states = [
+        EnemyState::Stalk,
+        EnemyState::Advance { remaining_ticks: 3 },
+        EnemyState::Guard { remaining_ticks: 4 },
+        EnemyState::Telegraph { remaining_ticks: 5 },
+        EnemyState::Strike { remaining_ticks: 1 },
+        EnemyState::Grapple { remaining_ticks: 4 },
+        EnemyState::Recover { remaining_ticks: 6 },
+        EnemyState::Stagger { remaining_ticks: 12 },
+        EnemyState::Blocked,
+        EnemyState::Neutralized,
+    ];
+
+    for state in &all_states {
+        let label = enemy_state_label(state);
+        let pose = pose_and_style_for_enemy_state(state).pose;
+        let is_downed = matches!(state, EnemyState::Neutralized);
+        validate_pose_biomechanics(label, &pose, is_downed)
+            .unwrap_or_else(|e| panic!("ROM check failed: {e}"));
+    }
+
+    validate_pose_biomechanics("PLAYER_GUARD", &player_guard_pose(), false)
+        .unwrap_or_else(|e| panic!("ROM check failed: {e}"));
+
+    for (from_label, to_label, both_standing) in combat_transition_sequences() {
+        let from_pose = pose_and_style_for_state_label(from_label).pose;
+        let to_pose = pose_and_style_for_state_label(to_label).pose;
+        let is_downed = !both_standing;
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = from_pose.lerp(to_pose, t);
+            let tag = format!("{from_label}->{to_label}@t={t:.2}");
+            validate_pose_biomechanics(&tag, &mid, is_downed)
+                .unwrap_or_else(|e| panic!("Transition ROM check failed: {e}"));
+        }
+    }
+
+    // Negative sanity checks: validator must reject hyperextension
+    let mut bad_elbow = player_guard_pose();
+    bad_elbow.right_elbow_pitch_rad = -0.30;
+    assert!(validate_pose_biomechanics("BAD_ELBOW", &bad_elbow, false).is_err());
+
+    let mut bad_knee = player_guard_pose();
+    bad_knee.left_knee_pitch_rad = 0.25;
+    assert!(validate_pose_biomechanics("BAD_KNEE", &bad_knee, false).is_err());
+}
+
+#[test]
+fn headless_rig_global_transform_validates_grounding_clipping_and_silhouette() {
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "KinematicsRig", SimVec2::new(1.2, 0.0), 60, EnemyRole::Engager);
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<TestPoseOverride>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            apply_test_pose_override.after(ClientSystemSet::SyncScene),
+        );
+
+    app.update();
+
+    let extract_rig_metrics = |app: &mut App, label: &str, check_grounding: bool| -> Result<(RigKinematicsMetrics, Vec3, Vec3), String> {
+        let world = app.world_mut();
+        let torso_gtf = *world
+            .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+            .single(world);
+        let head_gtf = *world
+            .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+            .single(world);
+
+        let mut left_elbow = None;
+        let mut right_elbow = None;
+        for (elbow, gtf) in world.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(world) {
+            if elbow.is_left {
+                left_elbow = Some(*gtf);
+            } else {
+                right_elbow = Some(*gtf);
+            }
+        }
+        let mut left_knee = None;
+        let mut right_knee = None;
+        for (knee, gtf) in world.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(world) {
+            if knee.is_left {
+                left_knee = Some(*gtf);
+            } else {
+                right_knee = Some(*gtf);
+            }
+        }
+
+        let metrics = validate_rig_global_transforms(
+            label,
+            &torso_gtf,
+            &head_gtf,
+            &left_elbow.expect("left elbow GlobalTransform"),
+            &right_elbow.expect("right elbow GlobalTransform"),
+            &left_knee.expect("left knee GlobalTransform"),
+            &right_knee.expect("right knee GlobalTransform"),
+            check_grounding,
+        )?;
+        Ok((metrics, torso_gtf.translation(), head_gtf.translation()))
+    };
+
+    // 1. Validate all 10 EnemyState poses driven by CoreScenePlugin
+    let all_states = [
+        EnemyState::Stalk,
+        EnemyState::Advance { remaining_ticks: 3 },
+        EnemyState::Guard { remaining_ticks: 4 },
+        EnemyState::Telegraph { remaining_ticks: 5 },
+        EnemyState::Strike { remaining_ticks: 1 },
+        EnemyState::Grapple { remaining_ticks: 4 },
+        EnemyState::Recover { remaining_ticks: 6 },
+        EnemyState::Stagger { remaining_ticks: 12 },
+        EnemyState::Blocked,
+        EnemyState::Neutralized,
+    ];
+
+    let mut errors = Vec::new();
+    let mut pose_signatures: std::collections::HashMap<&'static str, (RigKinematicsMetrics, Vec3, Vec3)> =
+        std::collections::HashMap::new();
+
+    for state in &all_states {
+        let label = enemy_state_label(state);
+        let is_downed = matches!(state, EnemyState::Neutralized);
+        {
+            app.world_mut().resource_mut::<TestPoseOverride>().0 = None;
+            let mut client = app.world_mut().resource_mut::<ClientState>();
+            client.world.enemies[0].state = state.clone();
+            client.snap_visuals = true;
+        }
+        app.update();
+
+        match extract_rig_metrics(&mut app, label, !is_downed) {
+            Ok(sig) => {
+                pose_signatures.insert(label, sig);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    // 2. Validate player_guard_pose() through the real VF1 rig & GlobalTransform,
+    //    and confirm PlayerVisualRoot's spawned pivot matches player_guard_pose().
+    {
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(player_guard_pose());
+    }
+    app.update();
+    if let Err(err) = extract_rig_metrics(&mut app, "PLAYER_GUARD", true) {
+        errors.push(err);
+    }
+    {
+        let p_root = app
+            .world_mut()
+            .query_filtered::<&Children, With<PlayerVisualRoot>>()
+            .single(app.world());
+        let pivot_tf = app
+            .world()
+            .get::<Transform>(p_root[0])
+            .expect("PlayerVisualRoot must have VF1 pelvis pivot child");
+        let expected_pivot = player_guard_pose().pivot_translation();
+        assert!(
+            (pivot_tf.translation - expected_pivot).length() < 1e-5,
+            "PlayerVisualRoot pivot mismatch: {:?} != {:?}",
+            pivot_tf.translation,
+            expected_pivot
+        );
+    }
+
+    // 3. Validate all combat transition lerp midpoints (t = 0.25, 0.50, 0.75)
+    for (from_label, to_label, check_grounding) in combat_transition_sequences() {
+        let from_pose = pose_and_style_for_state_label(from_label).pose;
+        let to_pose = pose_and_style_for_state_label(to_label).pose;
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = from_pose.lerp(to_pose, t);
+            let tag = format!("{from_label}->{to_label}@t={t:.2}");
+            app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(mid);
+            app.update();
+            if let Err(err) = extract_rig_metrics(&mut app, &tag, check_grounding) {
+                errors.push(err);
+            }
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "3D FK rig kinematic violations detected ({}):\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+
+    // 4. Pose Silhouette Separation across key combat states
+    let key_states = [
+        "STALK",
+        "GUARD",
+        "TELEGRAPH",
+        "STRIKE",
+        "GRAPPLE",
+        "STAGGER",
+        "NEUTRALIZED",
+    ];
+    for i in 0..key_states.len() {
+        for j in (i + 1)..key_states.len() {
+            let a_name = key_states[i];
+            let b_name = key_states[j];
+            let (ma, ta, ha) = pose_signatures[a_name];
+            let (mb, tb, hb) = pose_signatures[b_name];
+            let silhouette_delta = (ma.left_fist_world - mb.left_fist_world).length()
+                + (ma.right_fist_world - mb.right_fist_world).length()
+                + (ta - tb).length()
+                + (ha - hb).length();
+            assert!(
+                silhouette_delta >= 0.35,
+                "Key poses {a_name} and {b_name} lack silhouette separation (delta={silhouette_delta:.3}m)"
+            );
+        }
+    }
+
+    // Semantic 3D world-space silhouette checks (enemy at x=+1.2 facing player at origin along -X)
+    let (stalk_m, stalk_t, _) = pose_signatures["STALK"];
+    let (guard_m, _, _) = pose_signatures["GUARD"];
+    let (tele_m, _, _) = pose_signatures["TELEGRAPH"];
+    let (strike_m, _, _) = pose_signatures["STRIKE"];
+    let (_, grapple_t, _) = pose_signatures["GRAPPLE"];
+    let (_, stagger_t, stagger_h) = pose_signatures["STAGGER"];
+    let (_, neut_t, neut_h) = pose_signatures["NEUTRALIZED"];
+
+    assert!(
+        guard_m.left_fist_world.y > stalk_m.left_fist_world.y + 0.15
+            && guard_m.right_fist_world.y > stalk_m.right_fist_world.y + 0.15,
+        "GUARD must raise both fists clearly above STALK"
+    );
+    assert!(
+        tele_m.right_fist_world.x > stalk_m.right_fist_world.x + 0.15,
+        "TELEGRAPH must cock right fist backward away from player"
+    );
+    assert!(
+        strike_m.right_fist_world.x < stalk_m.right_fist_world.x - 0.25,
+        "STRIKE must extend right fist significantly closer toward player"
+    );
+    assert!(
+        grapple_t.y < stalk_t.y - 0.10,
+        "GRAPPLE must lower torso clearly below STALK"
+    );
+    assert!(
+        stagger_h.x > stalk_t.x + 0.15 && stagger_t.x > stalk_t.x + 0.10,
+        "STAGGER must snap torso & head backward away from player"
+    );
+    assert!(
+        neut_t.y < 0.35 && neut_h.y < 0.35,
+        "NEUTRALIZED must lie flat near the dojo floor (torso_y={:.3}, head_y={:.3})",
+        neut_t.y,
+        neut_h.y
+    );
+
+    // 5. Negative sanity checks for FK validator: must catch floor sinking and torso self-clipping
+    let mut sinking_pose = pose_and_style_for_state_label("STALK").pose;
+    sinking_pose.hip_offset_y = -0.30;
+    app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(sinking_pose);
+    app.update();
+    assert!(
+        extract_rig_metrics(&mut app, "SINKING_TEST", true).is_err(),
+        "FK validator must reject floor-sinking pose"
+    );
+
+    let mut clipping_pose = pose_and_style_for_state_label("TELEGRAPH").pose;
+    clipping_pose.right_arm_euler = [-0.62, 0.34, -0.42];
+    app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(clipping_pose);
+    app.update();
+    assert!(
+        extract_rig_metrics(&mut app, "CLIPPING_TEST", true).is_err(),
+        "FK validator must reject torso-clipping fist pose"
+    );
 }
