@@ -22,7 +22,8 @@ use crate::coords::{
 use crate::model::{
     player_state_color_from_label, player_state_short_label, pose_and_style_for_enemy_state,
     pose_and_style_for_state_label, spawn_enemy_humanoid, spawn_player_humanoid, EnemyArmJoint,
-    EnemyPosePivot, EnemyTargetHighlight, EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets,
+    EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot,
+    EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets,
     PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
@@ -294,28 +295,24 @@ pub fn sync_3d_world_visuals(
             Without<MainSceneCamera>,
             Without<PlayerVisualRoot>,
             Without<RangeRingAnchor>,
-            Without<EnemyPosePivot>,
-            Without<EnemyArmJoint>,
         ),
     >,
-    mut pose_pivots: Query<
-        (&EnemyPosePivot, &mut Transform),
+    mut enemy_joints: Query<
+        (
+            &mut Transform,
+            Option<&EnemyPosePivot>,
+            Option<&EnemyTorsoJoint>,
+            Option<&EnemyHeadJoint>,
+            Option<&EnemyArmJoint>,
+            Option<&EnemyElbowJoint>,
+            Option<&EnemyHipJoint>,
+            Option<&EnemyKneeJoint>,
+        ),
         (
             Without<MainSceneCamera>,
             Without<PlayerVisualRoot>,
             Without<RangeRingAnchor>,
             Without<EnemyVisualRoot>,
-            Without<EnemyArmJoint>,
-        ),
-    >,
-    mut arm_joints: Query<
-        (&EnemyArmJoint, &mut Transform),
-        (
-            Without<MainSceneCamera>,
-            Without<PlayerVisualRoot>,
-            Without<RangeRingAnchor>,
-            Without<EnemyVisualRoot>,
-            Without<EnemyPosePivot>,
         ),
     >,
     mut target_highlights: Query<(&EnemyTargetHighlight, &mut Visibility), Without<PlayerVisualRoot>>,
@@ -516,20 +513,52 @@ pub fn sync_3d_world_visuals(
         }
     }
 
-    for (pivot, mut p_tf) in &mut pose_pivots {
-        if let Some(pose) = interpolated_poses.get(&pivot.enemy_id) {
-            p_tf.translation = Vec3::new(0.0, 0.14 + pose.hip_offset_y, pose.lunge_offset_z);
-            p_tf.rotation = pose.pivot_rotation();
-        }
-    }
-
-    for (arm, mut a_tf) in &mut arm_joints {
-        if let Some(pose) = interpolated_poses.get(&arm.enemy_id) {
-            a_tf.rotation = if arm.is_left {
-                pose.left_arm_rotation()
-            } else {
-                pose.right_arm_rotation()
-            };
+    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut enemy_joints {
+        if let Some(pivot) = pivot {
+            if let Some(pose) = interpolated_poses.get(&pivot.enemy_id) {
+                j_tf.translation = pose.pivot_translation();
+                j_tf.rotation = pose.pivot_rotation();
+            }
+        } else if let Some(torso) = torso {
+            if let Some(pose) = interpolated_poses.get(&torso.enemy_id) {
+                j_tf.rotation = pose.waist_rotation();
+            }
+        } else if let Some(head) = head {
+            if let Some(pose) = interpolated_poses.get(&head.enemy_id) {
+                j_tf.rotation = pose.head_rotation();
+            }
+        } else if let Some(arm) = arm {
+            if let Some(pose) = interpolated_poses.get(&arm.enemy_id) {
+                j_tf.rotation = if arm.is_left {
+                    pose.left_arm_rotation()
+                } else {
+                    pose.right_arm_rotation()
+                };
+            }
+        } else if let Some(elbow) = elbow {
+            if let Some(pose) = interpolated_poses.get(&elbow.enemy_id) {
+                j_tf.rotation = if elbow.is_left {
+                    pose.left_elbow_rotation()
+                } else {
+                    pose.right_elbow_rotation()
+                };
+            }
+        } else if let Some(hip) = hip {
+            if let Some(pose) = interpolated_poses.get(&hip.enemy_id) {
+                j_tf.rotation = if hip.is_left {
+                    pose.left_hip_rotation()
+                } else {
+                    pose.right_hip_rotation()
+                };
+            }
+        } else if let Some(knee) = knee {
+            if let Some(pose) = interpolated_poses.get(&knee.enemy_id) {
+                j_tf.rotation = if knee.is_left {
+                    pose.left_knee_rotation()
+                } else {
+                    pose.right_knee_rotation()
+                };
+            }
         }
     }
 

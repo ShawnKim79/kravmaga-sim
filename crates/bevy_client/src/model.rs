@@ -1,34 +1,64 @@
-//! 3D articulated capsule humanoid models (head, torso, legs, left/right arm joints)
+//! Virtua Fighter 1 (1993) style flat-shaded, multi-segment articulated humanoid models
 //! and deterministic `EnemyState` -> color & pose mapping with smooth interpolation.
+
+use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, FRAC_PI_8, TAU};
 
 use bevy::color::Color;
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::*;
+use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::render_asset::RenderAssetUsages;
 use game_core::state::{Enemy, EnemyRole, EnemyState, EntityId, PlayerState};
 
-/// Target joint angles and offsets for an enemy humanoid rig.
+/// Base world-Y height (meters) of the pelvis pivot when standing with `hip_offset_y = 0.0`.
+pub const PELVIS_BASE_HEIGHT_M: f32 = 0.84;
+
+const UPPER_ARM_LEN_M: f32 = 0.26;
+const FOREARM_LEN_M: f32 = 0.24;
+const THIGH_LEN_M: f32 = 0.40;
+const SHIN_LEN_M: f32 = 0.39;
+
+/// Target joint angles and offsets for an articulated humanoid rig.
 ///
-/// Rotation sign conventions (relative to local `-Z` forward toward the player, `+Y` up):
-/// - `torso_pitch_rad < 0.0`: leans forward toward the player (`-Z`).
+/// Rotation sign conventions (relative to local `-Z` forward toward the opponent, `+Y` up):
+/// - `torso_pitch_rad < 0.0`: leans forward toward the opponent (`-Z`).
 /// - `torso_pitch_rad > 0.0`: leans/falls backward (`+Z`).
-/// - `arm_pitch_rad = 0.0`: arm hangs straight down (`-Y`); `+1.57`: punches straight forward (`-Z`);
-///   `+2.25`: raised high in front of temple/jaw (Krav Maga high guard).
+/// - `arm_pitch_rad = 0.0`: upper arm hangs straight down (`-Y`); `+1.57`: reaches straight forward (`-Z`).
+/// - `elbow_pitch_rad >= 0.0`: bends forearm forward/upward (`+X` rotation on `-Y` forearm).
+/// - `hip_euler[0] > 0.0`: swings thigh forward (`-Z`); `< 0.0`: extends thigh backward (`+Z`).
+/// - `knee_pitch_rad <= 0.0`: bends shin backward (`-X` rotation on `-Y` shin).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnemyPoseSpec {
-    /// Vertical offset (meters) applied to the ankle/root pivot.
+    /// Vertical offset (meters) applied to the pelvis pivot (`PELVIS_BASE_HEIGHT_M + hip_offset_y`).
     pub hip_offset_y: f32,
-    /// Forward/backward offset along local `Z` (`negative` = lunging forward toward player).
+    /// Forward/backward offset along local `Z` (`negative` = lunging forward toward opponent).
     pub lunge_offset_z: f32,
-    /// Whole-body pitch around local `+X` (radians).
+    /// Pelvis/whole-body pitch around local `+X` (radians).
     pub torso_pitch_rad: f32,
-    /// Whole-body yaw twist around local `+Y` (radians).
+    /// Pelvis/whole-body yaw twist around local `+Y` (radians).
     pub torso_yaw_rad: f32,
-    /// Whole-body roll tilt around local `+Z` (radians).
+    /// Pelvis/whole-body roll tilt around local `+Z` (radians).
     pub torso_roll_rad: f32,
+    /// Upper torso / waist Euler `(pitch_x, yaw_y, roll_z)` relative to pelvis (radians).
+    pub waist_euler: [f32; 3],
+    /// Head/neck Euler `(pitch_x, yaw_y, roll_z)` relative to upper torso (radians).
+    pub head_euler: [f32; 3],
     /// Left shoulder Euler `(pitch_x, yaw_y, roll_z)` in radians.
     pub left_arm_euler: [f32; 3],
     /// Right shoulder Euler `(pitch_x, yaw_y, roll_z)` in radians.
     pub right_arm_euler: [f32; 3],
+    /// Left elbow flexion pitch around `+X` in radians (`>= 0.0` folds forearm upward/forward).
+    pub left_elbow_pitch_rad: f32,
+    /// Right elbow flexion pitch around `+X` in radians (`>= 0.0` folds forearm upward/forward).
+    pub right_elbow_pitch_rad: f32,
+    /// Left hip Euler `(pitch_x, yaw_y, roll_z)` relative to pelvis in radians.
+    pub left_hip_euler: [f32; 3],
+    /// Right hip Euler `(pitch_x, yaw_y, roll_z)` relative to pelvis in radians.
+    pub right_hip_euler: [f32; 3],
+    /// Left knee flexion pitch around `+X` in radians (`<= 0.0` bends shin backward).
+    pub left_knee_pitch_rad: f32,
+    /// Right knee flexion pitch around `+X` in radians (`<= 0.0` bends shin backward).
+    pub right_knee_pitch_rad: f32,
 }
 
 impl EnemyPoseSpec {
@@ -49,36 +79,74 @@ impl EnemyPoseSpec {
             torso_pitch_rad: lerp_f(self.torso_pitch_rad, target.torso_pitch_rad),
             torso_yaw_rad: lerp_f(self.torso_yaw_rad, target.torso_yaw_rad),
             torso_roll_rad: lerp_f(self.torso_roll_rad, target.torso_roll_rad),
+            waist_euler: lerp_arr(self.waist_euler, target.waist_euler),
+            head_euler: lerp_arr(self.head_euler, target.head_euler),
             left_arm_euler: lerp_arr(self.left_arm_euler, target.left_arm_euler),
             right_arm_euler: lerp_arr(self.right_arm_euler, target.right_arm_euler),
+            left_elbow_pitch_rad: lerp_f(self.left_elbow_pitch_rad, target.left_elbow_pitch_rad),
+            right_elbow_pitch_rad: lerp_f(self.right_elbow_pitch_rad, target.right_elbow_pitch_rad),
+            left_hip_euler: lerp_arr(self.left_hip_euler, target.left_hip_euler),
+            right_hip_euler: lerp_arr(self.right_hip_euler, target.right_hip_euler),
+            left_knee_pitch_rad: lerp_f(self.left_knee_pitch_rad, target.left_knee_pitch_rad),
+            right_knee_pitch_rad: lerp_f(self.right_knee_pitch_rad, target.right_knee_pitch_rad),
         }
     }
 
+    #[inline]
+    fn quat_from_pitch_yaw_roll(e: [f32; 3]) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, e[1], e[0], e[2])
+    }
+
+    pub fn pivot_translation(&self) -> Vec3 {
+        Vec3::new(0.0, PELVIS_BASE_HEIGHT_M + self.hip_offset_y, self.lunge_offset_z)
+    }
+
     pub fn pivot_rotation(&self) -> Quat {
-        Quat::from_euler(
-            EulerRot::YXZ,
-            self.torso_yaw_rad,
+        Self::quat_from_pitch_yaw_roll([
             self.torso_pitch_rad,
+            self.torso_yaw_rad,
             self.torso_roll_rad,
-        )
+        ])
+    }
+
+    pub fn waist_rotation(&self) -> Quat {
+        Self::quat_from_pitch_yaw_roll(self.waist_euler)
+    }
+
+    pub fn head_rotation(&self) -> Quat {
+        Self::quat_from_pitch_yaw_roll(self.head_euler)
     }
 
     pub fn left_arm_rotation(&self) -> Quat {
-        Quat::from_euler(
-            EulerRot::YXZ,
-            self.left_arm_euler[1],
-            self.left_arm_euler[0],
-            self.left_arm_euler[2],
-        )
+        Self::quat_from_pitch_yaw_roll(self.left_arm_euler)
     }
 
     pub fn right_arm_rotation(&self) -> Quat {
-        Quat::from_euler(
-            EulerRot::YXZ,
-            self.right_arm_euler[1],
-            self.right_arm_euler[0],
-            self.right_arm_euler[2],
-        )
+        Self::quat_from_pitch_yaw_roll(self.right_arm_euler)
+    }
+
+    pub fn left_elbow_rotation(&self) -> Quat {
+        Quat::from_rotation_x(self.left_elbow_pitch_rad)
+    }
+
+    pub fn right_elbow_rotation(&self) -> Quat {
+        Quat::from_rotation_x(self.right_elbow_pitch_rad)
+    }
+
+    pub fn left_hip_rotation(&self) -> Quat {
+        Self::quat_from_pitch_yaw_roll(self.left_hip_euler)
+    }
+
+    pub fn right_hip_rotation(&self) -> Quat {
+        Self::quat_from_pitch_yaw_roll(self.right_hip_euler)
+    }
+
+    pub fn left_knee_rotation(&self) -> Quat {
+        Quat::from_rotation_x(self.left_knee_pitch_rad)
+    }
+
+    pub fn right_knee_rotation(&self) -> Quat {
+        Quat::from_rotation_x(self.right_knee_pitch_rad)
     }
 }
 
@@ -115,8 +183,29 @@ pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
     pose_and_style_for_state_label(code)
 }
 
+/// Canonical VF1 martial-arts fighting stance used for `STALK` and as the player's guard base.
+pub fn player_guard_pose() -> EnemyPoseSpec {
+    EnemyPoseSpec {
+        hip_offset_y: -0.02,
+        lunge_offset_z: 0.0,
+        torso_pitch_rad: -0.08,
+        torso_yaw_rad: 0.22,
+        torso_roll_rad: 0.0,
+        waist_euler: [-0.04, 0.14, 0.0],
+        head_euler: [0.10, -0.34, 0.0],
+        left_arm_euler: [1.02, -0.24, 0.24],
+        right_arm_euler: [0.92, 0.28, -0.24],
+        left_elbow_pitch_rad: 1.48,
+        right_elbow_pitch_rad: 1.56,
+        left_hip_euler: [0.50, -0.14, -0.08],
+        right_hip_euler: [-0.26, 0.16, 0.10],
+        left_knee_pitch_rad: -0.72,
+        right_knee_pitch_rad: -0.36,
+    }
+}
+
 /// Maps a canonical state label (as stored in `ReplayFrame` snapshots and combat logs)
-/// to its 3D color and articulated humanoid pose.
+/// to its 3D color and articulated VF1 humanoid pose.
 pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
     match label {
         "STALK" => EnemyVisualSpec {
@@ -127,10 +216,18 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 hip_offset_y: 0.0,
                 lunge_offset_z: 0.0,
                 torso_pitch_rad: -0.06,
-                torso_yaw_rad: 0.14,
+                torso_yaw_rad: 0.24,
                 torso_roll_rad: 0.0,
-                left_arm_euler: [1.05, -0.18, 0.18],
-                right_arm_euler: [0.92, 0.18, -0.18],
+                waist_euler: [-0.04, 0.14, 0.0],
+                head_euler: [0.08, -0.36, 0.0],
+                left_arm_euler: [0.88, -0.22, 0.20],
+                right_arm_euler: [0.76, 0.26, -0.22],
+                left_elbow_pitch_rad: 1.38,
+                right_elbow_pitch_rad: 1.52,
+                left_hip_euler: [0.48, -0.14, -0.08],
+                right_hip_euler: [-0.26, 0.16, 0.10],
+                left_knee_pitch_rad: -0.68,
+                right_knee_pitch_rad: -0.34,
             },
         },
         "ADVANCE" => EnemyVisualSpec {
@@ -138,13 +235,21 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.94, 0.58, 0.16],
             emissive_linear: [0.18, 0.07, 0.01],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.04,
+                hip_offset_y: -0.05,
                 lunge_offset_z: -0.12,
-                torso_pitch_rad: -0.24,
-                torso_yaw_rad: 0.08,
+                torso_pitch_rad: -0.22,
+                torso_yaw_rad: 0.14,
                 torso_roll_rad: 0.0,
-                left_arm_euler: [1.35, -0.15, 0.15],
-                right_arm_euler: [1.10, 0.15, -0.15],
+                waist_euler: [-0.08, 0.08, 0.0],
+                head_euler: [0.24, -0.20, 0.0],
+                left_arm_euler: [1.15, -0.22, 0.20],
+                right_arm_euler: [0.95, 0.22, -0.20],
+                left_elbow_pitch_rad: 1.40,
+                right_elbow_pitch_rad: 1.50,
+                left_hip_euler: [0.68, -0.10, -0.08],
+                right_hip_euler: [-0.14, 0.12, 0.08],
+                left_knee_pitch_rad: -0.78,
+                right_knee_pitch_rad: -0.36,
             },
         },
         "GUARD" => EnemyVisualSpec {
@@ -152,14 +257,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.16, 0.78, 0.96],
             emissive_linear: [0.02, 0.18, 0.28],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.05,
+                hip_offset_y: -0.06,
                 lunge_offset_z: 0.04,
                 torso_pitch_rad: -0.10,
                 torso_yaw_rad: 0.0,
                 torso_roll_rad: 0.0,
-                // Both arms raised high & angled inward in a tight Krav Maga shell guard
-                left_arm_euler: [2.22, -0.45, 0.36],
-                right_arm_euler: [2.22, 0.45, -0.36],
+                waist_euler: [-0.08, 0.0, 0.0],
+                head_euler: [0.16, 0.0, 0.0],
+                // Tight Krav Maga high shell guard: upper arms raised high, elbows folded over temples/brow
+                left_arm_euler: [1.85, -0.44, 0.36],
+                right_arm_euler: [1.85, 0.44, -0.36],
+                left_elbow_pitch_rad: 1.52,
+                right_elbow_pitch_rad: 1.52,
+                left_hip_euler: [0.46, -0.08, -0.10],
+                right_hip_euler: [-0.10, 0.08, 0.10],
+                left_knee_pitch_rad: -0.68,
+                right_knee_pitch_rad: -0.52,
             },
         },
         "TELEGRAPH" => EnemyVisualSpec {
@@ -167,14 +280,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [1.00, 0.80, 0.10],
             emissive_linear: [0.55, 0.34, 0.02],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.03,
+                hip_offset_y: -0.04,
                 lunge_offset_z: 0.10,
-                // Chambered wind-up: torso leaned back & coiled to load the right cross
+                // Exaggerated wind-up: coiled back onto rear bent knee with rear arm cocked
                 torso_pitch_rad: 0.28,
                 torso_yaw_rad: -0.46,
                 torso_roll_rad: -0.08,
-                left_arm_euler: [1.45, -0.20, 0.15],
-                right_arm_euler: [-0.55, 0.32, -0.42],
+                waist_euler: [0.10, -0.30, -0.06],
+                head_euler: [-0.30, 0.68, 0.08],
+                left_arm_euler: [1.35, -0.28, 0.14],
+                right_arm_euler: [-0.62, 0.34, -0.42],
+                left_elbow_pitch_rad: 0.55,
+                right_elbow_pitch_rad: 1.48,
+                left_hip_euler: [0.18, 0.12, -0.10],
+                right_hip_euler: [-0.46, 0.16, 0.12],
+                left_knee_pitch_rad: -0.32,
+                right_knee_pitch_rad: -0.78,
             },
         },
         "STRIKE" => EnemyVisualSpec {
@@ -182,14 +303,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.96, 0.16, 0.18],
             emissive_linear: [0.75, 0.05, 0.06],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.06,
-                lunge_offset_z: -0.26,
-                // Explosive forward lunge + right arm fully extended toward the player
+                hip_offset_y: -0.08,
+                lunge_offset_z: -0.28,
+                // Explosive VF1 lunge: front knee bent, rear leg driven back, torso twisted into extended cross
                 torso_pitch_rad: -0.34,
                 torso_yaw_rad: 0.38,
                 torso_roll_rad: 0.06,
-                left_arm_euler: [1.75, -0.35, 0.28],
-                right_arm_euler: [1.62, 0.05, -0.04],
+                waist_euler: [-0.14, 0.42, 0.06],
+                head_euler: [0.36, -0.72, -0.06],
+                left_arm_euler: [1.55, -0.35, 0.28],
+                right_arm_euler: [1.66, 0.04, -0.04],
+                left_elbow_pitch_rad: 1.65,
+                right_elbow_pitch_rad: 0.08,
+                left_hip_euler: [0.96, -0.18, -0.10],
+                right_hip_euler: [-0.16, 0.14, 0.08],
+                left_knee_pitch_rad: -0.92,
+                right_knee_pitch_rad: -0.18,
             },
         },
         "GRAPPLE" => EnemyVisualSpec {
@@ -197,14 +326,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.88, 0.24, 0.78],
             emissive_linear: [0.42, 0.05, 0.36],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.14,
+                hip_offset_y: -0.16,
                 lunge_offset_z: -0.20,
-                // Low clinch shoot with both arms reaching wide & forward
+                // Low clinch shoot with deep bent knees and wide hooking arms
                 torso_pitch_rad: -0.40,
                 torso_yaw_rad: 0.0,
                 torso_roll_rad: 0.0,
-                left_arm_euler: [1.55, -0.38, -0.26],
-                right_arm_euler: [1.55, 0.38, 0.26],
+                waist_euler: [-0.12, 0.0, 0.0],
+                head_euler: [0.35, 0.0, 0.0],
+                left_arm_euler: [1.45, -0.42, -0.22],
+                right_arm_euler: [1.45, 0.42, 0.22],
+                left_elbow_pitch_rad: 0.95,
+                right_elbow_pitch_rad: 0.95,
+                left_hip_euler: [1.05, -0.12, -0.14],
+                right_hip_euler: [0.65, 0.12, 0.14],
+                left_knee_pitch_rad: -1.15,
+                right_knee_pitch_rad: -1.05,
             },
         },
         "RECOVER" => EnemyVisualSpec {
@@ -212,13 +349,21 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.64, 0.68, 0.36],
             emissive_linear: [0.05, 0.06, 0.02],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.05,
+                hip_offset_y: -0.06,
                 lunge_offset_z: -0.06,
                 torso_pitch_rad: -0.18,
-                torso_yaw_rad: 0.10,
+                torso_yaw_rad: 0.12,
                 torso_roll_rad: 0.08,
-                left_arm_euler: [0.45, -0.10, 0.12],
-                right_arm_euler: [0.38, 0.10, -0.12],
+                waist_euler: [-0.08, 0.06, 0.04],
+                head_euler: [0.18, -0.16, -0.06],
+                left_arm_euler: [0.42, -0.10, 0.14],
+                right_arm_euler: [0.36, 0.10, -0.14],
+                left_elbow_pitch_rad: 0.65,
+                right_elbow_pitch_rad: 0.55,
+                left_hip_euler: [0.56, -0.08, -0.08],
+                right_hip_euler: [-0.12, 0.10, 0.08],
+                left_knee_pitch_rad: -0.72,
+                right_knee_pitch_rad: -0.45,
             },
         },
         "STAGGER" => EnemyVisualSpec {
@@ -226,14 +371,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.76, 0.34, 0.98],
             emissive_linear: [0.30, 0.08, 0.48],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.04,
+                hip_offset_y: -0.07,
                 lunge_offset_z: 0.16,
-                // Hit-stunned backward reel with arms flung wide open
+                // Hit-stunned backward reel: head & torso snapped back, arms wide, knees buckled
                 torso_pitch_rad: 0.42,
                 torso_yaw_rad: -0.22,
                 torso_roll_rad: 0.22,
-                left_arm_euler: [0.55, -0.50, -0.78],
-                right_arm_euler: [0.48, 0.50, 0.78],
+                waist_euler: [0.18, -0.16, 0.12],
+                head_euler: [0.42, 0.18, -0.14],
+                left_arm_euler: [0.52, -0.52, -0.82],
+                right_arm_euler: [0.46, 0.52, 0.82],
+                left_elbow_pitch_rad: 0.45,
+                right_elbow_pitch_rad: 0.40,
+                left_hip_euler: [0.14, -0.12, -0.12],
+                right_hip_euler: [-0.24, 0.14, 0.12],
+                left_knee_pitch_rad: -0.88,
+                right_knee_pitch_rad: -0.76,
             },
         },
         "BLOCKED" => EnemyVisualSpec {
@@ -241,13 +394,21 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.35, 0.40, 0.47],
             emissive_linear: [0.01, 0.01, 0.02],
             pose: EnemyPoseSpec {
-                hip_offset_y: -0.02,
-                lunge_offset_z: 0.0,
+                hip_offset_y: -0.04,
+                lunge_offset_z: 0.02,
                 torso_pitch_rad: -0.04,
                 torso_yaw_rad: -0.18,
                 torso_roll_rad: -0.16,
-                left_arm_euler: [0.85, -0.20, 0.16],
-                right_arm_euler: [0.85, 0.20, -0.16],
+                waist_euler: [0.06, -0.18, -0.10],
+                head_euler: [0.10, 0.30, 0.12],
+                left_arm_euler: [0.85, -0.25, 0.28],
+                right_arm_euler: [0.85, 0.25, -0.28],
+                left_elbow_pitch_rad: 1.55,
+                right_elbow_pitch_rad: 1.55,
+                left_hip_euler: [0.42, -0.10, -0.10],
+                right_hip_euler: [-0.20, 0.12, 0.12],
+                left_knee_pitch_rad: -0.62,
+                right_knee_pitch_rad: -0.48,
             },
         },
         "NEUTRALIZED" => EnemyVisualSpec {
@@ -256,29 +417,24 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             emissive_linear: [0.0, 0.0, 0.0],
             pose: EnemyPoseSpec {
                 // Incapacitated / downed flat on the dojo floor
-                hip_offset_y: 0.04,
+                hip_offset_y: -0.70,
                 lunge_offset_z: 0.25,
                 torso_pitch_rad: 1.48,
                 torso_yaw_rad: 0.12,
                 torso_roll_rad: 0.10,
-                left_arm_euler: [0.15, 0.0, -0.52],
-                right_arm_euler: [0.15, 0.0, 0.52],
+                waist_euler: [0.04, 0.06, 0.0],
+                head_euler: [-0.14, -0.18, 0.12],
+                left_arm_euler: [0.12, 0.0, -0.58],
+                right_arm_euler: [0.12, 0.0, 0.58],
+                left_elbow_pitch_rad: 0.30,
+                right_elbow_pitch_rad: 0.25,
+                left_hip_euler: [0.08, -0.14, -0.16],
+                right_hip_euler: [0.04, 0.16, 0.18],
+                left_knee_pitch_rad: -0.22,
+                right_knee_pitch_rad: -0.16,
             },
         },
-        _ => EnemyVisualSpec {
-            state_code: "STALK",
-            base_srgb: [0.42, 0.56, 0.74],
-            emissive_linear: [0.02, 0.04, 0.08],
-            pose: EnemyPoseSpec {
-                hip_offset_y: 0.0,
-                lunge_offset_z: 0.0,
-                torso_pitch_rad: -0.06,
-                torso_yaw_rad: 0.0,
-                torso_roll_rad: 0.0,
-                left_arm_euler: [1.0, 0.0, 0.15],
-                right_arm_euler: [1.0, 0.0, -0.15],
-            },
-        },
+        _ => pose_and_style_for_state_label("STALK"),
     }
 }
 
@@ -316,15 +472,48 @@ pub struct EnemyVisualRoot {
     pub current_pose: EnemyPoseSpec,
 }
 
-/// Ankle-level whole-body pose pivot child of [`EnemyVisualRoot`].
+/// Pelvis/hip whole-body pose pivot child of [`EnemyVisualRoot`].
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EnemyPosePivot {
     pub enemy_id: EntityId,
 }
 
-/// Left or right shoulder joint child of [`EnemyPosePivot`].
+/// Upper torso / waist twist joint child of [`EnemyPosePivot`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyTorsoJoint {
+    pub enemy_id: EntityId,
+}
+
+/// Head & neck joint child of [`EnemyTorsoJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyHeadJoint {
+    pub enemy_id: EntityId,
+}
+
+/// Left or right shoulder joint child of [`EnemyTorsoJoint`].
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EnemyArmJoint {
+    pub enemy_id: EntityId,
+    pub is_left: bool,
+}
+
+/// Left or right elbow joint child of [`EnemyArmJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyElbowJoint {
+    pub enemy_id: EntityId,
+    pub is_left: bool,
+}
+
+/// Left or right hip joint child of [`EnemyPosePivot`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyHipJoint {
+    pub enemy_id: EntityId,
+    pub is_left: bool,
+}
+
+/// Left or right knee joint child of [`EnemyHipJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyKneeJoint {
     pub enemy_id: EntityId,
     pub is_left: bool,
 }
@@ -341,18 +530,121 @@ pub struct PlayerVisualRoot {
     pub body_material: Handle<StandardMaterial>,
 }
 
-/// Shared mesh handles for humanoid parts so spawning or resetting creates zero duplicate GPU meshes.
+/// Builds a flat-shaded Bevy 0.15 `Mesh` from indexed `TriangleList` geometry via
+/// `duplicate_vertices()` + `compute_flat_normals()`.
+pub fn build_flat_shaded_mesh(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Mesh {
+    let uvs = vec![[0.0, 0.0]; positions.len()];
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.duplicate_vertices();
+    mesh.compute_flat_normals();
+    mesh
+}
+
+/// Builds a closed, flat-shaded multi-ring faceted prism/frustum ordered bottom-to-top.
+///
+/// Each entry in `rings` is `(y, rx, rz, z_offset)`. Cross-sections are `sides`-sided polygons
+/// with outward-facing CCW triangles and flat top/bottom end caps.
+pub fn build_lofted_prism(
+    sides: usize,
+    rings: &[(f32, f32, f32, f32)],
+    phase_offset_rad: f32,
+) -> Mesh {
+    assert!(sides >= 3, "prism must have at least 3 sides");
+    assert!(rings.len() >= 2, "prism must have at least 2 rings");
+
+    let mut positions = Vec::with_capacity(rings.len() * sides + 2);
+    for &(y, rx, rz, z_off) in rings {
+        for k in 0..sides {
+            let theta = phase_offset_rad + (k as f32) * TAU / (sides as f32);
+            positions.push([rx * theta.cos(), y, z_off + rz * theta.sin()]);
+        }
+    }
+
+    let bot_center_idx = positions.len() as u32;
+    positions.push([0.0, rings[0].0, rings[0].3]);
+    let top_ring = rings[rings.len() - 1];
+    let top_center_idx = positions.len() as u32;
+    positions.push([0.0, top_ring.0, top_ring.3]);
+
+    let mut indices = Vec::with_capacity((rings.len() - 1) * sides * 6 + sides * 6);
+    let idx = |ring: usize, side: usize| -> u32 { (ring * sides + (side % sides)) as u32 };
+
+    for r in 0..(rings.len() - 1) {
+        for k in 0..sides {
+            let a = idx(r, k);
+            let b = idx(r, k + 1);
+            let c = idx(r + 1, k + 1);
+            let d = idx(r + 1, k);
+            indices.extend_from_slice(&[a, d, c, a, c, b]);
+        }
+    }
+
+    let last = rings.len() - 1;
+    for k in 0..sides {
+        indices.extend_from_slice(&[bot_center_idx, idx(0, k), idx(0, k + 1)]);
+        indices.extend_from_slice(&[top_center_idx, idx(last, k + 1), idx(last, k)]);
+    }
+
+    build_flat_shaded_mesh(positions, indices)
+}
+
+/// Builds a compact faceted polyhedral joint connector (for shoulders, elbows, hips, knees).
+pub fn build_joint_polyhedron(sides: usize, rx: f32, ry: f32, rz: f32) -> Mesh {
+    let phase = std::f32::consts::PI / (sides as f32);
+    build_lofted_prism(
+        sides,
+        &[
+            (-ry, rx * 0.40, rz * 0.40, 0.0),
+            (0.0, rx, rz, 0.0),
+            (ry, rx * 0.40, rz * 0.40, 0.0),
+        ],
+        phase,
+    )
+}
+
+/// Builds an angular faceted chest crest badge pointing outward along `-Z`.
+fn build_crest_emblem_mesh() -> Mesh {
+    build_lofted_prism(
+        4,
+        &[
+            (-0.085, 0.052, 0.018, 0.0),
+            (0.0, 0.082, 0.026, -0.008),
+            (0.085, 0.068, 0.020, 0.0),
+        ],
+        FRAC_PI_4,
+    )
+}
+
+/// Shared flat-shaded VF1 low-poly mesh & contrast material handles so spawning/resetting creates
+/// zero duplicate GPU meshes.
 #[derive(Resource, Clone)]
 pub struct HumanoidMeshAssets {
-    pub head_mesh: Handle<Mesh>,
-    pub visor_mesh: Handle<Mesh>,
+    pub pelvis_mesh: Handle<Mesh>,
+    pub belt_mesh: Handle<Mesh>,
     pub torso_mesh: Handle<Mesh>,
     pub crest_mesh: Handle<Mesh>,
-    pub leg_mesh: Handle<Mesh>,
-    pub arm_mesh: Handle<Mesh>,
+    pub head_mesh: Handle<Mesh>,
+    pub visor_mesh: Handle<Mesh>,
+    pub upper_arm_mesh: Handle<Mesh>,
+    pub forearm_mesh: Handle<Mesh>,
     pub fist_mesh: Handle<Mesh>,
+    pub thigh_mesh: Handle<Mesh>,
+    pub shin_mesh: Handle<Mesh>,
+    pub foot_mesh: Handle<Mesh>,
+    pub shoulder_joint_mesh: Handle<Mesh>,
+    pub elbow_joint_mesh: Handle<Mesh>,
+    pub hip_joint_mesh: Handle<Mesh>,
+    pub knee_joint_mesh: Handle<Mesh>,
     pub target_ring_mesh: Handle<Mesh>,
     pub dark_trim_mat: Handle<StandardMaterial>,
+    pub trousers_mat: Handle<StandardMaterial>,
+    pub skin_mat: Handle<StandardMaterial>,
     pub target_ring_mat: Handle<StandardMaterial>,
 }
 
@@ -361,19 +653,170 @@ impl HumanoidMeshAssets {
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<StandardMaterial>,
     ) -> Self {
+        // 8-sided tapered pelvis (waist belt down to hip base)
+        let pelvis_mesh = build_lofted_prism(
+            8,
+            &[
+                (-0.075, 0.125, 0.095, 0.0),
+                (0.015, 0.155, 0.112, 0.0),
+                (0.105, 0.160, 0.115, 0.0),
+            ],
+            FRAC_PI_8,
+        );
+
+        // Crisp 8-sided martial arts obi / belt
+        let belt_mesh = build_lofted_prism(
+            8,
+            &[
+                (0.060, 0.168, 0.122, 0.0),
+                (0.115, 0.170, 0.124, 0.0),
+            ],
+            FRAC_PI_8,
+        );
+
+        // 8-sided V-taper VF1 chest & gi jacket (origin at waist joint y = 0.0)
+        let torso_mesh = build_lofted_prism(
+            8,
+            &[
+                (0.00, 0.155, 0.110, 0.0),
+                (0.18, 0.195, 0.126, -0.008),
+                (0.36, 0.238, 0.142, -0.016),
+                (0.46, 0.188, 0.115, 0.0),
+            ],
+            FRAC_PI_8,
+        );
+
+        let crest_mesh = build_crest_emblem_mesh();
+
+        // Angular faceted head + neck with chiseled jawline & brow ridge (origin at neck base y = 0.0)
+        let head_mesh = build_lofted_prism(
+            8,
+            &[
+                (0.00, 0.062, 0.064, 0.0),
+                (0.065, 0.058, 0.060, 0.0),
+                (0.105, 0.092, 0.108, -0.018),
+                (0.205, 0.106, 0.118, -0.022),
+                (0.275, 0.096, 0.110, 0.004),
+                (0.315, 0.058, 0.068, 0.010),
+            ],
+            FRAC_PI_8,
+        );
+
+        // Angular faceted brow / visor band on local -Z
+        let visor_mesh = build_lofted_prism(
+            4,
+            &[
+                (-0.024, 0.116, 0.044, 0.0),
+                (0.024, 0.124, 0.048, -0.006),
+            ],
+            FRAC_PI_4,
+        );
+
+        // 6-sided tapered upper arm (origin at shoulder y = 0.0 down to elbow y = -0.26)
+        let upper_arm_mesh = build_lofted_prism(
+            6,
+            &[
+                (-UPPER_ARM_LEN_M, 0.054, 0.054, 0.0),
+                (-0.10, 0.076, 0.076, 0.0),
+                (0.00, 0.072, 0.072, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // 6-sided muscular tapered forearm (origin at elbow y = 0.0 down to wrist y = -0.24)
+        let forearm_mesh = build_lofted_prism(
+            6,
+            &[
+                (-FOREARM_LEN_M, 0.042, 0.040, 0.0),
+                (-0.07, 0.064, 0.064, -0.004),
+                (0.00, 0.056, 0.056, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // Angular chiseled fighting glove / fist
+        let fist_mesh = build_lofted_prism(
+            6,
+            &[
+                (-0.055, 0.044, 0.046, -0.004),
+                (-0.015, 0.056, 0.062, -0.008),
+                (0.035, 0.046, 0.044, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // 6-sided tapered thigh (origin at hip y = 0.0 down to knee y = -0.40)
+        let thigh_mesh = build_lofted_prism(
+            6,
+            &[
+                (-THIGH_LEN_M, 0.066, 0.068, 0.0),
+                (-0.16, 0.092, 0.094, 0.0),
+                (0.00, 0.096, 0.098, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // 6-sided tapered shin with calf ridge (origin at knee y = 0.0 down to ankle y = -0.39)
+        let shin_mesh = build_lofted_prism(
+            6,
+            &[
+                (-SHIN_LEN_M, 0.048, 0.050, 0.0),
+                (-0.13, 0.076, 0.082, 0.010),
+                (0.00, 0.068, 0.068, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // Angular wedge boot/foot extending forward (-Z) from ankle y = 0.0 to sole y = -0.07
+        let foot_mesh = build_lofted_prism(
+            4,
+            &[
+                (-0.070, 0.062, 0.125, -0.055),
+                (-0.030, 0.058, 0.105, -0.040),
+                (0.010, 0.052, 0.062, 0.0),
+            ],
+            FRAC_PI_4,
+        );
+
+        let shoulder_joint_mesh = build_joint_polyhedron(8, 0.074, 0.068, 0.074);
+        let elbow_joint_mesh = build_joint_polyhedron(6, 0.058, 0.054, 0.058);
+        let hip_joint_mesh = build_joint_polyhedron(8, 0.094, 0.078, 0.094);
+        let knee_joint_mesh = build_joint_polyhedron(6, 0.070, 0.062, 0.070);
+
         Self {
-            head_mesh: meshes.add(Sphere::new(0.14)),
-            visor_mesh: meshes.add(Cuboid::new(0.20, 0.055, 0.08)),
-            torso_mesh: meshes.add(Capsule3d::new(0.175, 0.44)),
-            crest_mesh: meshes.add(Cuboid::new(0.16, 0.18, 0.04)),
-            leg_mesh: meshes.add(Capsule3d::new(0.08, 0.50)),
-            arm_mesh: meshes.add(Capsule3d::new(0.062, 0.38)),
-            fist_mesh: meshes.add(Sphere::new(0.072)),
+            pelvis_mesh: meshes.add(pelvis_mesh),
+            belt_mesh: meshes.add(belt_mesh),
+            torso_mesh: meshes.add(torso_mesh),
+            crest_mesh: meshes.add(crest_mesh),
+            head_mesh: meshes.add(head_mesh),
+            visor_mesh: meshes.add(visor_mesh),
+            upper_arm_mesh: meshes.add(upper_arm_mesh),
+            forearm_mesh: meshes.add(forearm_mesh),
+            fist_mesh: meshes.add(fist_mesh),
+            thigh_mesh: meshes.add(thigh_mesh),
+            shin_mesh: meshes.add(shin_mesh),
+            foot_mesh: meshes.add(foot_mesh),
+            shoulder_joint_mesh: meshes.add(shoulder_joint_mesh),
+            elbow_joint_mesh: meshes.add(elbow_joint_mesh),
+            hip_joint_mesh: meshes.add(hip_joint_mesh),
+            knee_joint_mesh: meshes.add(knee_joint_mesh),
             target_ring_mesh: meshes.add(Annulus::new(0.36, 0.44)),
             dark_trim_mat: materials.add(StandardMaterial {
                 base_color: Color::srgb(0.10, 0.12, 0.15),
-                perceptual_roughness: 0.45,
-                metallic: 0.35,
+                perceptual_roughness: 0.48,
+                metallic: 0.25,
+                ..default()
+            }),
+            trousers_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.14, 0.17, 0.23),
+                perceptual_roughness: 0.72,
+                metallic: 0.05,
+                ..default()
+            }),
+            skin_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.84, 0.67, 0.54),
+                perceptual_roughness: 0.62,
+                metallic: 0.02,
                 ..default()
             }),
             target_ring_mat: materials.add(StandardMaterial {
@@ -387,7 +830,202 @@ impl HumanoidMeshAssets {
     }
 }
 
-/// Spawns an articulated 3D humanoid capsule rig for `enemy`.
+/// Shared builder for spawning the multi-segment VF1 humanoid rig under a root entity.
+///
+/// When `enemy_id` is `Some(id)`, joint entities receive `EnemyPosePivot`, `EnemyTorsoJoint`,
+/// `EnemyHeadJoint`, `EnemyArmJoint`, `EnemyElbowJoint`, `EnemyHipJoint`, and `EnemyKneeJoint`
+/// components for real-time & replay animation.
+fn spawn_vf1_rig_hierarchy(
+    root: &mut ChildBuilder,
+    assets: &HumanoidMeshAssets,
+    body_mat: Handle<StandardMaterial>,
+    role_mat: Option<Handle<StandardMaterial>>,
+    pose: &EnemyPoseSpec,
+    enemy_id: Option<EntityId>,
+) {
+    let mut pivot_cmd = root.spawn((
+        Transform::from_translation(pose.pivot_translation()).with_rotation(pose.pivot_rotation()),
+        Visibility::Inherited,
+    ));
+    if let Some(id) = enemy_id {
+        pivot_cmd.insert(EnemyPosePivot { enemy_id: id });
+    }
+
+    pivot_cmd.with_children(|pivot| {
+        // Pelvis (trousers) + dark obi belt
+        pivot.spawn((
+            Mesh3d(assets.pelvis_mesh.clone()),
+            MeshMaterial3d(assets.trousers_mat.clone()),
+            Transform::IDENTITY,
+        ));
+        pivot.spawn((
+            Mesh3d(assets.belt_mesh.clone()),
+            MeshMaterial3d(assets.dark_trim_mat.clone()),
+            Transform::IDENTITY,
+        ));
+
+        // Left & Right Hip -> Thigh -> Knee -> Shin + Foot
+        for (is_left, hip_x, hip_rot, knee_rot) in [
+            (true, -0.105_f32, pose.left_hip_rotation(), pose.left_knee_rotation()),
+            (false, 0.105_f32, pose.right_hip_rotation(), pose.right_knee_rotation()),
+        ] {
+            let mut hip_cmd = pivot.spawn((
+                Transform::from_xyz(hip_x, -0.03, 0.0).with_rotation(hip_rot),
+                Visibility::Inherited,
+            ));
+            if let Some(id) = enemy_id {
+                hip_cmd.insert(EnemyHipJoint {
+                    enemy_id: id,
+                    is_left,
+                });
+            }
+            hip_cmd.with_children(|hip| {
+                hip.spawn((
+                    Mesh3d(assets.hip_joint_mesh.clone()),
+                    MeshMaterial3d(assets.trousers_mat.clone()),
+                    Transform::IDENTITY,
+                ));
+                hip.spawn((
+                    Mesh3d(assets.thigh_mesh.clone()),
+                    MeshMaterial3d(assets.trousers_mat.clone()),
+                    Transform::IDENTITY,
+                ));
+
+                let mut knee_cmd = hip.spawn((
+                    Transform::from_xyz(0.0, -THIGH_LEN_M, 0.0).with_rotation(knee_rot),
+                    Visibility::Inherited,
+                ));
+                if let Some(id) = enemy_id {
+                    knee_cmd.insert(EnemyKneeJoint {
+                        enemy_id: id,
+                        is_left,
+                    });
+                }
+                knee_cmd.with_children(|knee| {
+                    knee.spawn((
+                        Mesh3d(assets.knee_joint_mesh.clone()),
+                        MeshMaterial3d(assets.trousers_mat.clone()),
+                        Transform::IDENTITY,
+                    ));
+                    knee.spawn((
+                        Mesh3d(assets.shin_mesh.clone()),
+                        MeshMaterial3d(assets.trousers_mat.clone()),
+                        Transform::IDENTITY,
+                    ));
+                    knee.spawn((
+                        Mesh3d(assets.foot_mesh.clone()),
+                        MeshMaterial3d(assets.dark_trim_mat.clone()),
+                        Transform::from_xyz(0.0, -SHIN_LEN_M, 0.0),
+                    ));
+                });
+            });
+        }
+
+        // Upper Torso / Waist twist joint -> Torso + Crest + Head + Arms
+        let mut torso_cmd = pivot.spawn((
+            Transform::from_xyz(0.0, 0.11, 0.0).with_rotation(pose.waist_rotation()),
+            Visibility::Inherited,
+        ));
+        if let Some(id) = enemy_id {
+            torso_cmd.insert(EnemyTorsoJoint { enemy_id: id });
+        }
+
+        torso_cmd.with_children(|torso| {
+            torso.spawn((
+                Mesh3d(assets.torso_mesh.clone()),
+                MeshMaterial3d(body_mat.clone()),
+                Transform::IDENTITY,
+            ));
+            if let Some(ref crest_mat) = role_mat {
+                torso.spawn((
+                    Mesh3d(assets.crest_mesh.clone()),
+                    MeshMaterial3d(crest_mat.clone()),
+                    Transform::from_xyz(0.0, 0.29, -0.145),
+                ));
+            }
+
+            // Head & Neck + Visor
+            let mut head_cmd = torso.spawn((
+                Transform::from_xyz(0.0, 0.45, 0.0).with_rotation(pose.head_rotation()),
+                Visibility::Inherited,
+            ));
+            if let Some(id) = enemy_id {
+                head_cmd.insert(EnemyHeadJoint { enemy_id: id });
+            }
+            head_cmd.with_children(|head| {
+                head.spawn((
+                    Mesh3d(assets.head_mesh.clone()),
+                    MeshMaterial3d(assets.skin_mat.clone()),
+                    Transform::IDENTITY,
+                ));
+                head.spawn((
+                    Mesh3d(assets.visor_mesh.clone()),
+                    MeshMaterial3d(assets.dark_trim_mat.clone()),
+                    Transform::from_xyz(0.0, 0.195, -0.112),
+                ));
+            });
+
+            // Left & Right Shoulder -> Upper Arm -> Elbow -> Forearm + Fist
+            for (is_left, shoulder_x, arm_rot, elbow_rot) in [
+                (true, -0.235_f32, pose.left_arm_rotation(), pose.left_elbow_rotation()),
+                (false, 0.235_f32, pose.right_arm_rotation(), pose.right_elbow_rotation()),
+            ] {
+                let mut shoulder_cmd = torso.spawn((
+                    Transform::from_xyz(shoulder_x, 0.40, 0.0).with_rotation(arm_rot),
+                    Visibility::Inherited,
+                ));
+                if let Some(id) = enemy_id {
+                    shoulder_cmd.insert(EnemyArmJoint {
+                        enemy_id: id,
+                        is_left,
+                    });
+                }
+                shoulder_cmd.with_children(|shoulder| {
+                    shoulder.spawn((
+                        Mesh3d(assets.shoulder_joint_mesh.clone()),
+                        MeshMaterial3d(body_mat.clone()),
+                        Transform::IDENTITY,
+                    ));
+                    shoulder.spawn((
+                        Mesh3d(assets.upper_arm_mesh.clone()),
+                        MeshMaterial3d(body_mat.clone()),
+                        Transform::IDENTITY,
+                    ));
+
+                    let mut elbow_cmd = shoulder.spawn((
+                        Transform::from_xyz(0.0, -UPPER_ARM_LEN_M, 0.0).with_rotation(elbow_rot),
+                        Visibility::Inherited,
+                    ));
+                    if let Some(id) = enemy_id {
+                        elbow_cmd.insert(EnemyElbowJoint {
+                            enemy_id: id,
+                            is_left,
+                        });
+                    }
+                    elbow_cmd.with_children(|elbow| {
+                        elbow.spawn((
+                            Mesh3d(assets.elbow_joint_mesh.clone()),
+                            MeshMaterial3d(assets.skin_mat.clone()),
+                            Transform::IDENTITY,
+                        ));
+                        elbow.spawn((
+                            Mesh3d(assets.forearm_mesh.clone()),
+                            MeshMaterial3d(assets.skin_mat.clone()),
+                            Transform::IDENTITY,
+                        ));
+                        elbow.spawn((
+                            Mesh3d(assets.fist_mesh.clone()),
+                            MeshMaterial3d(assets.dark_trim_mat.clone()),
+                            Transform::from_xyz(0.0, -FOREARM_LEN_M - 0.035, 0.0),
+                        ));
+                    });
+                });
+            }
+        });
+    });
+}
+
+/// Spawns an articulated VF1-style flat-shaded 3D humanoid rig for `enemy`.
 pub fn spawn_enemy_humanoid(
     commands: &mut Commands,
     materials: &mut Assets<StandardMaterial>,
@@ -403,13 +1041,13 @@ pub fn spawn_enemy_humanoid(
             spec.emissive_linear[1],
             spec.emissive_linear[2],
         ),
-        perceptual_roughness: 0.52,
-        metallic: 0.15,
+        perceptual_roughness: 0.58,
+        metallic: 0.08,
         ..default()
     });
     let role_mat = materials.add(StandardMaterial {
         base_color: role_accent_color(enemy.role),
-        perceptual_roughness: 0.4,
+        perceptual_roughness: 0.42,
         ..default()
     });
 
@@ -437,100 +1075,20 @@ pub fn spawn_enemy_humanoid(
                 Visibility::Hidden,
             ));
 
-            // Ankle-level pose pivot so leans & neutralizations move the whole body coherently
-            root.spawn((
-                EnemyPosePivot { enemy_id },
-                Transform::from_xyz(0.0, 0.14 + spec.pose.hip_offset_y, spec.pose.lunge_offset_z)
-                    .with_rotation(spec.pose.pivot_rotation()),
-                Visibility::Inherited,
-            ))
-            .with_children(|pivot| {
-                // Left & right legs
-                for x_leg in [-0.12_f32, 0.12_f32] {
-                    pivot.spawn((
-                        Mesh3d(assets.leg_mesh.clone()),
-                        MeshMaterial3d(body_mat.clone()),
-                        Transform::from_xyz(x_leg, 0.34, 0.0),
-                    ));
-                }
-
-                // Torso + front role crest
-                pivot.spawn((
-                    Mesh3d(assets.torso_mesh.clone()),
-                    MeshMaterial3d(body_mat.clone()),
-                    Transform::from_xyz(0.0, 0.96, 0.0),
-                ));
-                pivot.spawn((
-                    Mesh3d(assets.crest_mesh.clone()),
-                    MeshMaterial3d(role_mat),
-                    Transform::from_xyz(0.0, 1.00, -0.165),
-                ));
-
-                // Head + directional visor band on local -Z (forward)
-                pivot.spawn((
-                    Mesh3d(assets.head_mesh.clone()),
-                    MeshMaterial3d(body_mat.clone()),
-                    Transform::from_xyz(0.0, 1.48, 0.0),
-                ));
-                pivot.spawn((
-                    Mesh3d(assets.visor_mesh.clone()),
-                    MeshMaterial3d(assets.dark_trim_mat.clone()),
-                    Transform::from_xyz(0.0, 1.50, -0.11),
-                ));
-
-                // Left shoulder & articulated arm + fist
-                pivot
-                    .spawn((
-                        EnemyArmJoint {
-                            enemy_id,
-                            is_left: true,
-                        },
-                        Transform::from_xyz(-0.26, 1.20, 0.0)
-                            .with_rotation(spec.pose.left_arm_rotation()),
-                        Visibility::Inherited,
-                    ))
-                    .with_children(|shoulder| {
-                        shoulder.spawn((
-                            Mesh3d(assets.arm_mesh.clone()),
-                            MeshMaterial3d(body_mat.clone()),
-                            Transform::from_xyz(0.0, -0.21, 0.0),
-                        ));
-                        shoulder.spawn((
-                            Mesh3d(assets.fist_mesh.clone()),
-                            MeshMaterial3d(assets.dark_trim_mat.clone()),
-                            Transform::from_xyz(0.0, -0.43, 0.0),
-                        ));
-                    });
-
-                // Right shoulder & articulated arm + fist
-                pivot
-                    .spawn((
-                        EnemyArmJoint {
-                            enemy_id,
-                            is_left: false,
-                        },
-                        Transform::from_xyz(0.26, 1.20, 0.0)
-                            .with_rotation(spec.pose.right_arm_rotation()),
-                        Visibility::Inherited,
-                    ))
-                    .with_children(|shoulder| {
-                        shoulder.spawn((
-                            Mesh3d(assets.arm_mesh.clone()),
-                            MeshMaterial3d(body_mat.clone()),
-                            Transform::from_xyz(0.0, -0.21, 0.0),
-                        ));
-                        shoulder.spawn((
-                            Mesh3d(assets.fist_mesh.clone()),
-                            MeshMaterial3d(assets.dark_trim_mat.clone()),
-                            Transform::from_xyz(0.0, -0.43, 0.0),
-                        ));
-                    });
-            });
+            spawn_vf1_rig_hierarchy(
+                root,
+                assets,
+                body_mat,
+                Some(role_mat),
+                &spec.pose,
+                Some(enemy_id),
+            );
         })
         .id()
 }
 
-/// Spawns the player's 3D humanoid capsule rig (visible in 3rd-person and 3D Replay views).
+/// Spawns the player's VF1-style 3D humanoid rig in a martial arts guard stance
+/// (visible in 3rd-person and 3D Replay views).
 pub fn spawn_player_humanoid(
     commands: &mut Commands,
     materials: &mut Assets<StandardMaterial>,
@@ -540,10 +1098,11 @@ pub fn spawn_player_humanoid(
     let body_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.22, 0.78, 0.62),
         emissive: bevy::color::LinearRgba::rgb(0.03, 0.14, 0.09),
-        perceptual_roughness: 0.48,
-        metallic: 0.18,
+        perceptual_roughness: 0.55,
+        metallic: 0.10,
         ..default()
     });
+    let guard_pose = player_guard_pose();
 
     commands
         .spawn((
@@ -554,47 +1113,7 @@ pub fn spawn_player_humanoid(
             Visibility::Hidden,
         ))
         .with_children(|root| {
-            for x_leg in [-0.12_f32, 0.12_f32] {
-                root.spawn((
-                    Mesh3d(assets.leg_mesh.clone()),
-                    MeshMaterial3d(body_mat.clone()),
-                    Transform::from_xyz(x_leg, 0.48, 0.0),
-                ));
-            }
-            root.spawn((
-                Mesh3d(assets.torso_mesh.clone()),
-                MeshMaterial3d(body_mat.clone()),
-                Transform::from_xyz(0.0, 1.10, 0.0),
-            ));
-            root.spawn((
-                Mesh3d(assets.head_mesh.clone()),
-                MeshMaterial3d(body_mat.clone()),
-                Transform::from_xyz(0.0, 1.62, 0.0),
-            ));
-            root.spawn((
-                Mesh3d(assets.visor_mesh.clone()),
-                MeshMaterial3d(assets.dark_trim_mat.clone()),
-                Transform::from_xyz(0.0, 1.64, -0.11),
-            ));
-            for (x_arm, yaw, roll) in [(-0.26_f32, -0.25_f32, 0.22_f32), (0.26_f32, 0.25_f32, -0.22_f32)] {
-                root.spawn((
-                    Transform::from_xyz(x_arm, 1.34, 0.0)
-                        .with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, 1.65, roll)),
-                    Visibility::Inherited,
-                ))
-                .with_children(|shoulder| {
-                    shoulder.spawn((
-                        Mesh3d(assets.arm_mesh.clone()),
-                        MeshMaterial3d(body_mat.clone()),
-                        Transform::from_xyz(0.0, -0.21, 0.0),
-                    ));
-                    shoulder.spawn((
-                        Mesh3d(assets.fist_mesh.clone()),
-                        MeshMaterial3d(assets.dark_trim_mat.clone()),
-                        Transform::from_xyz(0.0, -0.43, 0.0),
-                    ));
-                });
-            }
+            spawn_vf1_rig_hierarchy(root, assets, body_mat, None, &guard_pose, None);
         })
         .id()
 }

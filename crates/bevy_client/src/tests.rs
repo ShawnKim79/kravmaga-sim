@@ -23,8 +23,9 @@ use crate::coords::{
     DEFAULT_ASPECT_RATIO, PLAYER_EYE_HEIGHT_M, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    pose_and_style_for_enemy_state, pose_and_style_for_state_label, EnemyArmJoint, EnemyPosePivot,
-    EnemyVisualRoot, PlayerVisualRoot,
+    pose_and_style_for_enemy_state, pose_and_style_for_state_label, EnemyArmJoint,
+    EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot,
+    EnemyTorsoJoint, EnemyVisualRoot, HumanoidMeshAssets, PlayerVisualRoot,
 };
 use crate::scene::{MainSceneCamera, RangeRingAnchor, TACTICAL_RINGS};
 use crate::state::{replay_frame_at, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
@@ -170,25 +171,125 @@ fn all_ten_enemy_states_have_distinct_colors_and_coherent_3d_poses() {
     let stagger = pose_and_style_for_enemy_state(&EnemyState::Stagger { remaining_ticks: 8 }).pose;
     let neutralized = pose_and_style_for_enemy_state(&EnemyState::Neutralized).pose;
 
-    // Guard raises both arms significantly above Stalk stance
+    // Guard raises both arms significantly above Stalk stance and folds elbows into high shell
     assert!(guard.left_arm_euler[0] > stalk.left_arm_euler[0] + 0.8);
     assert!(guard.right_arm_euler[0] > stalk.right_arm_euler[0] + 0.8);
+    assert!(guard.left_elbow_pitch_rad > 1.2 && guard.right_elbow_pitch_rad > 1.2);
 
-    // Telegraph leans backward (> 0) and cocks the right arm back (< 0), whereas Strike lunges forward (< 0)
+    // Telegraph leans backward (> 0), coils waist, loads rear knee, and cocks right arm back (< 0)
     assert!(telegraph.torso_pitch_rad > 0.2);
     assert!(telegraph.right_arm_euler[0] < 0.0);
+    assert!(telegraph.waist_euler[1] < -0.2);
+    assert!(telegraph.right_knee_pitch_rad < -0.5);
+    assert!(telegraph.head_euler[1] > 0.4);
+
+    // Strike lunges forward (< 0), twists waist into extended right punch, and bends front knee
     assert!(strike.torso_pitch_rad < -0.25);
     assert!(strike.lunge_offset_z < -0.2);
     assert!(strike.right_arm_euler[0] > 1.5);
+    assert!(strike.waist_euler[1] > 0.3);
+    assert!(strike.right_elbow_pitch_rad < 0.2);
+    assert!(strike.left_knee_pitch_rad < -0.7 && strike.right_knee_pitch_rad > -0.3);
 
-    // Grapple lowers hip height and leans forward; Stagger reels backward; Neutralized lies flat on floor
+    // Grapple drops hips & bends both knees deeply; Stagger snaps head & torso back; Neutralized lies flat
     assert!(grapple.hip_offset_y < -0.10 && grapple.torso_pitch_rad < -0.30);
+    assert!(grapple.left_knee_pitch_rad < -0.9 && grapple.right_knee_pitch_rad < -0.9);
     assert!(stagger.torso_pitch_rad > 0.35 && stagger.lunge_offset_z > 0.10);
+    assert!(stagger.head_euler[0] > 0.3 && stagger.waist_euler[0] > 0.1);
     assert!(neutralized.torso_pitch_rad > 1.40);
 
-    // Pose interpolation midpoint check
+    // Pose interpolation midpoint check across shoulders, elbows, waist, hips, and knees
     let mid = stalk.lerp(guard, 0.5);
     assert!((mid.left_arm_euler[0] - (stalk.left_arm_euler[0] + guard.left_arm_euler[0]) * 0.5).abs() < 1e-5);
+    assert!(
+        (mid.left_elbow_pitch_rad
+            - (stalk.left_elbow_pitch_rad + guard.left_elbow_pitch_rad) * 0.5)
+            .abs()
+            < 1e-5
+    );
+    assert!(
+        (mid.waist_euler[0] - (stalk.waist_euler[0] + guard.waist_euler[0]) * 0.5).abs() < 1e-5
+    );
+    assert!(
+        (mid.left_hip_euler[0] - (stalk.left_hip_euler[0] + guard.left_hip_euler[0]) * 0.5).abs()
+            < 1e-5
+    );
+    assert!(
+        (mid.left_knee_pitch_rad
+            - (stalk.left_knee_pitch_rad + guard.left_knee_pitch_rad) * 0.5)
+            .abs()
+            < 1e-5
+    );
+}
+
+#[test]
+fn procedural_vf1_meshes_are_flat_shaded_with_outward_normals() {
+    let mut meshes = Assets::<Mesh>::default();
+    let mut materials = Assets::<StandardMaterial>::default();
+    let assets = HumanoidMeshAssets::new(&mut meshes, &mut materials);
+
+    let part_handles = [
+        ("pelvis", &assets.pelvis_mesh),
+        ("belt", &assets.belt_mesh),
+        ("torso", &assets.torso_mesh),
+        ("crest", &assets.crest_mesh),
+        ("head", &assets.head_mesh),
+        ("visor", &assets.visor_mesh),
+        ("upper_arm", &assets.upper_arm_mesh),
+        ("forearm", &assets.forearm_mesh),
+        ("fist", &assets.fist_mesh),
+        ("thigh", &assets.thigh_mesh),
+        ("shin", &assets.shin_mesh),
+        ("foot", &assets.foot_mesh),
+        ("shoulder_joint", &assets.shoulder_joint_mesh),
+        ("elbow_joint", &assets.elbow_joint_mesh),
+        ("hip_joint", &assets.hip_joint_mesh),
+        ("knee_joint", &assets.knee_joint_mesh),
+    ];
+
+    for (name, handle) in part_handles {
+        let mesh = meshes.get(handle).expect("procedural mesh asset must exist");
+        assert!(
+            mesh.indices().is_none(),
+            "{name} mesh must have duplicated non-indexed vertices for flat shading"
+        );
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("mesh must have float3 positions");
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("mesh must have flat-computed float3 normals");
+        assert_eq!(positions.len(), normals.len());
+        assert!(positions.len() >= 12 && positions.len() % 3 == 0);
+
+        let centroid = positions
+            .iter()
+            .fold(Vec3::ZERO, |acc, &p| acc + Vec3::from(p))
+            / (positions.len() as f32);
+
+        for tri in 0..(positions.len() / 3) {
+            let base = tri * 3;
+            let n0 = Vec3::from(normals[base]);
+            let n1 = Vec3::from(normals[base + 1]);
+            let n2 = Vec3::from(normals[base + 2]);
+            assert!((n0.length() - 1.0).abs() < 1e-4, "{name} normal must be unit length");
+            assert!(
+                (n0 - n1).length() < 1e-4 && (n0 - n2).length() < 1e-4,
+                "{name} triangle vertices must share flat normal"
+            );
+
+            let face_center = (Vec3::from(positions[base])
+                + Vec3::from(positions[base + 1])
+                + Vec3::from(positions[base + 2]))
+                / 3.0;
+            assert!(
+                n0.dot(face_center - centroid) > 0.0,
+                "{name} triangle {tri} normal {n0:?} points inward relative to centroid {centroid:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -256,7 +357,7 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
         }
     }
 
-    // 2. Verify RangeRingAnchor has 4 child ring meshes & EnemyVisualRoot has pose pivot + 2 arm joints
+    // 2. Verify RangeRingAnchor has 4 child ring meshes & Enemy/Player rigs have 15+ articulated segments
     {
         let mut ring_q = app
             .world_mut()
@@ -266,15 +367,51 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
 
         let mut enemy_q = app
             .world_mut()
-            .query::<(&EnemyVisualRoot, &Transform)>();
-        let (e_root, e_tf) = enemy_q.single(app.world());
+            .query::<(Entity, &EnemyVisualRoot, &Transform)>();
+        let (e_entity, e_root, e_tf) = enemy_q.single(app.world());
         assert_eq!(e_root.enemy_id, 1);
         assert!((e_tf.translation - Vec3::new(0.45, 0.0, 0.0)).length() < 1e-5);
 
         let pivot_count = app.world_mut().query::<&EnemyPosePivot>().iter(app.world()).count();
+        let torso_count = app.world_mut().query::<&EnemyTorsoJoint>().iter(app.world()).count();
+        let head_count = app.world_mut().query::<&EnemyHeadJoint>().iter(app.world()).count();
         let arm_count = app.world_mut().query::<&EnemyArmJoint>().iter(app.world()).count();
+        let elbow_count = app.world_mut().query::<&EnemyElbowJoint>().iter(app.world()).count();
+        let hip_count = app.world_mut().query::<&EnemyHipJoint>().iter(app.world()).count();
+        let knee_count = app.world_mut().query::<&EnemyKneeJoint>().iter(app.world()).count();
         assert_eq!(pivot_count, 1);
+        assert_eq!(torso_count, 1);
+        assert_eq!(head_count, 1);
         assert_eq!(arm_count, 2);
+        assert_eq!(elbow_count, 2);
+        assert_eq!(hip_count, 2);
+        assert_eq!(knee_count, 2);
+
+        // Count mesh-bearing descendants on both enemy and player VF1 segmented rigs (>= 15)
+        fn count_descendant_meshes(world: &World, root: Entity) -> usize {
+            let mut count = usize::from(world.get::<Mesh3d>(root).is_some());
+            if let Some(children) = world.get::<Children>(root) {
+                for &child in children {
+                    count += count_descendant_meshes(world, child);
+                }
+            }
+            count
+        }
+        let enemy_mesh_count = count_descendant_meshes(app.world(), e_entity);
+        assert!(
+            enemy_mesh_count >= 15,
+            "enemy VF1 rig must have >= 15 mesh segments, got {enemy_mesh_count}"
+        );
+
+        let p_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PlayerVisualRoot>>()
+            .single(app.world());
+        let player_mesh_count = count_descendant_meshes(app.world(), p_entity);
+        assert!(
+            player_mesh_count >= 15,
+            "player VF1 rig must have >= 15 mesh segments, got {player_mesh_count}"
+        );
     }
 
     // 3. Toggle 3rd-person live camera ('C') and verify PlayerVisualRoot becomes Visible
@@ -347,6 +484,67 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
             e_root.current_pose.torso_pitch_rad > 1.40,
             "final replay frame must synchronize enemy rig to NEUTRALIZED downed pose"
         );
+
+        let expected_neutralized = pose_and_style_for_state_label("NEUTRALIZED").pose;
+        let assert_rot_eq = |actual: Quat, expected: Quat, label: &str| {
+            let dot_err = (1.0 - actual.dot(expected).abs()).abs();
+            let angle = actual.angle_between(expected);
+            assert!(
+                dot_err < 1e-5 && angle < 2e-3,
+                "{label} rotation mismatch: actual={actual:?} expected={expected:?} dot_err={dot_err} angle={angle}"
+            );
+        };
+
+        let torso_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<EnemyTorsoJoint>>()
+            .single(app.world());
+        assert_rot_eq(torso_tf.rotation, expected_neutralized.waist_rotation(), "torso");
+
+        let head_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<EnemyHeadJoint>>()
+            .single(app.world());
+        assert_rot_eq(head_tf.rotation, expected_neutralized.head_rotation(), "head");
+
+        for (elbow, e_tf) in app
+            .world_mut()
+            .query::<(&EnemyElbowJoint, &Transform)>()
+            .iter(app.world())
+        {
+            let target_rot = if elbow.is_left {
+                expected_neutralized.left_elbow_rotation()
+            } else {
+                expected_neutralized.right_elbow_rotation()
+            };
+            assert_rot_eq(e_tf.rotation, target_rot, "elbow");
+        }
+
+        for (hip, h_tf) in app
+            .world_mut()
+            .query::<(&EnemyHipJoint, &Transform)>()
+            .iter(app.world())
+        {
+            let target_rot = if hip.is_left {
+                expected_neutralized.left_hip_rotation()
+            } else {
+                expected_neutralized.right_hip_rotation()
+            };
+            assert_rot_eq(h_tf.rotation, target_rot, "hip");
+        }
+
+        for (knee, k_tf) in app
+            .world_mut()
+            .query::<(&EnemyKneeJoint, &Transform)>()
+            .iter(app.world())
+        {
+            let target_rot = if knee.is_left {
+                expected_neutralized.left_knee_rotation()
+            } else {
+                expected_neutralized.right_knee_rotation()
+            };
+            assert_rot_eq(k_tf.rotation, target_rot, "knee");
+        }
 
         let mut cam_q = app
             .world_mut()

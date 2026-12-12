@@ -27,4 +27,5 @@ bevy = { version = "0.15", default-features = false, features = [
     "multi_threaded",
     "png",
     "smaa_luts",
+    "x11",
 ] }
