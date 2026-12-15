@@ -2,7 +2,7 @@
 
 반사신경과 빠른 조작을 배제하고, **타임라인 수싸움 · 시야 사각 예측 · 1:N 포지셔닝**으로 즐기는 1인칭 크라브마가 전술 격투 시뮬레이션 (Rust / Bevy).
 
-자세한 기획 및 전투 판정 규칙은 [`krav_maga_game_spec.md`](./krav_maga_game_spec.md)를 참고하세요.
+자세한 기획 및 전투 판정 규칙은 [`krav_maga_game_spec.md`](./krav_maga_game_spec.md), 향후 작업 계획은 [`ROADMAP.md`](./ROADMAP.md)를 참고하세요.
 
 ---
 
