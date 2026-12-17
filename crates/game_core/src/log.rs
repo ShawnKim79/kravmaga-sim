@@ -814,6 +814,7 @@ mod tests {
         let mut enemy = Enemy::new(1, "Staggered", Vec2::new(1.2, 0.0), 80, EnemyRole::Engager);
         enemy.state = EnemyState::Stagger {
             remaining_ticks: ESCAPE_TICKS + 2,
+            reaction: crate::state::HitReactionKind::SnapBack,
         };
         let mut escape_world = SimulationWorld::new(player, vec![enemy]);
         assert!(escape_world.is_escape_unlocked());

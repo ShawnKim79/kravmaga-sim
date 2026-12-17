@@ -74,7 +74,8 @@ fn build_pose_gallery_world() -> SimulationWorld {
             -39.0,
             EnemyRole::Circler,
             EnemyState::Stagger {
-                remaining_ticks: 16,
+                remaining_ticks: 12,
+                reaction: game_core::state::HitReactionKind::SnapBack,
             },
         ),
     ];

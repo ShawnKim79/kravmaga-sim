@@ -8,7 +8,7 @@ use bevy::math::{EulerRot, Quat};
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
-use game_core::state::{Enemy, EnemyRole, EnemyState, EntityId, PlayerState};
+use game_core::state::{Enemy, EnemyRole, EnemyState, EntityId, HitReactionKind, PlayerState};
 
 /// Base world-Y height (meters) of the pelvis pivot when standing with `hip_offset_y = 0.0`.
 pub const PELVIS_BASE_HEIGHT_M: f32 = 0.84;
@@ -387,7 +387,13 @@ pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
         EnemyState::Strike { .. } => "STRIKE",
         EnemyState::Grapple { .. } => "GRAPPLE",
         EnemyState::Recover { .. } => "RECOVER",
-        EnemyState::Stagger { .. } => "STAGGER",
+        EnemyState::Stagger { reaction, .. } => match reaction {
+            HitReactionKind::SnapBack => "STAGGER_SNAP_BACK",
+            HitReactionKind::DoubleOver => "STAGGER_DOUBLE_OVER",
+            HitReactionKind::GroinClutch => "STAGGER_GROIN_CLUTCH",
+            HitReactionKind::Knockback => "STAGGER_KNOCKBACK",
+            HitReactionKind::GuardFlinch => "STAGGER_GUARD_FLINCH",
+        },
         EnemyState::Blocked => "BLOCKED",
         EnemyState::Neutralized => "NEUTRALIZED",
     };
@@ -577,8 +583,8 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_knee_pitch_rad: -0.45,
             },
         },
-        "STAGGER" => EnemyVisualSpec {
-            state_code: "STAGGER",
+        "STAGGER" | "STAGGER_SNAP_BACK" => EnemyVisualSpec {
+            state_code: "STAGGER_SNAP_BACK",
             base_srgb: [0.76, 0.34, 0.98],
             emissive_linear: [0.30, 0.08, 0.48],
             pose: EnemyPoseSpec {
@@ -598,6 +604,98 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_hip_euler: [-0.24, 0.14, 0.12],
                 left_knee_pitch_rad: -0.88,
                 right_knee_pitch_rad: -0.76,
+            },
+        },
+        "STAGGER_DOUBLE_OVER" => EnemyVisualSpec {
+            state_code: "STAGGER_DOUBLE_OVER",
+            base_srgb: [0.84, 0.32, 0.88],
+            emissive_linear: [0.30, 0.08, 0.40],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: 0.06,
+                // Mid hit: hunched forward clutching abdomen/solar plexus
+                torso_pitch_rad: -0.42,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: -0.06,
+                waist_euler: [-0.34, 0.06, -0.04],
+                head_euler: [-0.22, -0.08, 0.04],
+                left_arm_euler: [0.78, 0.36, -0.26],
+                right_arm_euler: [0.82, -0.36, 0.26],
+                left_elbow_pitch_rad: 1.65,
+                right_elbow_pitch_rad: 1.72,
+                left_hip_euler: [0.44, -0.08, -0.06],
+                right_hip_euler: [-0.08, 0.08, 0.06],
+                left_knee_pitch_rad: -0.72,
+                right_knee_pitch_rad: -0.56,
+            },
+        },
+        "STAGGER_GROIN_CLUTCH" => EnemyVisualSpec {
+            state_code: "STAGGER_GROIN_CLUTCH",
+            base_srgb: [0.92, 0.26, 0.72],
+            emissive_linear: [0.34, 0.06, 0.32],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.15,
+                lunge_offset_z: 0.08,
+                // Low hit: knees buckled deeply, hips dropped, hands reaching low
+                torso_pitch_rad: -0.36,
+                torso_yaw_rad: -0.12,
+                torso_roll_rad: 0.08,
+                waist_euler: [-0.28, -0.06, 0.06],
+                head_euler: [-0.28, 0.10, -0.06],
+                left_arm_euler: [0.48, 0.28, -0.22],
+                right_arm_euler: [0.52, -0.28, 0.22],
+                left_elbow_pitch_rad: 0.85,
+                right_elbow_pitch_rad: 0.90,
+                left_hip_euler: [0.68, -0.10, -0.08],
+                right_hip_euler: [0.52, 0.10, 0.08],
+                left_knee_pitch_rad: -1.18,
+                right_knee_pitch_rad: -1.06,
+            },
+        },
+        "STAGGER_KNOCKBACK" => EnemyVisualSpec {
+            state_code: "STAGGER_KNOCKBACK",
+            base_srgb: [0.68, 0.44, 0.98],
+            emissive_linear: [0.24, 0.12, 0.46],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: 0.34,
+                // Pushed/slipped backward off-balance
+                torso_pitch_rad: 0.26,
+                torso_yaw_rad: 0.32,
+                torso_roll_rad: -0.16,
+                waist_euler: [0.10, 0.20, -0.08],
+                head_euler: [0.16, -0.24, 0.10],
+                left_arm_euler: [0.70, -0.44, -0.62],
+                right_arm_euler: [0.32, 0.48, 0.68],
+                left_elbow_pitch_rad: 0.55,
+                right_elbow_pitch_rad: 0.72,
+                left_hip_euler: [0.48, -0.12, -0.08],
+                right_hip_euler: [-0.34, 0.14, 0.10],
+                left_knee_pitch_rad: -0.64,
+                right_knee_pitch_rad: -0.54,
+            },
+        },
+        "STAGGER_GUARD_FLINCH" => EnemyVisualSpec {
+            state_code: "STAGGER_GUARD_FLINCH",
+            base_srgb: [0.54, 0.52, 0.94],
+            emissive_linear: [0.18, 0.16, 0.40],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: 0.10,
+                // Guard penetrated: brief guarded flinch
+                torso_pitch_rad: 0.12,
+                torso_yaw_rad: -0.18,
+                torso_roll_rad: 0.10,
+                waist_euler: [0.04, -0.14, 0.06],
+                head_euler: [0.10, 0.16, -0.08],
+                left_arm_euler: [1.32, -0.20, -0.22],
+                right_arm_euler: [1.26, 0.18, 0.22],
+                left_elbow_pitch_rad: 1.92,
+                right_elbow_pitch_rad: 1.88,
+                left_hip_euler: [0.46, -0.10, -0.08],
+                right_hip_euler: [-0.22, 0.12, 0.08],
+                left_knee_pitch_rad: -0.76,
+                right_knee_pitch_rad: -0.62,
             },
         },
         "BLOCKED" => EnemyVisualSpec {

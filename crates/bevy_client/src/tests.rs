@@ -13,7 +13,7 @@ use game_core::combat::{
 };
 use game_core::fov::{audio_sector, AudioSector, BlindSpotCue, FOV_HALF_ANGLE_DEG};
 use game_core::log::enemy_state_label;
-use game_core::state::{Enemy, EnemyRole, EnemyState, Player, StrikeZone, Vec2 as SimVec2};
+use game_core::state::{Enemy, EnemyRole, EnemyState, HitReactionKind, Player, StrikeZone, Vec2 as SimVec2};
 use game_core::timeline::PlayerCommand;
 use game_core::SimulationWorld;
 
@@ -138,7 +138,10 @@ fn all_ten_enemy_states_have_distinct_colors_and_coherent_3d_poses() {
         EnemyState::Strike { remaining_ticks: 1 },
         EnemyState::Grapple { remaining_ticks: 4 },
         EnemyState::Recover { remaining_ticks: 6 },
-        EnemyState::Stagger { remaining_ticks: 12 },
+        EnemyState::Stagger {
+            remaining_ticks: 12,
+            reaction: HitReactionKind::SnapBack,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -169,7 +172,11 @@ fn all_ten_enemy_states_have_distinct_colors_and_coherent_3d_poses() {
         pose_and_style_for_enemy_state(&EnemyState::Telegraph { remaining_ticks: 4 }).pose;
     let strike = pose_and_style_for_enemy_state(&EnemyState::Strike { remaining_ticks: 1 }).pose;
     let grapple = pose_and_style_for_enemy_state(&EnemyState::Grapple { remaining_ticks: 3 }).pose;
-    let stagger = pose_and_style_for_enemy_state(&EnemyState::Stagger { remaining_ticks: 8 }).pose;
+    let stagger = pose_and_style_for_enemy_state(&EnemyState::Stagger {
+        remaining_ticks: 8,
+        reaction: HitReactionKind::SnapBack,
+    })
+    .pose;
     let neutralized = pose_and_style_for_enemy_state(&EnemyState::Neutralized).pose;
 
     // Guard raises both arms significantly above Stalk stance and folds elbows into high shell
@@ -644,6 +651,10 @@ fn combat_transition_sequences() -> Vec<(&'static str, &'static str, bool)> {
         // Stalk -> Guard -> Stagger -> Neutralized
         ("STALK", "GUARD", true),
         ("GUARD", "STAGGER", true),
+        ("STALK", "STAGGER_DOUBLE_OVER", true),
+        ("STALK", "STAGGER_GROIN_CLUTCH", true),
+        ("STALK", "STAGGER_KNOCKBACK", true),
+        ("GUARD", "STAGGER_GUARD_FLINCH", true),
         ("STAGGER", "NEUTRALIZED", false),
         // Advance -> Grapple -> Recover
         ("ADVANCE", "GRAPPLE", true),
@@ -661,7 +672,10 @@ fn all_poses_and_combat_transitions_pass_biomechanical_rom_limits() {
         EnemyState::Strike { remaining_ticks: 1 },
         EnemyState::Grapple { remaining_ticks: 4 },
         EnemyState::Recover { remaining_ticks: 6 },
-        EnemyState::Stagger { remaining_ticks: 12 },
+        EnemyState::Stagger {
+            remaining_ticks: 12,
+            reaction: HitReactionKind::SnapBack,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -770,7 +784,10 @@ fn headless_rig_global_transform_validates_grounding_clipping_and_silhouette() {
         EnemyState::Strike { remaining_ticks: 1 },
         EnemyState::Grapple { remaining_ticks: 4 },
         EnemyState::Recover { remaining_ticks: 6 },
-        EnemyState::Stagger { remaining_ticks: 12 },
+        EnemyState::Stagger {
+            remaining_ticks: 12,
+            reaction: HitReactionKind::SnapBack,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -978,4 +995,52 @@ fn enemy_overhead_tags_spawn_and_highlight_active_target() {
         labels,
         vec![(1, "★ #1".to_string()), (2, "#2".to_string())]
     );
+}
+
+#[test]
+fn hit_reaction_kinds_branch_by_strike_zone_and_pass_rom_validation() {
+    use crate::model::validate_pose_biomechanics;
+    use game_core::combat::resolve_player_strike;
+
+    let player = Player::new(SimVec2::ZERO, 0.0, 100);
+    let mut enemy = Enemy::new(1, "Target", SimVec2::new(1.0, 0.0), 100, EnemyRole::Engager);
+
+    // High -> SnapBack, Mid -> DoubleOver, Low -> GroinClutch (when enemy is in Recover/Stagger)
+    for (zone, expected) in [
+        (StrikeZone::High, HitReactionKind::SnapBack),
+        (StrikeZone::Mid, HitReactionKind::DoubleOver),
+        (StrikeZone::Low, HitReactionKind::GroinClutch),
+    ] {
+        enemy.state = EnemyState::Recover { remaining_ticks: 4 };
+        resolve_player_strike(&player, &mut enemy, zone, false);
+        match enemy.state {
+            EnemyState::Stagger { reaction, .. } => assert_eq!(reaction, expected),
+            other => panic!("expected Stagger for {zone:?}, got {other:?}"),
+        }
+    }
+
+    // Frontal guard penetrated by Low strike -> GuardFlinch
+    enemy.state = EnemyState::Guard { remaining_ticks: 4 };
+    resolve_player_strike(&player, &mut enemy, StrikeZone::Low, false);
+    match enemy.state {
+        EnemyState::Stagger { reaction, .. } => assert_eq!(reaction, HitReactionKind::GuardFlinch),
+        other => panic!("expected GuardFlinch Stagger, got {other:?}"),
+    }
+
+    // All 5 HitReactionKind 3D poses must pass biomechanical ROM validation
+    for reaction in [
+        HitReactionKind::SnapBack,
+        HitReactionKind::DoubleOver,
+        HitReactionKind::GroinClutch,
+        HitReactionKind::Knockback,
+        HitReactionKind::GuardFlinch,
+    ] {
+        let state = EnemyState::Stagger {
+            remaining_ticks: 10,
+            reaction,
+        };
+        let spec = pose_and_style_for_enemy_state(&state);
+        validate_pose_biomechanics(spec.state_code, &spec.pose, false)
+            .unwrap_or_else(|e| panic!("ROM failed for {reaction:?}: {e}"));
+    }
 }

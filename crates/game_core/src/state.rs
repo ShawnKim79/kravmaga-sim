@@ -75,6 +75,22 @@ pub enum StrikeZone {
     Low,
 }
 
+/// Enemy hit-reaction posture when entering [`EnemyState::Stagger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitReactionKind {
+    /// High (face/neck) hit: head & torso snap backward.
+    #[default]
+    SnapBack,
+    /// Mid (solar plexus/abdomen) hit: doubles over forward clutching torso.
+    DoubleOver,
+    /// Low (groin/knee) hit: buckles knees & drops hips clutching groin.
+    GroinClutch,
+    /// Push/slip/knockback reaction: pushed backward off-balance.
+    Knockback,
+    /// Frontal guard penetrated: brief guarded flinch.
+    GuardFlinch,
+}
+
 /// Player Hierarchical Finite State Machine (HFSM).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerState {
@@ -196,7 +212,10 @@ pub enum EnemyState {
     /// Close-quarters grapple attempt (within 0.5m).
     Grapple { remaining_ticks: u64 },
     Recover { remaining_ticks: u64 },
-    Stagger { remaining_ticks: u64 },
+    Stagger {
+        remaining_ticks: u64,
+        reaction: HitReactionKind,
+    },
     /// Occluded behind another enemy (Body Block rule).
     Blocked,
     /// Permanently neutralized (`HP <= 0`).
@@ -243,7 +262,9 @@ impl Enemy {
 
     pub fn stagger_remaining(&self) -> u64 {
         match self.state {
-            EnemyState::Stagger { remaining_ticks } => remaining_ticks,
+            EnemyState::Stagger {
+                remaining_ticks, ..
+            } => remaining_ticks,
             _ => 0,
         }
     }

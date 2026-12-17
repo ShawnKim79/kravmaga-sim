@@ -499,7 +499,11 @@ pub fn format_player_state(state: &PlayerState, locale: UiLocale) -> String {
         (UiLocale::Ko, "PARRY_SLIP") => "흘리기 이동 (PARRY_SLIP)".to_string(),
         (UiLocale::Ko, "INTERCEPT_REACT") => "난입 대응! (INTERCEPT)".to_string(),
         (UiLocale::Ko, "RECOVERY") => "후딜레이 (RECOVERY)".to_string(),
-        (UiLocale::Ko, "STAGGER") => "피격 경직! (STAGGER)".to_string(),
+        (UiLocale::Ko, "STAGGER" | "STAGGER_SNAP_BACK") => "피격 경직-안면! (STAGGER)".to_string(),
+        (UiLocale::Ko, "STAGGER_DOUBLE_OVER") => "피격 경직-복부! (STAGGER)".to_string(),
+        (UiLocale::Ko, "STAGGER_GROIN_CLUTCH") => "피격 경직-급소! (STAGGER)".to_string(),
+        (UiLocale::Ko, "STAGGER_KNOCKBACK") => "피격 밀림! (KNOCKBACK)".to_string(),
+        (UiLocale::Ko, "STAGGER_GUARD_FLINCH") => "가드 흔들림! (FLINCH)".to_string(),
         (_, other) => other.to_string(),
     }
 }
@@ -525,8 +529,21 @@ pub fn format_enemy_state(state: &EnemyState, locale: UiLocale) -> String {
         (UiLocale::Ko, EnemyState::Recover { remaining_ticks }) => {
             format!("후딜({remaining_ticks}t)")
         }
-        (UiLocale::Ko, EnemyState::Stagger { remaining_ticks }) => {
-            format!("경직({remaining_ticks}t)")
+        (
+            UiLocale::Ko,
+            EnemyState::Stagger {
+                remaining_ticks,
+                reaction,
+            },
+        ) => {
+            let tag = match reaction {
+                game_core::state::HitReactionKind::SnapBack => "경직-안면",
+                game_core::state::HitReactionKind::DoubleOver => "경직-복부",
+                game_core::state::HitReactionKind::GroinClutch => "경직-급소",
+                game_core::state::HitReactionKind::Knockback => "밀림",
+                game_core::state::HitReactionKind::GuardFlinch => "가드흔들림",
+            };
+            format!("{tag}({remaining_ticks}t)")
         }
         (UiLocale::Ko, EnemyState::Blocked) => "가림(BLOCKED)".to_string(),
         (UiLocale::Ko, EnemyState::Neutralized) => "제압됨(DOWN)".to_string(),
@@ -550,8 +567,21 @@ pub fn format_enemy_state(state: &EnemyState, locale: UiLocale) -> String {
         (UiLocale::En, EnemyState::Recover { remaining_ticks }) => {
             format!("RECOVER({remaining_ticks}t)")
         }
-        (UiLocale::En, EnemyState::Stagger { remaining_ticks }) => {
-            format!("STAGGER({remaining_ticks}t)")
+        (
+            UiLocale::En,
+            EnemyState::Stagger {
+                remaining_ticks,
+                reaction,
+            },
+        ) => {
+            let tag = match reaction {
+                game_core::state::HitReactionKind::SnapBack => "STAGGER-HEAD",
+                game_core::state::HitReactionKind::DoubleOver => "STAGGER-BODY",
+                game_core::state::HitReactionKind::GroinClutch => "STAGGER-LOW",
+                game_core::state::HitReactionKind::Knockback => "KNOCKBACK",
+                game_core::state::HitReactionKind::GuardFlinch => "GUARD-FLINCH",
+            };
+            format!("{tag}({remaining_ticks}t)")
         }
         (UiLocale::En, EnemyState::Blocked) => "BLOCKED".to_string(),
         (UiLocale::En, EnemyState::Neutralized) => "NEUTRALIZED".to_string(),

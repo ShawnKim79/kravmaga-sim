@@ -1,6 +1,8 @@
 //! Per-tick replay recording and lightweight serialization.
 
-use crate::state::{Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, Tick, Vec2};
+use crate::state::{
+    Enemy, EnemyRole, EnemyState, EntityId, HitReactionKind, Player, PlayerState, Tick, Vec2,
+};
 
 #[derive(Debug, Clone)]
 pub struct EnemySnapshot {
@@ -93,7 +95,13 @@ fn format_enemy_state(state: &EnemyState) -> String {
         EnemyState::Strike { .. } => "STRIKE".to_string(),
         EnemyState::Grapple { .. } => "GRAPPLE".to_string(),
         EnemyState::Recover { .. } => "RECOVER".to_string(),
-        EnemyState::Stagger { .. } => "STAGGER".to_string(),
+        EnemyState::Stagger { reaction, .. } => match reaction {
+            HitReactionKind::SnapBack => "STAGGER_SNAP_BACK".to_string(),
+            HitReactionKind::DoubleOver => "STAGGER_DOUBLE_OVER".to_string(),
+            HitReactionKind::GroinClutch => "STAGGER_GROIN_CLUTCH".to_string(),
+            HitReactionKind::Knockback => "STAGGER_KNOCKBACK".to_string(),
+            HitReactionKind::GuardFlinch => "STAGGER_GUARD_FLINCH".to_string(),
+        },
         EnemyState::Blocked => "BLOCKED".to_string(),
         EnemyState::Neutralized => "NEUTRALIZED".to_string(),
     }

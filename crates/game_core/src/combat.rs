@@ -1,7 +1,7 @@
 //! Temporary deterministic combat resolution rules, strike specs, and win/loss evaluation.
 
 use crate::fov::{classify_fov, FovVisibility};
-use crate::state::{Enemy, EnemyState, Player, PlayerState, StrikeZone, Vec2};
+use crate::state::{Enemy, EnemyState, HitReactionKind, Player, PlayerState, StrikeZone, Vec2};
 
 /// Minimum physical separation (meters) so entities never overlap at `0.0m`.
 pub const MIN_COMBAT_DISTANCE_M: f32 = 0.35;
@@ -103,10 +103,15 @@ pub fn resolve_player_strike(
     }
 
     let spec = zone.spec();
+    let hit_reaction = match zone {
+        StrikeZone::High => HitReactionKind::SnapBack,
+        StrikeZone::Mid => HitReactionKind::DoubleOver,
+        StrikeZone::Low => HitReactionKind::GroinClutch,
+    };
 
     match enemy.state {
         EnemyState::Recover { .. } | EnemyState::Stagger { .. } => {
-            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks);
+            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -114,7 +119,7 @@ pub fn resolve_player_strike(
         }
         EnemyState::Telegraph { .. } => {
             let counter_stagger = (spec.stagger_ticks * 3) / 2;
-            apply_damage_and_stagger(enemy, spec.damage, counter_stagger);
+            apply_damage_and_stagger(enemy, spec.damage, counter_stagger, hit_reaction);
             StrikeResolution::CounterHit {
                 damage: spec.damage,
                 stagger_ticks: counter_stagger,
@@ -125,7 +130,7 @@ pub fn resolve_player_strike(
         | EnemyState::Guard { .. }
         | EnemyState::Blocked => {
             if after_feint {
-                apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks);
+                apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
                 StrikeResolution::Hit {
                     damage: spec.damage,
                     stagger_ticks: spec.stagger_ticks,
@@ -136,6 +141,7 @@ pub fn resolve_player_strike(
                 if penetrated > 0 {
                     enemy.state = EnemyState::Stagger {
                         remaining_ticks: penetrated,
+                        reaction: HitReactionKind::GuardFlinch,
                     };
                 }
                 StrikeResolution::Guarded {
@@ -144,7 +150,7 @@ pub fn resolve_player_strike(
             }
         }
         EnemyState::Strike { .. } | EnemyState::Grapple { .. } => {
-            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks);
+            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -154,7 +160,12 @@ pub fn resolve_player_strike(
     }
 }
 
-fn apply_damage_and_stagger(enemy: &mut Enemy, damage: i32, stagger_ticks: u64) {
+fn apply_damage_and_stagger(
+    enemy: &mut Enemy,
+    damage: i32,
+    stagger_ticks: u64,
+    reaction: HitReactionKind,
+) {
     enemy.hp -= damage;
     if enemy.hp <= 0 {
         enemy.hp = 0;
@@ -163,6 +174,7 @@ fn apply_damage_and_stagger(enemy: &mut Enemy, damage: i32, stagger_ticks: u64) 
         let existing = enemy.stagger_remaining();
         enemy.state = EnemyState::Stagger {
             remaining_ticks: existing.max(stagger_ticks),
+            reaction,
         };
     }
 }
@@ -179,7 +191,12 @@ pub fn resolve_player_grapple(player: &Player, enemy: &mut Enemy) -> GrappleReso
         return GrappleResolution::OutOfRange;
     }
 
-    apply_damage_and_stagger(enemy, GRAPPLE_DAMAGE, GRAPPLE_STAGGER_TICKS);
+    apply_damage_and_stagger(
+        enemy,
+        GRAPPLE_DAMAGE,
+        GRAPPLE_STAGGER_TICKS,
+        HitReactionKind::DoubleOver,
+    );
     GrappleResolution::Clinched {
         damage: GRAPPLE_DAMAGE,
         stagger_ticks: GRAPPLE_STAGGER_TICKS,

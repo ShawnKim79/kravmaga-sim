@@ -290,7 +290,9 @@ impl I18n {
             EnemyState::Recover { remaining_ticks } => s
                 .enemy_recover
                 .replace("{ticks}", &remaining_ticks.to_string()),
-            EnemyState::Stagger { remaining_ticks } => s
+            EnemyState::Stagger {
+                remaining_ticks, ..
+            } => s
                 .enemy_stagger
                 .replace("{ticks}", &remaining_ticks.to_string()),
             EnemyState::Blocked => s.enemy_blocked.clone(),

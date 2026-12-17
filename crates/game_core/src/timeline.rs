@@ -11,8 +11,8 @@ use crate::log::{
     enemy_state_label, player_state_label, CombatEvent, EnemyAttackKind, EnemyAttackOutcome,
 };
 use crate::state::{
-    DefenseState, Direction, EnemyRole, EnemyState, EngagingState, EntityId, OffenseState,
-    PlayerState, StrikeZone, Tick, Vec2,
+    DefenseState, Direction, EnemyRole, EnemyState, EngagingState, EntityId, HitReactionKind,
+    OffenseState, PlayerState, StrikeZone, Tick, Vec2,
 };
 use crate::SimulationWorld;
 
@@ -492,12 +492,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         let mut enemy_attack_log: Option<(EnemyAttackKind, f32, EnemyAttackOutcome)> = None;
 
         match world.enemies[idx].state.clone() {
-            EnemyState::Stagger { remaining_ticks } => {
+            EnemyState::Stagger {
+                remaining_ticks,
+                reaction,
+            } => {
                 world.enemies[idx].state = if remaining_ticks <= 1 {
                     EnemyState::Stalk
                 } else {
                     EnemyState::Stagger {
                         remaining_ticks: remaining_ticks - 1,
+                        reaction,
                     }
                 };
             }
@@ -634,6 +638,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     ) {
                         world.enemies[idx].state = EnemyState::Stagger {
                             remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                            reaction: HitReactionKind::Knockback,
                         };
                         enemy_attack_log = Some((
                             EnemyAttackKind::Strike,
@@ -693,6 +698,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         ) {
                             world.enemies[idx].state = EnemyState::Stagger {
                                 remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                reaction: HitReactionKind::Knockback,
                             };
                             enemy_attack_log = Some((
                                 EnemyAttackKind::Grapple,
