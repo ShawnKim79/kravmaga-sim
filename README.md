@@ -52,3 +52,9 @@ xvfb-run -a -s "-screen 0 1280x720x24" \
 env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 cargo run -p bevy_client --example pose_gallery
 ```
+
+### 5. 3D 에셋 보조 도구 (`sculta`)
+소품(나이프 등)이나 지형·장애물 `.glb` 메쉬를 코드로 생성해 Bevy에 로드할 때 보조 도구로 사용할 수 있습니다.
+```bash
+sculta eval --strict --scene --out assets/prop.glb --render /tmp/prop.png prop.sculta
+```
