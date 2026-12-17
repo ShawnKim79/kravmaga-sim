@@ -2,12 +2,16 @@
 //! `SimulationWorld::is_healthy()` health/anomaly badge, keyboard/mouse input dispatch,
 //! and post-combat 3D Replay controls.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use game_core::state::EntityId;
 use game_core::timeline::PlayerCommand;
 
+use crate::model::EnemyVisualRoot;
+use crate::scene::MainSceneCamera;
 use crate::state::{
     format_anomaly, format_command, format_enemy_state, format_outcome, format_player_state,
     ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale,
@@ -1337,5 +1341,176 @@ fn style_blind_sector_box(
     } else {
         *bg = BackgroundColor(Color::srgba(0.10, 0.14, 0.19, 0.86));
         *border = BorderColor(Color::srgba(0.26, 0.34, 0.44, 0.72));
+    }
+}
+
+/// Floating screen-space badge rendered above each enemy's 3D rig (`#1`, `#2`, ...).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyOverheadTag {
+    pub enemy_id: EntityId,
+}
+
+/// Child text entity inside [`EnemyOverheadTag`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyOverheadTagText {
+    pub enemy_id: EntityId,
+}
+
+/// Computes the 3D world-space anchor directly above an enemy's head (lowered when downed).
+pub fn enemy_overhead_anchor_world(enemy_world_pos: Vec3, torso_pitch_rad: f32) -> Vec3 {
+    let height_offset = if torso_pitch_rad > 1.2 { 0.55 } else { 1.98 };
+    enemy_world_pos + Vec3::Y * height_offset
+}
+
+/// Projects each enemy's 3D overhead anchor onto screen space and updates its `#N` badge.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_enemy_overhead_tags(
+    mut commands: Commands,
+    client: Res<ClientState>,
+    ui_font: Option<Res<UiFontHandle>>,
+    camera_q: Query<(&Camera, &GlobalTransform), With<MainSceneCamera>>,
+    enemy_q: Query<(&EnemyVisualRoot, &GlobalTransform)>,
+    mut tag_q: Query<(
+        Entity,
+        &EnemyOverheadTag,
+        &mut Node,
+        &mut Visibility,
+        &mut BackgroundColor,
+        &mut BorderColor,
+    )>,
+    mut tag_text_q: Query<(&EnemyOverheadTagText, &mut Text, &mut TextColor)>,
+) {
+    let font = ui_font
+        .as_ref()
+        .map(|f| f.font.clone())
+        .unwrap_or_default();
+
+    let mut active_enemies: HashMap<EntityId, (&EnemyVisualRoot, Vec3)> = HashMap::new();
+    for (root, gtf) in &enemy_q {
+        active_enemies.insert(root.enemy_id, (root, gtf.translation()));
+    }
+
+    let mut existing_ids: HashSet<EntityId> = HashSet::new();
+    for (entity, tag, _, _, _, _) in &tag_q {
+        if !active_enemies.contains_key(&tag.enemy_id) {
+            commands.entity(entity).despawn_recursive();
+        } else {
+            existing_ids.insert(tag.enemy_id);
+        }
+    }
+
+    for (&enemy_id, _) in &active_enemies {
+        if !existing_ids.contains(&enemy_id) {
+            commands
+                .spawn((
+                    EnemyOverheadTag { enemy_id },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.0),
+                        top: Val::Px(0.0),
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(2.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.07, 0.10, 0.15, 0.88)),
+                    BorderColor(Color::srgba(0.65, 0.76, 0.90, 0.90)),
+                    BorderRadius::all(Val::Px(5.0)),
+                    ZIndex(-1),
+                    Visibility::Hidden,
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        EnemyOverheadTagText { enemy_id },
+                        Text::new(format!("#{enemy_id}")),
+                        TextFont {
+                            font: font.clone(),
+                            font_size: 14.0,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.96, 0.97, 0.99)),
+                    ));
+                });
+        }
+    }
+
+    let Ok((camera, cam_gtf)) = camera_q.get_single() else {
+        return;
+    };
+
+    let target_id = if client.is_replay_mode() {
+        None
+    } else {
+        client.world.player.target_id
+    };
+
+    let viewport_size = camera.logical_viewport_size();
+
+    for (_, tag, mut node, mut vis, mut bg, mut border) in &mut tag_q {
+        let Some((root, world_pos)) = active_enemies.get(&tag.enemy_id) else {
+            *vis = Visibility::Hidden;
+            continue;
+        };
+
+        let anchor = enemy_overhead_anchor_world(*world_pos, root.current_pose.torso_pitch_rad);
+        let Ok(vp) = camera.world_to_viewport(cam_gtf, anchor) else {
+            *vis = Visibility::Hidden;
+            continue;
+        };
+
+        let in_bounds = match viewport_size {
+            Some(sz) => vp.x >= 0.0 && vp.x <= sz.x && vp.y >= 0.0 && vp.y <= sz.y,
+            None => vp.x >= 0.0 && vp.y >= 0.0,
+        };
+        if !in_bounds {
+            *vis = Visibility::Hidden;
+            continue;
+        }
+
+        let is_target = target_id == Some(tag.enemy_id);
+        let is_downed = root.current_pose.torso_pitch_rad > 1.2;
+        let half_w = if is_target { 28.0 } else { 20.0 };
+
+        node.left = Val::Px(vp.x - half_w);
+        node.top = Val::Px(vp.y - 26.0);
+        *vis = Visibility::Visible;
+
+        if is_downed {
+            *bg = BackgroundColor(Color::srgba(0.10, 0.12, 0.16, 0.72));
+            *border = BorderColor(Color::srgba(0.42, 0.48, 0.56, 0.70));
+        } else if is_target {
+            *bg = BackgroundColor(Color::srgba(0.28, 0.20, 0.05, 0.94));
+            *border = BorderColor(Color::srgb(0.98, 0.78, 0.24));
+        } else {
+            *bg = BackgroundColor(Color::srgba(0.07, 0.10, 0.15, 0.88));
+            *border = BorderColor(Color::srgba(
+                root.current_srgb[0].max(0.45),
+                root.current_srgb[1].max(0.45),
+                root.current_srgb[2].max(0.45),
+                0.92,
+            ));
+        }
+    }
+
+    for (tag_text, mut text, mut text_color) in &mut tag_text_q {
+        let is_target = target_id == Some(tag_text.enemy_id);
+        let is_downed = active_enemies
+            .get(&tag_text.enemy_id)
+            .map(|(r, _)| r.current_pose.torso_pitch_rad > 1.2)
+            .unwrap_or(false);
+
+        **text = if is_target {
+            format!("★ #{}", tag_text.enemy_id)
+        } else {
+            format!("#{}", tag_text.enemy_id)
+        };
+        *text_color = if is_downed {
+            TextColor(Color::srgb(0.62, 0.66, 0.72))
+        } else if is_target {
+            TextColor(Color::srgb(1.0, 0.88, 0.40))
+        } else {
+            TextColor(Color::srgb(0.96, 0.97, 0.99))
+        };
     }
 }

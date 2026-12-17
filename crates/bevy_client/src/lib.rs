@@ -14,7 +14,7 @@ use bevy::window::WindowResolution;
 
 use crate::hud::{
     handle_hud_button_interactions, handle_keyboard_and_scroll_input, load_ui_font, setup_hud,
-    sync_command_menu_buttons, sync_hud_panels, CommandMenuCache,
+    sync_command_menu_buttons, sync_enemy_overhead_tags, sync_hud_panels, CommandMenuCache,
 };
 use crate::scene::{
     draw_dojo_and_range_gizmos, setup_3d_scene, sync_3d_world_visuals, sync_camera_projection_fov,
@@ -78,6 +78,7 @@ impl Plugin for KravMagaBevyPlugin {
                     draw_dojo_and_range_gizmos,
                     sync_command_menu_buttons,
                     sync_hud_panels,
+                    sync_enemy_overhead_tags,
                 )
                     .chain()
                     .in_set(ClientSystemSet::RenderUiAndGizmos),

@@ -930,3 +930,52 @@ fn headless_rig_global_transform_validates_grounding_clipping_and_silhouette() {
         "FK validator must reject torso-clipping fist pose"
     );
 }
+
+#[test]
+fn enemy_overhead_tags_spawn_and_highlight_active_target() {
+    use crate::hud::{
+        enemy_overhead_anchor_world, sync_enemy_overhead_tags, EnemyOverheadTag,
+        EnemyOverheadTagText,
+    };
+
+    // Standing enemy anchor sits above head (~1.98m); downed enemy anchor drops near floor (~0.55m)
+    let standing_anchor = enemy_overhead_anchor_world(Vec3::new(1.5, 0.0, 0.0), 0.1);
+    let downed_anchor = enemy_overhead_anchor_world(Vec3::new(1.5, 0.0, 0.0), 1.5);
+    assert!((standing_anchor.y - 1.98).abs() < 1e-5);
+    assert!((downed_anchor.y - 0.55).abs() < 1e-5);
+
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemies = vec![
+        Enemy::new(1, "Alpha", SimVec2::new(2.0, 0.3), 50, EnemyRole::Engager),
+        Enemy::new(2, "Bravo", SimVec2::new(2.0, -0.5), 50, EnemyRole::Circler),
+    ];
+    let world = SimulationWorld::new(player, enemies);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(Update, sync_enemy_overhead_tags.after(crate::ClientSystemSet::SyncScene));
+
+    // Two updates: first spawns tags, second updates child text & target highlight
+    app.update();
+    app.update();
+
+    let tag_count = app.world_mut().query::<&EnemyOverheadTag>().iter(app.world()).count();
+    assert_eq!(tag_count, 2, "must spawn one overhead tag per enemy");
+
+    let mut labels: Vec<(u32, String)> = app
+        .world_mut()
+        .query::<(&EnemyOverheadTagText, &Text)>()
+        .iter(app.world())
+        .map(|(t, txt)| (t.enemy_id, txt.0.clone()))
+        .collect();
+    labels.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        labels,
+        vec![(1, "★ #1".to_string()), (2, "#2".to_string())]
+    );
+}
