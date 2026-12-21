@@ -64,15 +64,44 @@ impl SimulationWorld {
         world
     }
 
+    /// Creates a preset 1v1, 1v2, or 1v3 Krav Maga scenario (count clamped to `1..=3`).
+    pub fn preset_scenario(enemy_count: usize) -> Self {
+        let count = enemy_count.clamp(1, 3);
+        let mut player = Player::new(Vec2::new(0.0, 0.0), 0.0, 100);
+        if count <= 2 {
+            player.target_id = Some(1);
+        }
+        let mut enemies = vec![Enemy::new(
+            1,
+            "Engager",
+            Vec2::new(2.2, 0.2),
+            80,
+            EnemyRole::Engager,
+        )];
+        if count >= 2 {
+            enemies.push(Enemy::new(
+                2,
+                "Flanker",
+                Vec2::new(1.5, 2.4),
+                70,
+                EnemyRole::Flanker,
+            ));
+        }
+        if count >= 3 {
+            enemies.push(Enemy::new(
+                3,
+                "Circler",
+                Vec2::new(3.2, -1.8),
+                75,
+                EnemyRole::Circler,
+            ));
+        }
+        Self::new(player, enemies)
+    }
+
     /// Creates a default 1v3 Krav Maga prototype scenario for quick testing.
     pub fn default_1v3_scenario() -> Self {
-        let player = Player::new(Vec2::new(0.0, 0.0), 0.0, 100);
-        let enemies = vec![
-            Enemy::new(1, "Engager", Vec2::new(2.2, 0.2), 80, EnemyRole::Engager),
-            Enemy::new(2, "Flanker", Vec2::new(1.5, 2.4), 70, EnemyRole::Flanker),
-            Enemy::new(3, "Circler", Vec2::new(3.2, -1.8), 75, EnemyRole::Circler),
-        ];
-        Self::new(player, enemies)
+        Self::preset_scenario(3)
     }
 
     /// Appends a structured [`CombatEvent`] to `combat_logs` with live distance snapshots.
@@ -458,4 +487,45 @@ impl SimulationWorld {
 /// Convenience helper to check if the player is currently in `Observe`.
 pub fn is_player_observing(player: &Player) -> bool {
     matches!(player.state, PlayerState::Observe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_scenario_clamps_and_builds_expected_layouts() {
+        let w1 = SimulationWorld::preset_scenario(1);
+        assert_eq!(w1.enemies.len(), 1);
+        assert_eq!(w1.enemies[0].id, 1);
+        assert_eq!(w1.enemies[0].role, EnemyRole::Engager);
+        assert_eq!(w1.enemies[0].pos, Vec2::new(2.2, 0.2));
+        assert_eq!(w1.player.target_id, Some(1));
+        assert!(w1.is_healthy());
+
+        let w2 = SimulationWorld::preset_scenario(2);
+        assert_eq!(w2.enemies.len(), 2);
+        assert_eq!(w2.enemies[0].role, EnemyRole::Engager);
+        assert_eq!(w2.enemies[0].pos, Vec2::new(2.2, 0.2));
+        assert_eq!(w2.enemies[1].id, 2);
+        assert_eq!(w2.enemies[1].role, EnemyRole::Flanker);
+        assert_eq!(w2.enemies[1].pos, Vec2::new(1.5, 2.4));
+        assert_eq!(w2.player.target_id, Some(1));
+        assert!(w2.is_healthy());
+
+        let w3 = SimulationWorld::preset_scenario(3);
+        let default_w = SimulationWorld::default_1v3_scenario();
+        assert_eq!(w3.enemies.len(), 3);
+        assert_eq!(w3.enemies[0].role, EnemyRole::Engager);
+        assert_eq!(w3.enemies[1].role, EnemyRole::Flanker);
+        assert_eq!(w3.enemies[2].role, EnemyRole::Circler);
+        assert_eq!(w3.enemies[2].pos, Vec2::new(3.2, -1.8));
+        assert_eq!(w3.player.target_id, default_w.player.target_id);
+        assert_eq!(w3.enemies.len(), default_w.enemies.len());
+        assert!(w3.is_healthy());
+
+        // Clamping bounds
+        assert_eq!(SimulationWorld::preset_scenario(0).enemies.len(), 1);
+        assert_eq!(SimulationWorld::preset_scenario(9).enemies.len(), 3);
+    }
 }

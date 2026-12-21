@@ -1232,3 +1232,87 @@ fn krav_strike_poses_pass_rom_fk_grounding_and_hud_formatting() {
         assert!(!ko_state.is_empty() && en_state == tech.state_label());
     }
 }
+
+#[test]
+fn switching_opponent_presets_reconciles_enemy_visuals_and_overhead_tags() {
+    use crate::hud::{sync_enemy_overhead_tags, EnemyOverheadTag};
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            sync_enemy_overhead_tags.after(ClientSystemSet::SyncScene),
+        );
+
+    let sorted_ids = |app: &mut App| -> (Vec<u32>, Vec<u32>) {
+        let mut visual_ids: Vec<u32> = app
+            .world_mut()
+            .query::<&EnemyVisualRoot>()
+            .iter(app.world())
+            .map(|r| r.enemy_id)
+            .collect();
+        visual_ids.sort_unstable();
+
+        let mut tag_ids: Vec<u32> = app
+            .world_mut()
+            .query::<&EnemyOverheadTag>()
+            .iter(app.world())
+            .map(|t| t.enemy_id)
+            .collect();
+        tag_ids.sort_unstable();
+
+        (visual_ids, tag_ids)
+    };
+
+    // Initial default preset: 1v3
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().enemy_count_preset,
+        3
+    );
+    assert_eq!(sorted_ids(&mut app), (vec![1, 2, 3], vec![1, 2, 3]));
+
+    // Switch 3 -> 1: enemies #2 and #3 (and their overhead tags) must be despawned
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .restart_with_preset(1);
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().enemy_count_preset,
+        1
+    );
+    assert_eq!(
+        app.world().resource::<ClientState>().world.player.target_id,
+        Some(1)
+    );
+    assert_eq!(sorted_ids(&mut app), (vec![1], vec![1]));
+
+    // Switch 1 -> 2: enemy #2 (and its overhead tag) must be spawned without #3
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .restart_with_preset(2);
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().enemy_count_preset,
+        2
+    );
+    assert_eq!(sorted_ids(&mut app), (vec![1, 2], vec![1, 2]));
+
+    // restart_default_scenario() must preserve the active preset (2)
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .restart_default_scenario();
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().world.enemies.len(),
+        2
+    );
+    assert_eq!(sorted_ids(&mut app), (vec![1, 2], vec![1, 2]));
+}

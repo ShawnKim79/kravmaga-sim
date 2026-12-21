@@ -42,6 +42,7 @@ pub struct CommandMenuCache {
 pub enum HudTextSlot {
     LeftTitle,
     PlayerStateSummary,
+    PresetRowLabel,
     VisibleThreatsBody,
     FooterLegend,
     TopStatsLine,
@@ -86,6 +87,12 @@ pub struct CommandScrollContainer;
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CommandButtonItem {
     pub index: usize,
+}
+
+/// Interactive pre-game / restart opponent-count preset button (`1v1`, `1v2`, `1v3`).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresetButtonItem {
+    pub count: usize,
 }
 
 /// Interactive replay control buttons shown when `GameOutcome != Ongoing`.
@@ -244,6 +251,54 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                 },
                 TextColor(Color::srgb(0.68, 0.86, 0.98)),
             ));
+
+            // Opponent-count preset row: 1v1 / 1v2 / 1v3 (clickable + F1/F2/F3)
+            left.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    HudTextSlot::PresetRowLabel,
+                    Text::new("Mode:"),
+                    TextFont {
+                        font: font.clone(),
+                        font_size: 12.2,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.76, 0.85, 0.95)),
+                ));
+                for (count, label) in [(1, "1v1 (F1)"), (2, "1v2 (F2)"), (3, "1v3 (F3)")] {
+                    row.spawn((
+                        Button,
+                        PresetButtonItem { count },
+                        Node {
+                            flex_grow: 1.0,
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88)),
+                        BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70)),
+                        BorderRadius::all(Val::Px(5.0)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            Text::new(label),
+                            TextFont {
+                                font: font.clone(),
+                                font_size: 12.0,
+                                ..default()
+                            },
+                            TextColor(Color::WHITE),
+                        ));
+                    });
+                }
+            });
 
             // IN_FOV threat summary card
             left.spawn((
@@ -639,13 +694,23 @@ pub fn handle_keyboard_and_scroll_input(
     ui_font: Option<Res<UiFontHandle>>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
 ) {
-    // Global controls: Restart (R), Camera perspective toggle (C), Locale toggle (Tab / L)
+    // Global controls: Restart (R), Opponent preset (F1/F2/F3), Camera perspective (C), Locale (Tab / L)
     if keys.just_pressed(KeyCode::KeyR) {
         client.restart_default_scenario();
         if let Ok(mut sp) = scroll_q.get_single_mut() {
             sp.offset_y = 0.0;
         }
         return;
+    }
+
+    for (key, preset_count) in [(KeyCode::F1, 1), (KeyCode::F2, 2), (KeyCode::F3, 3)] {
+        if keys.just_pressed(key) {
+            client.restart_with_preset(preset_count);
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
     }
 
     if keys.just_pressed(KeyCode::KeyC) {
@@ -759,13 +824,24 @@ pub fn handle_keyboard_and_scroll_input(
     }
 }
 
-/// Handles mouse hover & click execution on command rows and replay control buttons.
+/// Handles mouse hover & click execution on command rows, preset buttons, and replay control buttons.
 pub fn handle_hud_button_interactions(
     mut client: ResMut<ClientState>,
     cmd_buttons: Query<(&Interaction, &CommandButtonItem), Changed<Interaction>>,
+    preset_buttons: Query<(&Interaction, &PresetButtonItem), Changed<Interaction>>,
     replay_buttons: Query<(&Interaction, &ReplayActionButton), Changed<Interaction>>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
 ) {
+    for (interaction, preset) in &preset_buttons {
+        if *interaction == Interaction::Pressed {
+            client.restart_with_preset(preset.count);
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
+    }
+
     for (interaction, item) in &cmd_buttons {
         match *interaction {
             Interaction::Hovered => {
@@ -936,16 +1012,44 @@ pub fn sync_command_menu_buttons(
     }
 }
 
-/// Synchronizes all HUD text labels, warning badges, health/anomaly badges, and 3D replay panels.
+/// Synchronizes all HUD text labels, preset buttons, warning badges, health/anomaly badges, and 3D replay panels.
+#[allow(clippy::type_complexity)]
 pub fn sync_hud_panels(
     client: Res<ClientState>,
     mut texts: Query<(&HudTextSlot, &mut Text, &mut TextColor)>,
     mut boxes: Query<(&HudBoxSlot, &mut BackgroundColor, &mut BorderColor, &mut Visibility)>,
+    mut preset_btns: Query<
+        (&PresetButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
+        (With<Button>, Without<HudBoxSlot>),
+    >,
 ) {
     let locale = client.locale;
     let snap = HudSnapshot::from_world(&client.world, locale);
     let cmds = client.world.available_commands();
     let in_replay = client.is_replay_mode();
+
+    // Highlight active opponent-count preset button
+    for (preset, interaction, mut bg, mut border) in &mut preset_btns {
+        let is_active = preset.count == client.enemy_count_preset;
+        match (*interaction, is_active) {
+            (Interaction::Pressed, _) => {
+                *bg = BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98));
+                *border = BorderColor(Color::srgb(0.85, 0.96, 1.0));
+            }
+            (_, true) => {
+                *bg = BackgroundColor(Color::srgba(0.20, 0.42, 0.68, 0.98));
+                *border = BorderColor(Color::srgb(0.98, 0.82, 0.24));
+            }
+            (Interaction::Hovered, false) => {
+                *bg = BackgroundColor(Color::srgba(0.15, 0.24, 0.36, 0.94));
+                *border = BorderColor(Color::srgba(0.48, 0.68, 0.90, 0.9));
+            }
+            (Interaction::None, false) => {
+                *bg = BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88));
+                *border = BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70));
+            }
+        }
+    }
 
     // Update styled badge containers & edge indicators
     for (slot, mut bg, mut border, mut vis) in &mut boxes {
@@ -1077,6 +1181,12 @@ pub fn sync_hud_panels(
                     UiLocale::En => format!("State: {p_state}\nTarget: {target_tag}  |  Cam: {cam_tag}"),
                 };
             }
+            HudTextSlot::PresetRowLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "상대:".to_string(),
+                    UiLocale::En => "Mode:".to_string(),
+                };
+            }
             HudTextSlot::VisibleThreatsBody => {
                 let mut lines = Vec::new();
                 lines.push(match locale {
@@ -1112,11 +1222,11 @@ pub fn sync_hud_panels(
             HudTextSlot::FooterLegend => {
                 **text = match locale {
                     UiLocale::Ko => {
-                        "↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | C: 카메라 | R: 재시작 | Tab: 한/영"
+                        "↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | F1-F3: 인원 | C: 카메라 | R: 재시작 | Tab: 한/영"
                             .to_string()
                     }
                     UiLocale::En => {
-                        "Up/Down/Wheel: Select | Enter/Click/1-9: Run | C: Cam | R: Reset | Tab: KO/EN"
+                        "Up/Down/Wheel: Select | Enter/Click/1-9: Run | F1-F3: 1v1-3 | C: Cam | R: Reset | Tab: KO/EN"
                             .to_string()
                     }
                 };

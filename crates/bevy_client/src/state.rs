@@ -159,6 +159,7 @@ impl ReplayController {
 #[derive(Resource)]
 pub struct ClientState {
     pub world: SimulationWorld,
+    pub enemy_count_preset: usize,
     pub selected_idx: usize,
     pub live_camera: LiveCameraMode,
     pub locale: UiLocale,
@@ -177,8 +178,10 @@ impl Default for ClientState {
 impl ClientState {
     pub fn from_world(world: SimulationWorld) -> Self {
         let is_replay = world.outcome != GameOutcome::Ongoing;
+        let enemy_count_preset = world.enemies.len().clamp(1, 3);
         Self {
             world,
+            enemy_count_preset,
             selected_idx: 0,
             live_camera: LiveCameraMode::FirstPerson,
             locale: UiLocale::Ko,
@@ -192,12 +195,18 @@ impl ClientState {
         self.world.outcome != GameOutcome::Ongoing
     }
 
-    pub fn restart_default_scenario(&mut self) {
-        self.world = SimulationWorld::default_1v3_scenario();
+    pub fn restart_with_preset(&mut self, count: usize) {
+        let clamped = count.clamp(1, 3);
+        self.enemy_count_preset = clamped;
+        self.world = SimulationWorld::preset_scenario(clamped);
         self.selected_idx = 0;
         self.replay.reset();
         self.snap_visuals = true;
         self.was_replay_mode = false;
+    }
+
+    pub fn restart_default_scenario(&mut self) {
+        self.restart_with_preset(self.enemy_count_preset);
     }
 
     /// Executes `cmd` against `SimulationWorld`, advances ticks to the next Decision Point,

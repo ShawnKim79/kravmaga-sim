@@ -455,14 +455,12 @@ pub fn sync_3d_world_visuals(
         }
     }
 
-    // 4. Reconcile spawned EnemyVisualRoot entities (spawn missing, despawn stale)
+    // 4. Reconcile spawned EnemyVisualRoot entities (spawn missing, despawn stale or duplicate)
     let active_ids: HashSet<EntityId> = enemy_targets.iter().map(|t| t.id).collect();
     let mut existing_ids = HashSet::new();
     for (entity, root, _) in &enemy_roots {
-        if !active_ids.contains(&root.enemy_id) {
+        if !active_ids.contains(&root.enemy_id) || !existing_ids.insert(root.enemy_id) {
             commands.entity(entity).despawn_recursive();
-        } else {
-            existing_ids.insert(root.enemy_id);
         }
     }
 
