@@ -3,7 +3,7 @@
 use crate::combat::{
     can_escape, can_guard_attack, enforce_min_separation, GameOutcome, StrikeResolution,
     CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS,
-    GUARDED_STRIKE_RECOVERY_TICKS, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M,
+    GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M,
     PARRY_SLIP_ENEMY_STAGGER_TICKS,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
@@ -100,34 +100,48 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
             }
 
             if let Some(target_id) = world.player.target_id {
-                cmds.push(PlayerCommand::Approach { target_id });
-                cmds.push(PlayerCommand::Strike {
-                    target_id,
-                    zone: StrikeZone::High,
-                });
-                cmds.push(PlayerCommand::Strike {
-                    target_id,
-                    zone: StrikeZone::Mid,
-                });
-                cmds.push(PlayerCommand::Strike {
-                    target_id,
-                    zone: StrikeZone::Low,
-                });
-                cmds.push(PlayerCommand::Feint { target_id });
-                if let Some(target) = world.enemies.iter().find(|e| e.id == target_id && e.is_active()) {
-                    if world.player.pos.distance(target.pos) <= GRAPPLE_RANGE_M {
+                if let Some(target) = world
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id && e.is_active())
+                {
+                    let target_dist = world.player.pos.distance(target.pos);
+                    if target_dist > MIN_COMBAT_DISTANCE_M + 0.05 {
+                        cmds.push(PlayerCommand::Approach { target_id });
+                    }
+                    if target_dist <= MELEE_RANGE_M {
+                        cmds.push(PlayerCommand::Strike {
+                            target_id,
+                            zone: StrikeZone::High,
+                        });
+                        cmds.push(PlayerCommand::Strike {
+                            target_id,
+                            zone: StrikeZone::Mid,
+                        });
+                        cmds.push(PlayerCommand::Strike {
+                            target_id,
+                            zone: StrikeZone::Low,
+                        });
+                        cmds.push(PlayerCommand::Feint { target_id });
+                    }
+                    if target_dist <= GRAPPLE_RANGE_M {
                         cmds.push(PlayerCommand::Grapple { target_id });
                     }
                 }
             }
 
-            cmds.push(PlayerCommand::GuardCounter);
-            cmds.push(PlayerCommand::ParrySlip {
-                dir: Direction::Left,
+            let has_close_threat = world.enemies.iter().any(|e| {
+                e.is_active() && world.player.pos.distance(e.pos) <= CLOSE_COMBAT_RANGE_M + 1.0
             });
-            cmds.push(PlayerCommand::ParrySlip {
-                dir: Direction::Right,
-            });
+            if has_close_threat {
+                cmds.push(PlayerCommand::GuardCounter);
+                cmds.push(PlayerCommand::ParrySlip {
+                    dir: Direction::Left,
+                });
+                cmds.push(PlayerCommand::ParrySlip {
+                    dir: Direction::Right,
+                });
+            }
         }
         PlayerState::Engaging(EngagingState::InterceptReact { intruder_id, .. }) => {
             cmds.push(PlayerCommand::SwitchToDefend {
@@ -857,5 +871,105 @@ mod tests {
             .available_commands()
             .iter()
             .any(|c| matches!(c, PlayerCommand::Grapple { target_id: 1 })));
+    }
+
+    #[test]
+    fn strike_feint_and_approach_filtered_by_distance() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+
+        // > 1.5m: Approach included, Strike / Feint / Grapple excluded.
+        let far_enemy = crate::state::Enemy::new(1, "Far", Vec2::new(1.8, 0.0), 80, EnemyRole::Engager);
+        let world_far = SimulationWorld::new(player.clone(), vec![far_enemy]);
+        let far_cmds = world_far.available_commands();
+        assert!(far_cmds.contains(&PlayerCommand::Approach { target_id: 1 }));
+        assert!(!far_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Strike { .. } | PlayerCommand::Feint { .. })));
+        assert!(!far_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Grapple { .. })));
+
+        // (0.5m, 1.5m]: Approach, Strike (High/Mid/Low), and Feint included; Grapple excluded.
+        let melee_enemy = crate::state::Enemy::new(1, "Melee", Vec2::new(1.5, 0.0), 80, EnemyRole::Engager);
+        let world_melee = SimulationWorld::new(player.clone(), vec![melee_enemy]);
+        let melee_cmds = world_melee.available_commands();
+        assert!(melee_cmds.contains(&PlayerCommand::Approach { target_id: 1 }));
+        assert!(melee_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::High,
+        }));
+        assert!(melee_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::Mid,
+        }));
+        assert!(melee_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::Low,
+        }));
+        assert!(melee_cmds.contains(&PlayerCommand::Feint { target_id: 1 }));
+        assert!(!melee_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Grapple { .. })));
+
+        // <= 0.5m: Strike, Feint, and Grapple included.
+        let clinch_enemy = crate::state::Enemy::new(1, "Clinch", Vec2::new(0.5, 0.0), 80, EnemyRole::Engager);
+        let world_clinch = SimulationWorld::new(player.clone(), vec![clinch_enemy]);
+        let clinch_cmds = world_clinch.available_commands();
+        assert!(clinch_cmds.contains(&PlayerCommand::Approach { target_id: 1 }));
+        assert!(clinch_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::High,
+        }));
+        assert!(clinch_cmds.contains(&PlayerCommand::Feint { target_id: 1 }));
+        assert!(clinch_cmds.contains(&PlayerCommand::Grapple { target_id: 1 }));
+
+        // At minimum separation (0.35m <= MIN_COMBAT_DISTANCE_M + 0.05): Approach excluded.
+        let min_sep_enemy = crate::state::Enemy::new(
+            1,
+            "MinSep",
+            Vec2::new(MIN_COMBAT_DISTANCE_M, 0.0),
+            80,
+            EnemyRole::Engager,
+        );
+        let world_min_sep = SimulationWorld::new(player, vec![min_sep_enemy]);
+        let min_sep_cmds = world_min_sep.available_commands();
+        assert!(!min_sep_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Approach { .. })));
+        assert!(min_sep_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::Mid,
+        }));
+        assert!(min_sep_cmds.contains(&PlayerCommand::Grapple { target_id: 1 }));
+    }
+
+    #[test]
+    fn defense_commands_filtered_by_threat_distance_in_observe() {
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+
+        // All active enemies > 2.0m (and one neutralized enemy close by): defense commands excluded.
+        let far_enemy = crate::state::Enemy::new(1, "Far", Vec2::new(2.5, 0.0), 80, EnemyRole::Engager);
+        let mut neutralized_close =
+            crate::state::Enemy::new(2, "Down", Vec2::new(0.8, 0.0), 0, EnemyRole::Circler);
+        neutralized_close.state = EnemyState::Neutralized;
+        let world_far = SimulationWorld::new(player.clone(), vec![far_enemy, neutralized_close]);
+        let far_cmds = world_far.available_commands();
+        assert!(!far_cmds.is_empty());
+        assert!(!far_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::GuardCounter | PlayerCommand::ParrySlip { .. })));
+
+        // An active enemy within threat range (<= 2.0m): defense commands included.
+        let threat_enemy = crate::state::Enemy::new(1, "Threat", Vec2::new(2.0, 0.0), 80, EnemyRole::Engager);
+        let world_threat = SimulationWorld::new(player, vec![threat_enemy]);
+        let threat_cmds = world_threat.available_commands();
+        assert!(threat_cmds.contains(&PlayerCommand::GuardCounter));
+        assert!(threat_cmds.contains(&PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        }));
+        assert!(threat_cmds.contains(&PlayerCommand::ParrySlip {
+            dir: Direction::Right,
+        }));
     }
 }
