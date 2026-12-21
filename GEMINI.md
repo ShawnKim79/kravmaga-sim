@@ -24,16 +24,14 @@
   ```
 - **라이선스 주의:** `sculta`는 GPL-3.0이므로 `Cargo.toml`에 Rust 크레이트로 직접 링크하지 말고, CLI로 `.glb` 에셋만 추출해 MIT 라이선스인 `bevy_client`에서 로드한다.
 
-## 5. 완료 전 필수 검증 명령
-코드를 수정한 뒤에는 반드시 아래 명령이 경고·실패 없이 통과하는지 확인한다:
-```bash
-cargo check --workspace --all-targets
-cargo test --workspace
-```
-3D 포즈/렌더링 변경 시 헤드리스 스크린샷으로 시각 검증을 병행한다:
-```bash
-KRAV_SCREENSHOT_PATH=/tmp/vf1_poses.png \
-xvfb-run -a -s "-screen 0 1280x720x24" \
-env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-cargo run -p bevy_client --example pose_gallery
-```
+## 5. 완료 전 필수 검증 하네스 (`scripts/dev_harness.sh`)
+코드를 수정한 뒤에는 반드시 게임 개발 하네스를 실행해 경고·실패 없이 통과하는지 확인한다:
+- **코드/로직/기구학 빠른 검증:**
+  ```bash
+  ./scripts/dev_harness.sh --quick
+  ```
+- **3D 포즈/메쉬/HUD 변경 시 시각 렌더링까지 포함해 검증:**
+  ```bash
+  ./scripts/dev_harness.sh --visual
+  ```
+(`--quick`은 `game_core` 무의존성 검사, `cargo check --workspace --all-targets`, `cargo test --workspace`를 수행하고, `--visual`은 `xvfb-run` + Lavapipe CPU Vulkan으로 1280×720 헤드리스 3D 스크린샷 생성까지 검증한다.)
