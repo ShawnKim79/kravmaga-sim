@@ -538,6 +538,98 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_knee_pitch_rad: -0.18,
             },
         },
+        "STRIKE_PALM_HEEL" => EnemyVisualSpec {
+            state_code: "STRIKE_PALM_HEEL",
+            base_srgb: [0.98, 0.28, 0.24],
+            emissive_linear: [0.65, 0.10, 0.06],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.03,
+                lunge_offset_z: -0.20,
+                // Linear Krav Maga palm-heel strike to face height with high non-striking cover guard
+                torso_pitch_rad: -0.22,
+                torso_yaw_rad: 0.34,
+                torso_roll_rad: 0.04,
+                waist_euler: [-0.10, 0.36, 0.04],
+                head_euler: [0.24, -0.64, -0.04],
+                left_arm_euler: [1.48, -0.34, 0.28],
+                right_arm_euler: [1.76, 0.06, -0.04],
+                left_elbow_pitch_rad: 1.68,
+                right_elbow_pitch_rad: 0.12,
+                left_hip_euler: [0.80, -0.14, -0.10],
+                right_hip_euler: [-0.20, 0.14, 0.10],
+                left_knee_pitch_rad: -0.82,
+                right_knee_pitch_rad: -0.24,
+            },
+        },
+        "STRIKE_PUSH_KICK" => EnemyVisualSpec {
+            state_code: "STRIKE_PUSH_KICK",
+            base_srgb: [1.00, 0.44, 0.12],
+            emissive_linear: [0.65, 0.20, 0.02],
+            pose: EnemyPoseSpec {
+                hip_offset_y: 0.02,
+                lunge_offset_z: -0.10,
+                // High front push kick (teep): torso counter-leans back, left leg planted straight & grounded
+                torso_pitch_rad: 0.22,
+                torso_yaw_rad: -0.16,
+                torso_roll_rad: -0.04,
+                waist_euler: [0.10, -0.10, -0.02],
+                head_euler: [-0.26, 0.24, 0.04],
+                left_arm_euler: [1.36, -0.26, 0.24],
+                right_arm_euler: [0.36, 0.42, 0.54],
+                left_elbow_pitch_rad: 1.48,
+                right_elbow_pitch_rad: 0.48,
+                left_hip_euler: [-0.22, -0.06, -0.06],
+                right_hip_euler: [1.38, 0.06, 0.06],
+                left_knee_pitch_rad: -0.12,
+                right_knee_pitch_rad: -0.08,
+            },
+        },
+        "STRIKE_GROIN_KICK" => EnemyVisualSpec {
+            state_code: "STRIKE_GROIN_KICK",
+            base_srgb: [0.96, 0.20, 0.56],
+            emissive_linear: [0.62, 0.06, 0.28],
+            pose: EnemyPoseSpec {
+                hip_offset_y: 0.01,
+                lunge_offset_z: -0.14,
+                // Low snapping groin kick: upright posture, double high shell guard, grounded left leg
+                torso_pitch_rad: 0.10,
+                torso_yaw_rad: -0.08,
+                torso_roll_rad: -0.02,
+                waist_euler: [-0.04, -0.06, 0.0],
+                head_euler: [-0.04, 0.14, 0.0],
+                left_arm_euler: [1.56, -0.32, 0.26],
+                right_arm_euler: [1.44, 0.34, -0.28],
+                left_elbow_pitch_rad: 1.58,
+                right_elbow_pitch_rad: 1.52,
+                left_hip_euler: [-0.06, -0.08, -0.06],
+                right_hip_euler: [0.92, 0.04, 0.04],
+                left_knee_pitch_rad: -0.22,
+                right_knee_pitch_rad: -0.36,
+            },
+        },
+        "STRIKE_ELBOW" => EnemyVisualSpec {
+            state_code: "STRIKE_ELBOW",
+            base_srgb: [0.92, 0.12, 0.22],
+            emissive_linear: [0.80, 0.04, 0.10],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: -0.26,
+                // Close-range horizontal elbow slash: deep step-in, heavy hip/waist torque, razor-bent right arm
+                torso_pitch_rad: -0.26,
+                torso_yaw_rad: 0.44,
+                torso_roll_rad: 0.06,
+                waist_euler: [-0.12, 0.50, 0.06],
+                head_euler: [0.30, -0.82, -0.06],
+                left_arm_euler: [1.46, -0.38, 0.30],
+                right_arm_euler: [1.62, 0.42, -1.08],
+                left_elbow_pitch_rad: 1.78,
+                right_elbow_pitch_rad: 2.18,
+                left_hip_euler: [0.88, -0.14, -0.10],
+                right_hip_euler: [-0.22, 0.14, 0.10],
+                left_knee_pitch_rad: -0.92,
+                right_knee_pitch_rad: -0.26,
+            },
+        },
         "GRAPPLE" => EnemyVisualSpec {
             state_code: "GRAPPLE",
             base_srgb: [0.88, 0.24, 0.78],
@@ -759,7 +851,14 @@ pub fn role_accent_color(role: EnemyRole) -> Color {
 /// Maps `PlayerState` (or replay state label) to a distinct player body tint for 3rd-person / replay view.
 pub fn player_state_color_from_label(label: &str) -> Color {
     match label {
-        "STRIKE" | "FEINT" | "GRAPPLE" | "ENGAGING" => Color::srgb(0.24, 0.86, 0.54),
+        "STRIKE"
+        | "STRIKE_PALM_HEEL"
+        | "STRIKE_PUSH_KICK"
+        | "STRIKE_GROIN_KICK"
+        | "STRIKE_ELBOW"
+        | "FEINT"
+        | "GRAPPLE"
+        | "ENGAGING" => Color::srgb(0.24, 0.86, 0.54),
         "GUARD_COUNTER" | "PARRY_SLIP" => Color::srgb(0.24, 0.74, 0.98),
         "STAGGER" => Color::srgb(0.95, 0.28, 0.36),
         "TURN_HEAD" => Color::srgb(0.92, 0.82, 0.28),

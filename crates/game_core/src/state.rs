@@ -75,6 +75,38 @@ pub enum StrikeZone {
     Low,
 }
 
+/// Signature Krav Maga striking techniques with distinct range, frame data, and physics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrikeTechnique {
+    /// Open-palm heel strike to chin/nose (1.5m, fast snap-back).
+    PalmHeel,
+    /// Front push kick / teep (1.6m, 0.80m knockback).
+    PushKick,
+    /// Snapping groin kick (1.4m, 50% guard stagger penetration).
+    GroinKick,
+    /// Close-range horizontal elbow slash (0.9m, heavy damage).
+    Elbow,
+}
+
+impl StrikeTechnique {
+    pub const ALL: [Self; 4] = [
+        Self::PalmHeel,
+        Self::PushKick,
+        Self::GroinKick,
+        Self::Elbow,
+    ];
+
+    /// Canonical state/pose label shared across `log.rs`, `replay.rs`, and `bevy_client`.
+    pub const fn state_label(self) -> &'static str {
+        match self {
+            Self::PalmHeel => "STRIKE_PALM_HEEL",
+            Self::PushKick => "STRIKE_PUSH_KICK",
+            Self::GroinKick => "STRIKE_GROIN_KICK",
+            Self::Elbow => "STRIKE_ELBOW",
+        }
+    }
+}
+
 /// Enemy hit-reaction posture when entering [`EnemyState::Stagger`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HitReactionKind {
@@ -134,6 +166,12 @@ pub enum OffenseState {
     Strike {
         target_id: EntityId,
         zone: StrikeZone,
+        remaining_ticks: u64,
+        after_feint: bool,
+    },
+    KravStrike {
+        target_id: EntityId,
+        technique: StrikeTechnique,
         remaining_ticks: u64,
         after_feint: bool,
     },

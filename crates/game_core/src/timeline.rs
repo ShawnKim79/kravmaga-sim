@@ -12,7 +12,7 @@ use crate::log::{
 };
 use crate::state::{
     DefenseState, Direction, EnemyRole, EnemyState, EngagingState, EntityId, HitReactionKind,
-    OffenseState, PlayerState, StrikeZone, Tick, Vec2,
+    OffenseState, PlayerState, StrikeTechnique, StrikeZone, Tick, Vec2,
 };
 use crate::SimulationWorld;
 
@@ -45,6 +45,10 @@ pub enum PlayerCommand {
     SelectTarget { target_id: EntityId },
     Approach { target_id: EntityId },
     Strike { target_id: EntityId, zone: StrikeZone },
+    KravStrike {
+        target_id: EntityId,
+        technique: StrikeTechnique,
+    },
     Feint { target_id: EntityId },
     Grapple { target_id: EntityId },
     GuardCounter,
@@ -123,6 +127,14 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                             zone: StrikeZone::Low,
                         });
                         cmds.push(PlayerCommand::Feint { target_id });
+                    }
+                    for technique in StrikeTechnique::ALL {
+                        if target_dist <= technique.range_m() {
+                            cmds.push(PlayerCommand::KravStrike {
+                                target_id,
+                                technique,
+                            });
+                        }
                     }
                     if target_dist <= GRAPPLE_RANGE_M {
                         cmds.push(PlayerCommand::Grapple { target_id });
@@ -212,6 +224,20 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
                     target_id,
                     zone,
                     remaining_ticks: zone.spec().windup_ticks,
+                    after_feint,
+                }));
+        }
+        PlayerCommand::KravStrike {
+            target_id,
+            technique,
+        } => {
+            let after_feint = world.player.feint_primed;
+            world.player.feint_primed = false;
+            world.player.state =
+                PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+                    target_id,
+                    technique,
+                    remaining_ticks: technique.spec().windup_ticks,
                     after_feint,
                 }));
         }
@@ -409,6 +435,31 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
                     target_id,
                     zone,
+                    remaining_ticks: remaining_ticks - 1,
+                    after_feint,
+                }))
+            }
+        }
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+            target_id,
+            technique,
+            remaining_ticks,
+            after_feint,
+        })) => {
+            if remaining_ticks <= 1 {
+                let mut recovery = technique.spec().recovery_ticks;
+                if let StrikeResolution::Guarded { .. } =
+                    world.resolve_player_krav_strike(target_id, technique, after_feint)
+                {
+                    recovery = GUARDED_STRIKE_RECOVERY_TICKS;
+                }
+                PlayerState::Recovery {
+                    remaining_ticks: recovery,
+                }
+            } else {
+                PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+                    target_id,
+                    technique,
                     remaining_ticks: remaining_ticks - 1,
                     after_feint,
                 }))
@@ -971,5 +1022,200 @@ mod tests {
         assert!(threat_cmds.contains(&PlayerCommand::ParrySlip {
             dir: Direction::Right,
         }));
+    }
+
+    #[test]
+    fn krav_strike_techniques_gated_by_distance() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+
+        let check = |dist: f32, expected: &[StrikeTechnique]| {
+            let enemy = crate::state::Enemy::new(1, "Range", Vec2::new(dist, 0.0), 80, EnemyRole::Engager);
+            let world = SimulationWorld::new(player.clone(), vec![enemy]);
+            let cmds = world.available_commands();
+            for tech in StrikeTechnique::ALL {
+                let present = cmds.contains(&PlayerCommand::KravStrike {
+                    target_id: 1,
+                    technique: tech,
+                });
+                assert_eq!(
+                    present,
+                    expected.contains(&tech),
+                    "at dist={dist:.2}m expected {tech:?} present={}",
+                    expected.contains(&tech)
+                );
+            }
+        };
+
+        check(1.65, &[]);
+        check(1.60, &[StrikeTechnique::PushKick]);
+        check(1.50, &[StrikeTechnique::PushKick, StrikeTechnique::PalmHeel]);
+        check(
+            1.40,
+            &[
+                StrikeTechnique::PushKick,
+                StrikeTechnique::PalmHeel,
+                StrikeTechnique::GroinKick,
+            ],
+        );
+        check(0.90, &StrikeTechnique::ALL);
+    }
+
+    #[test]
+    fn push_kick_knocks_enemy_back_clamps_bounds_and_triggers_body_block() {
+        use crate::combat::{resolve_player_krav_strike, ARENA_HALF_EXTENT_M};
+
+        // Normal hit pushes enemy 0.80m away along player->enemy vector
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut enemy = crate::state::Enemy::new(1, "Target", Vec2::new(1.0, 0.0), 80, EnemyRole::Engager);
+        enemy.state = EnemyState::Recover { remaining_ticks: 4 };
+        let res = resolve_player_krav_strike(&player, &mut enemy, StrikeTechnique::PushKick, false);
+        assert_eq!(
+            res,
+            StrikeResolution::Hit {
+                damage: 18,
+                stagger_ticks: 20,
+            }
+        );
+        assert_eq!(enemy.hp, 62);
+        assert!(matches!(
+            enemy.state,
+            EnemyState::Stagger {
+                reaction: HitReactionKind::Knockback,
+                ..
+            }
+        ));
+        assert!(
+            (player.pos.distance(enemy.pos) - 1.80).abs() < 1e-4,
+            "PushKick must push enemy from 1.0m to 1.80m, got {:.4}m",
+            player.pos.distance(enemy.pos)
+        );
+
+        // Arena bounds clamping: enemy near +X edge cannot exceed ARENA_HALF_EXTENT_M
+        let edge_player = crate::state::Player::new(Vec2::new(ARENA_HALF_EXTENT_M - 1.0, 0.0), 0.0, 100);
+        let mut edge_enemy = crate::state::Enemy::new(
+            2,
+            "Edge",
+            Vec2::new(ARENA_HALF_EXTENT_M - 0.2, 0.0),
+            80,
+            EnemyRole::Engager,
+        );
+        edge_enemy.state = EnemyState::Recover { remaining_ticks: 3 };
+        resolve_player_krav_strike(&edge_player, &mut edge_enemy, StrikeTechnique::PushKick, false);
+        assert!(
+            edge_enemy.pos.x <= ARENA_HALF_EXTENT_M + 1e-5,
+            "knockback must respect arena bounds, got x={}",
+            edge_enemy.pos.x
+        );
+
+        // Body Block triggered when PushKick pushes enemy #1 into the line of sight of enemy #2
+        let mut front = crate::state::Enemy::new(1, "Front", Vec2::new(1.0, 0.0), 80, EnemyRole::Engager);
+        front.state = EnemyState::Recover { remaining_ticks: 5 };
+        let rear = crate::state::Enemy::new(2, "Rear", Vec2::new(2.2, 0.0), 80, EnemyRole::Circler);
+        let mut world = SimulationWorld::new(player, vec![front, rear]);
+        world.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!((world.enemies[0].pos.x - 1.80).abs() < 1e-4);
+        assert_eq!(world.enemies[1].state, EnemyState::Blocked);
+        assert!(world.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::PlayerKravStrikeResolved {
+                target_id: 1,
+                technique: StrikeTechnique::PushKick,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn palm_heel_elbow_and_groin_kick_specs_and_guard_penetration() {
+        use crate::combat::resolve_player_krav_strike;
+
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+
+        // PalmHeel: 26 dmg, 22t stagger, SnapBack, 0.0m knockback
+        let mut palm_target = crate::state::Enemy::new(1, "Palm", Vec2::new(1.5, 0.0), 80, EnemyRole::Engager);
+        palm_target.state = EnemyState::Recover { remaining_ticks: 3 };
+        let palm_res = resolve_player_krav_strike(&player, &mut palm_target, StrikeTechnique::PalmHeel, false);
+        assert_eq!(
+            palm_res,
+            StrikeResolution::Hit {
+                damage: 26,
+                stagger_ticks: 22,
+            }
+        );
+        assert_eq!(palm_target.hp, 54);
+        assert!(matches!(
+            palm_target.state,
+            EnemyState::Stagger {
+                reaction: HitReactionKind::SnapBack,
+                ..
+            }
+        ));
+        assert!((palm_target.pos.x - 1.5).abs() < 1e-5);
+
+        // Elbow: close-range only (0.9m), 32 dmg, 24t stagger, SnapBack
+        let mut far_elbow = crate::state::Enemy::new(2, "FarElbow", Vec2::new(1.1, 0.0), 80, EnemyRole::Engager);
+        far_elbow.state = EnemyState::Recover { remaining_ticks: 3 };
+        assert_eq!(
+            resolve_player_krav_strike(&player, &mut far_elbow, StrikeTechnique::Elbow, false),
+            StrikeResolution::OutOfRange
+        );
+        let mut close_elbow = crate::state::Enemy::new(2, "CloseElbow", Vec2::new(0.85, 0.0), 80, EnemyRole::Engager);
+        close_elbow.state = EnemyState::Recover { remaining_ticks: 3 };
+        let elbow_res = resolve_player_krav_strike(&player, &mut close_elbow, StrikeTechnique::Elbow, false);
+        assert_eq!(
+            elbow_res,
+            StrikeResolution::Hit {
+                damage: 32,
+                stagger_ticks: 24,
+            }
+        );
+        assert_eq!(close_elbow.hp, 48);
+        assert!(matches!(
+            close_elbow.state,
+            EnemyState::Stagger {
+                reaction: HitReactionKind::SnapBack,
+                ..
+            }
+        ));
+
+        // GroinKick: 50% guard stagger penetration (GuardFlinch if guarded, GroinClutch if unguarded)
+        let mut guarded = crate::state::Enemy::new(3, "Guarded", Vec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+        guarded.state = EnemyState::Guard { remaining_ticks: 5 };
+        let guard_res = resolve_player_krav_strike(&player, &mut guarded, StrikeTechnique::GroinKick, false);
+        assert_eq!(
+            guard_res,
+            StrikeResolution::Guarded {
+                penetrated_stagger: 14,
+            }
+        );
+        assert_eq!(guarded.hp, 80);
+        assert_eq!(
+            guarded.state,
+            EnemyState::Stagger {
+                remaining_ticks: 14,
+                reaction: HitReactionKind::GuardFlinch,
+            }
+        );
+
+        let mut open = crate::state::Enemy::new(4, "Open", Vec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+        open.state = EnemyState::Recover { remaining_ticks: 4 };
+        let open_res = resolve_player_krav_strike(&player, &mut open, StrikeTechnique::GroinKick, false);
+        assert_eq!(
+            open_res,
+            StrikeResolution::Hit {
+                damage: 24,
+                stagger_ticks: 28,
+            }
+        );
+        assert_eq!(open.hp, 56);
+        assert_eq!(
+            open.state,
+            EnemyState::Stagger {
+                remaining_ticks: 28,
+                reaction: HitReactionKind::GroinClutch,
+            }
+        );
     }
 }

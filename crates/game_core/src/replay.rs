@@ -1,7 +1,8 @@
 //! Per-tick replay recording and lightweight serialization.
 
 use crate::state::{
-    Enemy, EnemyRole, EnemyState, EntityId, HitReactionKind, Player, PlayerState, Tick, Vec2,
+    Enemy, EnemyRole, EnemyState, EngagingState, EntityId, HitReactionKind, OffenseState, Player,
+    PlayerState, Tick, Vec2,
 };
 
 #[derive(Debug, Clone)]
@@ -80,6 +81,9 @@ fn format_player_state(state: &PlayerState) -> String {
         PlayerState::Observe => "OBSERVE".to_string(),
         PlayerState::TurnHead { .. } => "TURN_HEAD".to_string(),
         PlayerState::TargetSelect => "TARGET_SELECT".to_string(),
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+            technique, ..
+        })) => technique.state_label().to_string(),
         PlayerState::Engaging(_) => "ENGAGING".to_string(),
         PlayerState::Recovery { .. } => "RECOVERY".to_string(),
         PlayerState::Stagger { .. } => "STAGGER".to_string(),

@@ -9,7 +9,7 @@ use game_core::log::{
 };
 use game_core::state::{
     DefenseState, Direction, EnemyRole, EnemyState, EngagingState, OffenseState, PlayerState,
-    StrikeZone,
+    StrikeTechnique, StrikeZone,
 };
 use game_core::timeline::{DecisionPoint, PlayerCommand};
 use serde::Deserialize;
@@ -70,12 +70,17 @@ pub struct LocaleStrings {
     pub zone_high: String,
     pub zone_mid: String,
     pub zone_low: String,
+    pub tech_palm_heel: String,
+    pub tech_push_kick: String,
+    pub tech_groin_kick: String,
+    pub tech_elbow: String,
     pub cmd_continue: String,
     pub cmd_wait: String,
     pub cmd_turn_head: String,
     pub cmd_select_target: String,
     pub cmd_approach: String,
     pub cmd_strike: String,
+    pub cmd_krav_strike: String,
     pub cmd_feint: String,
     pub cmd_grapple: String,
     pub cmd_guard_counter: String,
@@ -102,6 +107,7 @@ pub struct LocaleStrings {
     pub player_target_select: String,
     pub player_approach: String,
     pub player_strike: String,
+    pub player_krav_strike: String,
     pub player_feint: String,
     pub player_grapple: String,
     pub player_guard_counter: String,
@@ -127,6 +133,7 @@ pub struct LocaleStrings {
     pub log_player_state: String,
     pub log_enemy_state: String,
     pub log_player_strike: String,
+    pub log_player_krav_strike: String,
     pub log_player_grapple: String,
     pub log_enemy_attack: String,
     pub log_decision: String,
@@ -151,6 +158,10 @@ pub struct LocaleStrings {
     pub state_code_turn_head: String,
     pub state_code_approach: String,
     pub state_code_strike: String,
+    pub state_code_palm_heel: String,
+    pub state_code_push_kick: String,
+    pub state_code_groin_kick: String,
+    pub state_code_elbow: String,
     pub state_code_feint: String,
     pub state_code_grapple: String,
     pub state_code_guard_counter: String,
@@ -212,6 +223,16 @@ impl I18n {
         }
     }
 
+    pub fn fmt_technique(&self, tech: StrikeTechnique) -> &str {
+        let s = self.s();
+        match tech {
+            StrikeTechnique::PalmHeel => &s.tech_palm_heel,
+            StrikeTechnique::PushKick => &s.tech_push_kick,
+            StrikeTechnique::GroinKick => &s.tech_groin_kick,
+            StrikeTechnique::Elbow => &s.tech_elbow,
+        }
+    }
+
     pub fn fmt_role(&self, role: EnemyRole) -> &str {
         let s = self.s();
         match role {
@@ -249,6 +270,13 @@ impl I18n {
                 .cmd_strike
                 .replace("{id}", &target_id.to_string())
                 .replace("{zone}", self.fmt_zone(*zone)),
+            PlayerCommand::KravStrike {
+                target_id,
+                technique,
+            } => s
+                .cmd_krav_strike
+                .replace("{id}", &target_id.to_string())
+                .replace("{tech}", self.fmt_technique(*technique)),
             PlayerCommand::Feint { target_id } => {
                 s.cmd_feint.replace("{id}", &target_id.to_string())
             }
@@ -327,6 +355,14 @@ impl I18n {
                 .player_strike
                 .replace("{zone}", self.fmt_zone(*zone))
                 .replace("{ticks}", &remaining_ticks.to_string()),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+                technique,
+                remaining_ticks,
+                ..
+            })) => s
+                .player_krav_strike
+                .replace("{tech}", self.fmt_technique(*technique))
+                .replace("{ticks}", &remaining_ticks.to_string()),
             PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint {
                 remaining_ticks,
                 ..
@@ -375,6 +411,10 @@ impl I18n {
             "TARGET_SELECT" => &s.player_target_select,
             "APPROACH" => &s.state_code_approach,
             "STRIKE" => &s.state_code_strike,
+            "STRIKE_PALM_HEEL" => &s.state_code_palm_heel,
+            "STRIKE_PUSH_KICK" => &s.state_code_push_kick,
+            "STRIKE_GROIN_KICK" => &s.state_code_groin_kick,
+            "STRIKE_ELBOW" => &s.state_code_elbow,
             "FEINT" => &s.state_code_feint,
             "GRAPPLE" => &s.state_code_grapple,
             "GUARD_COUNTER" => &s.state_code_guard_counter,
@@ -493,6 +533,19 @@ impl I18n {
                 .replace("{tick}", &tick_str)
                 .replace("{id}", &target_id.to_string())
                 .replace("{zone}", self.fmt_zone(*zone))
+                .replace("{res}", &self.fmt_strike_resolution(*resolution)),
+            CombatEvent::PlayerKravStrikeResolved {
+                target_id,
+                technique,
+                resolution,
+                knockback_m,
+                ..
+            } => s
+                .log_player_krav_strike
+                .replace("{tick}", &tick_str)
+                .replace("{id}", &target_id.to_string())
+                .replace("{tech}", self.fmt_technique(*technique))
+                .replace("{kb}", &format!("{knockback_m:.2}"))
                 .replace("{res}", &self.fmt_strike_resolution(*resolution)),
             CombatEvent::PlayerGrappleResolved {
                 target_id,
@@ -798,6 +851,19 @@ mod tests {
                 },
                 enemy_hp_before: Some(80),
                 enemy_hp_after: Some(80),
+            },
+            CombatEvent::PlayerKravStrikeResolved {
+                target_id: 1,
+                technique: StrikeTechnique::PushKick,
+                after_feint: false,
+                distance_m: Some(1.20),
+                resolution: StrikeResolution::Hit {
+                    damage: 18,
+                    stagger_ticks: 20,
+                },
+                enemy_hp_before: Some(80),
+                enemy_hp_after: Some(62),
+                knockback_m: 0.80,
             },
             CombatEvent::PlayerGrappleResolved {
                 target_id: 1,

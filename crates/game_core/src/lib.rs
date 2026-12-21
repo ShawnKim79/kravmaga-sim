@@ -21,7 +21,10 @@ use log::{
     enemy_state_label, inspect_world_anomalies, player_state_label, snapshot_enemy_distances,
 };
 use replay::ReplayBuffer;
-use state::{Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeZone, Tick, Vec2};
+use state::{
+    Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone, Tick,
+    Vec2,
+};
 use timeline::{DecisionPoint, PlayerCommand, TickStepResult};
 
 /// Default occlusion half-angle (degrees) used for the Body Block rule.
@@ -191,6 +194,73 @@ impl SimulationWorld {
                 resolution: StrikeResolution::OutOfRange,
                 enemy_hp_before: None,
                 enemy_hp_after: None,
+            });
+            StrikeResolution::OutOfRange
+        };
+        self.audit_anomalies();
+        res
+    }
+
+    /// Resolves a signature Krav Maga strike against `target_id`, applies knockback/separation/body-block,
+    /// and records structured combat resolution & state transition logs.
+    pub fn resolve_player_krav_strike(
+        &mut self,
+        target_id: EntityId,
+        technique: StrikeTechnique,
+        after_feint: bool,
+    ) -> StrikeResolution {
+        self.audit_anomalies();
+        let res = if let Some(idx) = self.enemies.iter().position(|e| e.id == target_id) {
+            let pos_before = self.enemies[idx].pos;
+            let dist = self.player.pos.distance(pos_before);
+            let hp_before = self.enemies[idx].hp;
+            let prev_state = enemy_state_label(&self.enemies[idx].state);
+            let res = combat::resolve_player_krav_strike(
+                &self.player,
+                &mut self.enemies[idx],
+                technique,
+                after_feint,
+            );
+            let knockback_m = pos_before.distance(self.enemies[idx].pos);
+            let hp_after = self.enemies[idx].hp;
+            let next_state = enemy_state_label(&self.enemies[idx].state);
+
+            self.push_log(CombatEvent::PlayerKravStrikeResolved {
+                target_id,
+                technique,
+                after_feint,
+                distance_m: Some(dist),
+                resolution: res,
+                enemy_hp_before: Some(hp_before),
+                enemy_hp_after: Some(hp_after),
+                knockback_m,
+            });
+
+            if prev_state != next_state {
+                let dist_after = self.player.pos.distance(self.enemies[idx].pos);
+                self.push_log(CombatEvent::EnemyStateChanged {
+                    enemy_id: target_id,
+                    from: prev_state.to_string(),
+                    to: next_state.to_string(),
+                    distance_m: dist_after,
+                });
+            }
+
+            if knockback_m > 0.0 {
+                enforce_min_separation(self.player.pos, &mut self.enemies);
+                self.update_body_blocks();
+            }
+            res
+        } else {
+            self.push_log(CombatEvent::PlayerKravStrikeResolved {
+                target_id,
+                technique,
+                after_feint,
+                distance_m: None,
+                resolution: StrikeResolution::OutOfRange,
+                enemy_hp_before: None,
+                enemy_hp_after: None,
+                knockback_m: 0.0,
             });
             StrikeResolution::OutOfRange
         };

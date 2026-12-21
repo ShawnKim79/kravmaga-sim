@@ -9,7 +9,8 @@ use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSect
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
 use game_core::state::{
-    Direction, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeZone, Vec2 as SimVec2,
+    Direction, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone,
+    Vec2 as SimVec2,
 };
 use game_core::timeline::{PlayerCommand, TICKS_PER_SECOND};
 use game_core::SimulationWorld;
@@ -419,6 +420,19 @@ pub fn format_zone(zone: StrikeZone, locale: UiLocale) -> &'static str {
     }
 }
 
+pub fn format_technique(tech: StrikeTechnique, locale: UiLocale) -> &'static str {
+    match (locale, tech) {
+        (UiLocale::Ko, StrikeTechnique::PalmHeel) => "장저 (Palm Heel)",
+        (UiLocale::Ko, StrikeTechnique::PushKick) => "밀어차기 (Push Kick)",
+        (UiLocale::Ko, StrikeTechnique::GroinKick) => "급소차기 (Groin Kick)",
+        (UiLocale::Ko, StrikeTechnique::Elbow) => "팔꿈치 (Elbow)",
+        (UiLocale::En, StrikeTechnique::PalmHeel) => "PALM HEEL",
+        (UiLocale::En, StrikeTechnique::PushKick) => "PUSH KICK",
+        (UiLocale::En, StrikeTechnique::GroinKick) => "GROIN KICK",
+        (UiLocale::En, StrikeTechnique::Elbow) => "ELBOW",
+    }
+}
+
 pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
     match (locale, cmd) {
         (UiLocale::Ko, PlayerCommand::Continue) => "행동 진행 (Continue)".to_string(),
@@ -435,6 +449,17 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         (UiLocale::Ko, PlayerCommand::Strike { target_id, zone }) => {
             format!("타격 [{}] -> 적 #{target_id}", format_zone(*zone, locale))
         }
+        (
+            UiLocale::Ko,
+            PlayerCommand::KravStrike {
+                target_id,
+                technique,
+            },
+        ) => format!(
+            "{} ({:.1}m) -> 적 #{target_id}",
+            format_technique(*technique, locale),
+            technique.range_m()
+        ),
         (UiLocale::Ko, PlayerCommand::Feint { target_id }) => {
             format!("페이크 (가드 유도) -> 적 #{target_id}")
         }
@@ -466,6 +491,17 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         (UiLocale::En, PlayerCommand::Strike { target_id, zone }) => {
             format!("Strike [{}] -> Enemy #{target_id}", format_zone(*zone, locale))
         }
+        (
+            UiLocale::En,
+            PlayerCommand::KravStrike {
+                target_id,
+                technique,
+            },
+        ) => format!(
+            "{} ({:.1}m) -> Enemy #{target_id}",
+            format_technique(*technique, locale),
+            technique.range_m()
+        ),
         (UiLocale::En, PlayerCommand::Feint { target_id }) => {
             format!("Feint (Break Guard) -> Enemy #{target_id}")
         }
@@ -493,6 +529,10 @@ pub fn format_player_state(state: &PlayerState, locale: UiLocale) -> String {
         (UiLocale::Ko, "TARGET_SELECT") => "타겟 지정 (TARGET_SELECT)".to_string(),
         (UiLocale::Ko, "APPROACH") => "접근 중 (APPROACH)".to_string(),
         (UiLocale::Ko, "STRIKE") => "타격 발동 (STRIKE)".to_string(),
+        (UiLocale::Ko, "STRIKE_PALM_HEEL") => "장저 타격 (PALM HEEL)".to_string(),
+        (UiLocale::Ko, "STRIKE_PUSH_KICK") => "밀어차기 (PUSH KICK)".to_string(),
+        (UiLocale::Ko, "STRIKE_GROIN_KICK") => "급소차기 (GROIN KICK)".to_string(),
+        (UiLocale::Ko, "STRIKE_ELBOW") => "팔꿈치 타격 (ELBOW)".to_string(),
         (UiLocale::Ko, "FEINT") => "페이크 (FEINT)".to_string(),
         (UiLocale::Ko, "GRAPPLE") => "잡기/클린치 (GRAPPLE)".to_string(),
         (UiLocale::Ko, "GUARD_COUNTER") => "정면 가드 (GUARD)".to_string(),

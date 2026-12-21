@@ -6,7 +6,7 @@
 use crate::combat::{GameOutcome, GrappleResolution, StrikeResolution, MIN_COMBAT_DISTANCE_M};
 use crate::state::{
     DefenseState, Enemy, EnemyState, EngagingState, EntityId, OffenseState, PlayerState,
-    StrikeZone, Tick, Vec2,
+    StrikeTechnique, StrikeZone, Tick, Vec2,
 };
 use crate::timeline::{DecisionPoint, PlayerCommand};
 use crate::SimulationWorld;
@@ -149,6 +149,16 @@ pub enum CombatEvent {
         enemy_hp_before: Option<i32>,
         enemy_hp_after: Option<i32>,
     },
+    PlayerKravStrikeResolved {
+        target_id: EntityId,
+        technique: StrikeTechnique,
+        after_feint: bool,
+        distance_m: Option<f32>,
+        resolution: StrikeResolution,
+        enemy_hp_before: Option<i32>,
+        enemy_hp_after: Option<i32>,
+        knockback_m: f32,
+    },
     PlayerGrappleResolved {
         target_id: EntityId,
         distance_m: Option<f32>,
@@ -211,6 +221,7 @@ impl CombatLogEntry {
                 "STATE"
             }
             CombatEvent::PlayerStrikeResolved { .. }
+            | CombatEvent::PlayerKravStrikeResolved { .. }
             | CombatEvent::PlayerGrappleResolved { .. }
             | CombatEvent::EnemyAttackResolved { .. } => "COMBAT",
             CombatEvent::DecisionPointTriggered { .. } => "DECISION",
@@ -260,6 +271,21 @@ impl CombatLogEntry {
                 enemy_hp_after,
             } => format!(
                 "PlayerStrike -> #{target_id} zone={zone:?} feint={after_feint} dist={} res={resolution:?} hp={:?}->{:?}",
+                fmt_opt_dist(*distance_m),
+                enemy_hp_before,
+                enemy_hp_after
+            ),
+            CombatEvent::PlayerKravStrikeResolved {
+                target_id,
+                technique,
+                after_feint,
+                distance_m,
+                resolution,
+                enemy_hp_before,
+                enemy_hp_after,
+                knockback_m,
+            } => format!(
+                "PlayerKravStrike -> #{target_id} tech={technique:?} feint={after_feint} dist={} kb={knockback_m:.2}m res={resolution:?} hp={:?}->{:?}",
                 fmt_opt_dist(*distance_m),
                 enemy_hp_before,
                 enemy_hp_after
@@ -386,6 +412,7 @@ impl CombatHealthReport {
             match &entry.event {
                 CombatEvent::CommandApplied { .. } => commands_applied += 1,
                 CombatEvent::PlayerStrikeResolved { .. }
+                | CombatEvent::PlayerKravStrikeResolved { .. }
                 | CombatEvent::PlayerGrappleResolved { .. }
                 | CombatEvent::EnemyAttackResolved { .. } => combat_resolutions += 1,
                 CombatEvent::PlayerStateChanged { .. } | CombatEvent::EnemyStateChanged { .. } => {
@@ -468,6 +495,9 @@ pub fn player_state_label(state: &PlayerState) -> &'static str {
         PlayerState::TargetSelect => "TARGET_SELECT",
         PlayerState::Engaging(EngagingState::Approach { .. }) => "APPROACH",
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike { .. })) => "STRIKE",
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+            technique, ..
+        })) => technique.state_label(),
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint { .. })) => "FEINT",
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Grapple { .. })) => "GRAPPLE",
         PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter { .. })) => {

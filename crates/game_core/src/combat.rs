@@ -1,10 +1,15 @@
 //! Temporary deterministic combat resolution rules, strike specs, and win/loss evaluation.
 
 use crate::fov::{classify_fov, FovVisibility};
-use crate::state::{Enemy, EnemyState, HitReactionKind, Player, PlayerState, StrikeZone, Vec2};
+use crate::state::{
+    Enemy, EnemyState, HitReactionKind, Player, PlayerState, StrikeTechnique, StrikeZone, Vec2,
+};
 
 /// Minimum physical separation (meters) so entities never overlap at `0.0m`.
 pub const MIN_COMBAT_DISTANCE_M: f32 = 0.35;
+
+/// Half-extent (meters) of the playable dojo floor clamping knockback displacement.
+pub const ARENA_HALF_EXTENT_M: f32 = 6.5;
 
 /// Close-quarters engagement threshold (meters): enemies within `1.0m` must attack or defend.
 pub const CLOSE_COMBAT_RANGE_M: f32 = 1.0;
@@ -75,6 +80,72 @@ impl StrikeZone {
     }
 }
 
+/// Per-technique frame/tick, range, hit-reaction, and knockback data for signature Krav Maga strikes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TechniqueSpec {
+    pub range_m: f32,
+    pub windup_ticks: u64,
+    pub recovery_ticks: u64,
+    pub damage: i32,
+    pub stagger_ticks: u64,
+    /// Fraction of stagger applied even if the enemy guards (`0.5` for `GroinKick`).
+    pub guard_stagger_penetration: f32,
+    pub hit_reaction: HitReactionKind,
+    /// Distance (meters) the enemy is pushed away along the player->enemy vector on hit.
+    pub knockback_m: f32,
+}
+
+impl StrikeTechnique {
+    pub const fn spec(self) -> TechniqueSpec {
+        match self {
+            StrikeTechnique::PalmHeel => TechniqueSpec {
+                range_m: 1.5,
+                windup_ticks: 5,
+                recovery_ticks: 5,
+                damage: 26,
+                stagger_ticks: 22,
+                guard_stagger_penetration: 0.0,
+                hit_reaction: HitReactionKind::SnapBack,
+                knockback_m: 0.0,
+            },
+            StrikeTechnique::PushKick => TechniqueSpec {
+                range_m: 1.6,
+                windup_ticks: 6,
+                recovery_ticks: 6,
+                damage: 18,
+                stagger_ticks: 20,
+                guard_stagger_penetration: 0.0,
+                hit_reaction: HitReactionKind::Knockback,
+                knockback_m: 0.80,
+            },
+            StrikeTechnique::GroinKick => TechniqueSpec {
+                range_m: 1.4,
+                windup_ticks: 4,
+                recovery_ticks: 6,
+                damage: 24,
+                stagger_ticks: 28,
+                guard_stagger_penetration: 0.5,
+                hit_reaction: HitReactionKind::GroinClutch,
+                knockback_m: 0.0,
+            },
+            StrikeTechnique::Elbow => TechniqueSpec {
+                range_m: 0.9,
+                windup_ticks: 4,
+                recovery_ticks: 5,
+                damage: 32,
+                stagger_ticks: 24,
+                guard_stagger_penetration: 0.0,
+                hit_reaction: HitReactionKind::SnapBack,
+                knockback_m: 0.0,
+            },
+        }
+    }
+
+    pub const fn range_m(self) -> f32 {
+        self.spec().range_m
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameOutcome {
     Ongoing,
@@ -98,20 +169,66 @@ pub fn resolve_player_strike(
     zone: StrikeZone,
     after_feint: bool,
 ) -> StrikeResolution {
-    if !enemy.is_active() || player.pos.distance(enemy.pos) > MELEE_RANGE_M {
-        return StrikeResolution::OutOfRange;
-    }
-
     let spec = zone.spec();
     let hit_reaction = match zone {
         StrikeZone::High => HitReactionKind::SnapBack,
         StrikeZone::Mid => HitReactionKind::DoubleOver,
         StrikeZone::Low => HitReactionKind::GroinClutch,
     };
+    resolve_strike_with_spec(
+        player,
+        enemy,
+        MELEE_RANGE_M,
+        spec,
+        hit_reaction,
+        0.0,
+        after_feint,
+    )
+}
+
+/// Resolves a completed signature Krav Maga strike against `enemy`, applying knockback when hit.
+pub fn resolve_player_krav_strike(
+    player: &Player,
+    enemy: &mut Enemy,
+    technique: StrikeTechnique,
+    after_feint: bool,
+) -> StrikeResolution {
+    let tech = technique.spec();
+    let spec = StrikeSpec {
+        windup_ticks: tech.windup_ticks,
+        recovery_ticks: tech.recovery_ticks,
+        damage: tech.damage,
+        stagger_ticks: tech.stagger_ticks,
+        guard_stagger_penetration: tech.guard_stagger_penetration,
+    };
+    resolve_strike_with_spec(
+        player,
+        enemy,
+        tech.range_m,
+        spec,
+        tech.hit_reaction,
+        tech.knockback_m,
+        after_feint,
+    )
+}
+
+fn resolve_strike_with_spec(
+    player: &Player,
+    enemy: &mut Enemy,
+    range_m: f32,
+    spec: StrikeSpec,
+    hit_reaction: HitReactionKind,
+    knockback_m: f32,
+    after_feint: bool,
+) -> StrikeResolution {
+    if !enemy.is_active() || player.pos.distance(enemy.pos) > range_m {
+        return StrikeResolution::OutOfRange;
+    }
 
     match enemy.state {
         EnemyState::Recover { .. } | EnemyState::Stagger { .. } => {
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+            apply_knockback(player.pos, enemy, knockback_m);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -120,6 +237,7 @@ pub fn resolve_player_strike(
         EnemyState::Telegraph { .. } => {
             let counter_stagger = (spec.stagger_ticks * 3) / 2;
             apply_damage_and_stagger(enemy, spec.damage, counter_stagger, hit_reaction);
+            apply_knockback(player.pos, enemy, knockback_m);
             StrikeResolution::CounterHit {
                 damage: spec.damage,
                 stagger_ticks: counter_stagger,
@@ -131,6 +249,7 @@ pub fn resolve_player_strike(
         | EnemyState::Blocked => {
             if after_feint {
                 apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+                apply_knockback(player.pos, enemy, knockback_m);
                 StrikeResolution::Hit {
                     damage: spec.damage,
                     stagger_ticks: spec.stagger_ticks,
@@ -151,6 +270,7 @@ pub fn resolve_player_strike(
         }
         EnemyState::Strike { .. } | EnemyState::Grapple { .. } => {
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+            apply_knockback(player.pos, enemy, knockback_m);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -158,6 +278,26 @@ pub fn resolve_player_strike(
         }
         EnemyState::Neutralized => StrikeResolution::OutOfRange,
     }
+}
+
+/// Pushes an active enemy away from `player_pos` along the player->enemy vector,
+/// clamped to `[-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M]`.
+pub fn apply_knockback(player_pos: Vec2, enemy: &mut Enemy, knockback_m: f32) {
+    if !enemy.is_active() || knockback_m <= 0.0 {
+        return;
+    }
+    let dx = enemy.pos.x - player_pos.x;
+    let dy = enemy.pos.y - player_pos.y;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let (nx, ny) = if dist > f32::EPSILON {
+        (dx / dist, dy / dist)
+    } else {
+        (1.0, 0.0)
+    };
+    enemy.pos = Vec2::new(
+        (enemy.pos.x + nx * knockback_m).clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
+        (enemy.pos.y + ny * knockback_m).clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
+    );
 }
 
 fn apply_damage_and_stagger(

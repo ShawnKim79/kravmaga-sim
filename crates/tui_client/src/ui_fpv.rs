@@ -191,6 +191,7 @@ pub fn render_log_panel(
             } else if matches!(
                 entry.event,
                 CombatEvent::PlayerStrikeResolved { .. }
+                    | CombatEvent::PlayerKravStrikeResolved { .. }
                     | CombatEvent::PlayerGrappleResolved { .. }
                     | CombatEvent::EnemyAttackResolved { .. }
                     | CombatEvent::OutcomeChanged { .. }

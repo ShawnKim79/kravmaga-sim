@@ -1027,7 +1027,7 @@ fn hit_reaction_kinds_branch_by_strike_zone_and_pass_rom_validation() {
         other => panic!("expected GuardFlinch Stagger, got {other:?}"),
     }
 
-    // All 5 HitReactionKind 3D poses must pass biomechanical ROM validation
+        // All 5 HitReactionKind 3D poses must pass biomechanical ROM validation
     for reaction in [
         HitReactionKind::SnapBack,
         HitReactionKind::DoubleOver,
@@ -1042,5 +1042,193 @@ fn hit_reaction_kinds_branch_by_strike_zone_and_pass_rom_validation() {
         let spec = pose_and_style_for_enemy_state(&state);
         validate_pose_biomechanics(spec.state_code, &spec.pose, false)
             .unwrap_or_else(|e| panic!("ROM failed for {reaction:?}: {e}"));
+    }
+}
+
+#[test]
+fn krav_strike_poses_pass_rom_fk_grounding_and_hud_formatting() {
+    use crate::state::{format_command, format_player_state};
+    use game_core::state::{EngagingState, OffenseState, PlayerState, StrikeTechnique};
+
+    let labels = [
+        "STRIKE_PALM_HEEL",
+        "STRIKE_PUSH_KICK",
+        "STRIKE_GROIN_KICK",
+        "STRIKE_ELBOW",
+    ];
+
+    // 1. Validate ROM limits for all 4 techniques and transitions from/to STALK
+    let stalk_pose = pose_and_style_for_state_label("STALK").pose;
+    for label in labels {
+        let spec = pose_and_style_for_state_label(label);
+        assert_eq!(spec.state_code, label);
+        validate_pose_biomechanics(label, &spec.pose, false)
+            .unwrap_or_else(|e| panic!("ROM failed for {label}: {e}"));
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = stalk_pose.lerp(spec.pose, t);
+            let tag = format!("STALK->{label}@t={t:.2}");
+            validate_pose_biomechanics(&tag, &mid, false)
+                .unwrap_or_else(|e| panic!("Transition ROM failed for {tag}: {e}"));
+        }
+    }
+
+    // 2. Headless Bevy rig FK validation (standing foot grounding + zero self-clipping)
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "KravRig", SimVec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<TestPoseOverride>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            apply_test_pose_override.after(ClientSystemSet::SyncScene),
+        );
+    app.update();
+
+    let mut errors = Vec::new();
+    let mut rig_metrics = std::collections::HashMap::new();
+    for label in labels {
+        let pose = pose_and_style_for_state_label(label).pose;
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(pose);
+        app.update();
+
+        let w = app.world_mut();
+        let torso_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+            .single(w);
+        let head_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+            .single(w);
+        let mut left_elbow = None;
+        let mut right_elbow = None;
+        for (elbow, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+            if elbow.is_left {
+                left_elbow = Some(*gtf);
+            } else {
+                right_elbow = Some(*gtf);
+            }
+        }
+        let mut left_knee = None;
+        let mut right_knee = None;
+        for (knee, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+            if knee.is_left {
+                left_knee = Some(*gtf);
+            } else {
+                right_knee = Some(*gtf);
+            }
+        }
+        let left_knee_gtf = left_knee.expect("left knee GlobalTransform");
+        let right_knee_gtf = right_knee.expect("right knee GlobalTransform");
+        match validate_rig_global_transforms(
+            label,
+            &torso_gtf,
+            &head_gtf,
+            &left_elbow.expect("left elbow GlobalTransform"),
+            &right_elbow.expect("right elbow GlobalTransform"),
+            &left_knee_gtf,
+            &right_knee_gtf,
+            true,
+        ) {
+            Ok(m) => {
+                rig_metrics.insert(
+                    label,
+                    (
+                        m,
+                        torso_gtf.translation(),
+                        head_gtf.translation(),
+                        right_knee_gtf.translation(),
+                    ),
+                );
+            }
+            Err(err) => errors.push(err),
+        }
+
+        // Also verify transition midpoints pass FK checks
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = stalk_pose.lerp(pose, t);
+            app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(mid);
+            app.update();
+            let w = app.world_mut();
+            let torso_gtf = *w
+                .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+                .single(w);
+            let head_gtf = *w
+                .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+                .single(w);
+            let mut left_elbow = None;
+            let mut right_elbow = None;
+            for (elbow, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+                if elbow.is_left {
+                    left_elbow = Some(*gtf);
+                } else {
+                    right_elbow = Some(*gtf);
+                }
+            }
+            let mut left_knee = None;
+            let mut right_knee = None;
+            for (knee, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+                if knee.is_left {
+                    left_knee = Some(*gtf);
+                } else {
+                    right_knee = Some(*gtf);
+                }
+            }
+            let tag = format!("STALK->{label}@t={t:.2}");
+            if let Err(err) = validate_rig_global_transforms(
+                &tag,
+                &torso_gtf,
+                &head_gtf,
+                &left_elbow.expect("left elbow GlobalTransform"),
+                &right_elbow.expect("right elbow GlobalTransform"),
+                &left_knee.expect("left knee GlobalTransform"),
+                &right_knee.expect("right knee GlobalTransform"),
+                true,
+            ) {
+                errors.push(err);
+            }
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "KravStrike FK rig violations ({}):\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+
+    // Confirm PushKick drives the kicking knee higher/further forward than GroinKick
+    let (_, _, _, push_rk) = rig_metrics["STRIKE_PUSH_KICK"];
+    let (_, _, _, groin_rk) = rig_metrics["STRIKE_GROIN_KICK"];
+    assert!(
+        push_rk.y > groin_rk.y + 0.08,
+        "PushKick kicking knee ({:.3}m) must be visibly higher than GroinKick ({:.3}m)",
+        push_rk.y,
+        groin_rk.y
+    );
+
+    // 3. Verify Ko and En formatting for all 4 techniques
+    for tech in StrikeTechnique::ALL {
+        let cmd = PlayerCommand::KravStrike {
+            target_id: 1,
+            technique: tech,
+        };
+        let state = PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+            target_id: 1,
+            technique: tech,
+            remaining_ticks: 3,
+            after_feint: false,
+        }));
+        let ko_cmd = format_command(&cmd, UiLocale::Ko);
+        let en_cmd = format_command(&cmd, UiLocale::En);
+        let ko_state = format_player_state(&state, UiLocale::Ko);
+        let en_state = format_player_state(&state, UiLocale::En);
+        assert!(ko_cmd.contains('#') && en_cmd.contains("Enemy #1"));
+        assert!(!ko_state.is_empty() && en_state == tech.state_label());
     }
 }
