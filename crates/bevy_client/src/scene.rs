@@ -449,6 +449,16 @@ pub fn sync_3d_world_visuals(
         client.is_replay_mode() || client.live_camera == LiveCameraMode::ThirdPerson;
     let desired_player_rot = look_quat_from_angle_deg(look_angle_deg);
     let desired_player_pose = player_pose_for_state_label(&player_state_code);
+    let player_pose_blend = if snap {
+        1.0
+    } else if player_state_code.starts_with("STRIKE")
+        || player_state_code == "GRAPPLE"
+        || player_state_code == "FEINT"
+    {
+        (dt * 24.0).clamp(0.18, 1.0)
+    } else {
+        blend
+    };
     let mut active_player_pose = None;
     for (mut p_root, mut p_tf, mut p_vis) in &mut player_q {
         *p_vis = if show_player_body {
@@ -458,7 +468,7 @@ pub fn sync_3d_world_visuals(
         };
         p_tf.translation = p_tf.translation.lerp(player_ground_3d, blend);
         p_tf.rotation = p_tf.rotation.slerp(desired_player_rot, blend);
-        p_root.current_pose = p_root.current_pose.lerp(desired_player_pose, blend);
+        p_root.current_pose = p_root.current_pose.lerp(desired_player_pose, player_pose_blend);
         active_player_pose = Some(p_root.current_pose);
         if let Some(mat) = materials.get_mut(&p_root.body_material) {
             mat.base_color = player_state_color_from_label(&player_state_code);
