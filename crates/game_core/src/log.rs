@@ -599,7 +599,7 @@ pub fn inspect_world_anomalies(world: &SimulationWorld) -> Vec<AnomalyKind> {
             });
         }
 
-        if enemy.is_active() && player_pos_finite && enemy_pos_finite {
+        if player_pos_finite && enemy_pos_finite {
             let dist = world.player.pos.distance(enemy.pos);
             if dist + MIN_DISTANCE_EPSILON_M < MIN_COMBAT_DISTANCE_M {
                 found.push(AnomalyKind::MinDistanceViolation {

@@ -1,18 +1,18 @@
 //! Active-Pause tick loop, 4 Decision Point triggers, and player command dispatch.
 
 use crate::combat::{
-    can_escape, can_guard_attack, enforce_min_separation, GameOutcome, GrappleResolution,
-    StrikeResolution, CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS,
-    GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M,
-    PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
+    can_escape, can_guard_attack, enforce_min_separation, move_with_collision, GameOutcome,
+    GrappleResolution, StrikeResolution, CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M,
+    GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M,
+    MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
 use crate::log::{
     enemy_state_label, player_state_label, CombatEvent, EnemyAttackKind, EnemyAttackOutcome,
 };
 use crate::state::{
-    DefenseState, Direction, EnemyRole, EnemyState, EngagingState, EntityId, HitReactionKind,
-    OffenseState, PlayerState, StrikeTechnique, StrikeZone, Tick, Vec2,
+    DefenseState, Direction, Enemy, EnemyRole, EnemyState, EngagingState, EntityId,
+    HitReactionKind, OffenseState, PlayerState, StrikeTechnique, StrikeZone, Tick, Vec2,
 };
 use crate::SimulationWorld;
 
@@ -296,9 +296,18 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
         }
         PlayerCommand::Disengage => {
             let rad = world.player.look_angle_deg.to_radians();
-            world.player.pos.x -= rad.cos() * 1.0;
-            world.player.pos.y -= rad.sin() * 1.0;
-            enforce_min_separation(world.player.pos, &mut world.enemies);
+            let desired = Vec2::new(
+                world.player.pos.x - rad.cos() * 1.0,
+                world.player.pos.y - rad.sin() * 1.0,
+            );
+            let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
+            world.player.pos = move_with_collision(
+                world.player.pos,
+                desired,
+                &obstacles,
+                MIN_COMBAT_DISTANCE_M,
+            );
+            enforce_min_separation(&mut world.player.pos, &mut world.enemies);
             world.player.state = PlayerState::Observe;
         }
         PlayerCommand::Escape => {
@@ -392,13 +401,25 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             target_id,
             remaining_ticks,
         }) => {
-            if let Some(target) = world.enemies.iter().find(|e| e.id == target_id) {
-                world.player.pos = world.player.pos.move_toward_min_dist(
-                    target.pos,
+            if let Some(target_pos) = world
+                .enemies
+                .iter()
+                .find(|e| e.id == target_id)
+                .map(|e| e.pos)
+            {
+                let desired = world.player.pos.move_toward_min_dist(
+                    target_pos,
                     0.35,
                     MIN_COMBAT_DISTANCE_M,
                 );
-                enforce_min_separation(world.player.pos, &mut world.enemies);
+                let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
+                world.player.pos = move_with_collision(
+                    world.player.pos,
+                    desired,
+                    &obstacles,
+                    MIN_COMBAT_DISTANCE_M,
+                );
+                enforce_min_separation(&mut world.player.pos, &mut world.enemies);
             }
             if remaining_ticks <= 1 {
                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
@@ -535,11 +556,18 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     Direction::Front => world.player.look_angle_deg,
                 }
                 .to_radians();
-                world.player.pos = Vec2::new(
+                let desired = Vec2::new(
                     world.player.pos.x + side_angle.cos() * PARRY_SLIP_DISTANCE_M,
                     world.player.pos.y + side_angle.sin() * PARRY_SLIP_DISTANCE_M,
                 );
-                enforce_min_separation(world.player.pos, &mut world.enemies);
+                let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
+                world.player.pos = move_with_collision(
+                    world.player.pos,
+                    desired,
+                    &obstacles,
+                    MIN_COMBAT_DISTANCE_M,
+                );
+                enforce_min_separation(&mut world.player.pos, &mut world.enemies);
                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
                 PlayerState::Observe
             } else {
@@ -658,9 +686,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
                     }
                 } else if enemy_role == EnemyRole::Flanker {
-                    world.enemies[idx].pos = world.enemies[idx]
-                        .pos
-                        .move_toward_min_dist(player_pos, 0.18, MIN_COMBAT_DISTANCE_M);
+                    move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.18);
                     if vis == FovVisibility::OutOfFov && dist <= 2.2 {
                         let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
                         world.pending_cues.push(BlindSpotCue::Footstep {
@@ -686,9 +712,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 }
             }
             EnemyState::Advance { remaining_ticks } => {
-                world.enemies[idx].pos = world.enemies[idx]
-                    .pos
-                    .move_toward_min_dist(player_pos, 0.25, MIN_COMBAT_DISTANCE_M);
+                move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.25);
                 let new_dist = world.enemies[idx].pos.distance(player_pos);
                 if new_dist <= CLOSE_COMBAT_RANGE_M {
                     world.enemies[idx].state =
@@ -872,9 +896,24 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         }
     }
 
-    enforce_min_separation(world.player.pos, &mut world.enemies);
+    enforce_min_separation(&mut world.player.pos, &mut world.enemies);
 
     pause_reason
+}
+
+/// Moves enemy `idx` toward `player_pos` by up to `step_m` while colliding with the player and
+/// all other enemies (including neutralized ones).
+fn move_enemy_toward_player(enemies: &mut [Enemy], idx: usize, player_pos: Vec2, step_m: f32) {
+    let start = enemies[idx].pos;
+    let desired = start.move_toward_min_dist(player_pos, step_m, MIN_COMBAT_DISTANCE_M);
+    let mut obstacles: Vec<Vec2> = enemies
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != idx)
+        .map(|(_, e)| e.pos)
+        .collect();
+    obstacles.push(player_pos);
+    enemies[idx].pos = move_with_collision(start, desired, &obstacles, MIN_COMBAT_DISTANCE_M);
 }
 
 /// Deterministic close-combat decision:
@@ -924,7 +963,7 @@ mod tests {
     #[test]
     fn enemy_within_1m_attacks_or_guards() {
         let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
-        let enemy = crate::state::Enemy::new(1, "Close", Vec2::new(0.8, 0.0), 80, EnemyRole::Circler);
+        let enemy = crate::state::Enemy::new(1, "Close", Vec2::new(0.95, 0.0), 80, EnemyRole::Circler);
         let mut world = SimulationWorld::new(player, vec![enemy]);
         world.step_tick();
         assert!(matches!(
@@ -934,17 +973,29 @@ mod tests {
     }
 
     #[test]
-    fn grapple_unlocked_only_within_half_meter() {
+    fn grapple_unlocked_only_within_grapple_range() {
         let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
         player.target_id = Some(1);
-        let far_enemy = crate::state::Enemy::new(1, "Far", Vec2::new(0.8, 0.0), 80, EnemyRole::Engager);
+        let far_enemy = crate::state::Enemy::new(
+            1,
+            "Far",
+            Vec2::new(GRAPPLE_RANGE_M + 0.10, 0.0),
+            80,
+            EnemyRole::Engager,
+        );
         let world_far = SimulationWorld::new(player.clone(), vec![far_enemy]);
         assert!(!world_far
             .available_commands()
             .iter()
             .any(|c| matches!(c, PlayerCommand::Grapple { .. })));
 
-        let close_enemy = crate::state::Enemy::new(1, "Close", Vec2::new(0.45, 0.0), 80, EnemyRole::Engager);
+        let close_enemy = crate::state::Enemy::new(
+            1,
+            "Close",
+            Vec2::new((MIN_COMBAT_DISTANCE_M + GRAPPLE_RANGE_M) * 0.5, 0.0),
+            80,
+            EnemyRole::Engager,
+        );
         let world_close = SimulationWorld::new(player, vec![close_enemy]);
         assert!(world_close
             .available_commands()
@@ -991,8 +1042,8 @@ mod tests {
             .iter()
             .any(|c| matches!(c, PlayerCommand::Grapple { .. })));
 
-        // <= 0.5m: Strike, Feint, and Grapple included.
-        let clinch_enemy = crate::state::Enemy::new(1, "Clinch", Vec2::new(0.5, 0.0), 80, EnemyRole::Engager);
+        // <= GRAPPLE_RANGE_M (and > MIN_COMBAT_DISTANCE_M + 0.05): Approach, Strike, Feint, and Grapple included.
+        let clinch_enemy = crate::state::Enemy::new(1, "Clinch", Vec2::new(0.70, 0.0), 80, EnemyRole::Engager);
         let world_clinch = SimulationWorld::new(player.clone(), vec![clinch_enemy]);
         let clinch_cmds = world_clinch.available_commands();
         assert!(clinch_cmds.contains(&PlayerCommand::Approach { target_id: 1 }));
@@ -1003,7 +1054,7 @@ mod tests {
         assert!(clinch_cmds.contains(&PlayerCommand::Feint { target_id: 1 }));
         assert!(clinch_cmds.contains(&PlayerCommand::Grapple { target_id: 1 }));
 
-        // At minimum separation (0.35m <= MIN_COMBAT_DISTANCE_M + 0.05): Approach excluded.
+        // At minimum separation (0.60m <= MIN_COMBAT_DISTANCE_M + 0.05): Approach excluded.
         let min_sep_enemy = crate::state::Enemy::new(
             1,
             "MinSep",
@@ -1137,13 +1188,19 @@ mod tests {
             edge_enemy.pos.x
         );
 
-        // Body Block triggered when PushKick pushes enemy #1 into the line of sight of enemy #2
+        // Body Block triggered when PushKick pushes enemy #1 toward enemy #2;
+        // #1 stops before overlapping #2 (2.2 - MIN_COMBAT_DISTANCE_M = 1.60m) and blocks #2's line of sight.
         let mut front = crate::state::Enemy::new(1, "Front", Vec2::new(1.0, 0.0), 80, EnemyRole::Engager);
         front.state = EnemyState::Recover { remaining_ticks: 5 };
         let rear = crate::state::Enemy::new(2, "Rear", Vec2::new(2.2, 0.0), 80, EnemyRole::Circler);
         let mut world = SimulationWorld::new(player, vec![front, rear]);
         world.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
-        assert!((world.enemies[0].pos.x - 1.80).abs() < 1e-4);
+        assert!(
+            (world.enemies[0].pos.x - (2.2 - MIN_COMBAT_DISTANCE_M)).abs() < 1e-4,
+            "expected PushKick to stop at {:.2}m before rear enemy, got {:.4}m",
+            2.2 - MIN_COMBAT_DISTANCE_M,
+            world.enemies[0].pos.x
+        );
         assert_eq!(world.enemies[1].state, EnemyState::Blocked);
         assert!(world.combat_logs.iter().any(|e| matches!(
             e.event,
@@ -1276,5 +1333,181 @@ mod tests {
         let prev_angle = world.player.look_angle_deg;
         world.apply_command(PlayerCommand::SelectTarget { target_id: 3 });
         assert!((world.player.look_angle_deg - prev_angle).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parry_slip_does_not_pass_through_enemy() {
+        // Player looks along +X (0 deg); ParrySlip Left moves toward +Y (1.2m).
+        // An enemy standing directly at (0.0, 0.7) blocks the slip path.
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let blocker = crate::state::Enemy::new(1, "Blocker", Vec2::new(0.0, 0.7), 80, EnemyRole::Circler);
+        let mut world = SimulationWorld::new(player, vec![blocker]);
+        world.apply_command(PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        });
+        world.run_until_decision(10);
+
+        // Player must NOT jump past y = 0.7 to y = 1.2; must stop before blocker (y <= 0.7 - MIN_COMBAT_DISTANCE_M).
+        assert!(
+            world.player.pos.y <= 0.7 - MIN_COMBAT_DISTANCE_M + 1e-3,
+            "ParrySlip tunneled past enemy: player.pos = {:?}",
+            world.player.pos
+        );
+        assert!(
+            world.player.pos.distance(world.enemies[0].pos) >= MIN_COMBAT_DISTANCE_M - 1e-3
+        );
+    }
+
+    #[test]
+    fn disengage_does_not_pass_through_neutralized_enemy_behind() {
+        // Player looks along +X (0 deg); Disengage moves -X by 1.0m.
+        // A neutralized enemy lying at (-0.7, 0.0) must still block the player.
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut fallen =
+            crate::state::Enemy::new(1, "Fallen", Vec2::new(-0.7, 0.0), 80, EnemyRole::Circler);
+        fallen.hp = 0;
+        fallen.state = EnemyState::Neutralized;
+        let mut world = SimulationWorld::new(player, vec![fallen]);
+        world.apply_command(PlayerCommand::Disengage);
+
+        assert!(
+            world.player.pos.x >= -0.7 + MIN_COMBAT_DISTANCE_M - 1e-3,
+            "Disengage passed through fallen enemy: player.pos = {:?}",
+            world.player.pos
+        );
+        // Fallen enemy must remain stationary
+        assert!((world.enemies[0].pos.x - (-0.7)).abs() < 1e-5);
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn approach_blocked_by_intervening_or_neutralized_enemy() {
+        // Player at (0,0) targets #2 at (2.0, 0.0), while #1 (neutralized) lies directly in the path at (0.8, 0.0).
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(2);
+        let mut fallen =
+            crate::state::Enemy::new(1, "Fallen", Vec2::new(0.8, 0.0), 80, EnemyRole::Circler);
+        fallen.hp = 0;
+        fallen.state = EnemyState::Neutralized;
+        let target = crate::state::Enemy::new(2, "Target", Vec2::new(2.0, 0.0), 80, EnemyRole::Circler);
+        let mut world = SimulationWorld::new(player, vec![fallen, target]);
+
+        for _ in 0..5 {
+            world.apply_command(PlayerCommand::Approach { target_id: 2 });
+            world.run_until_decision(10);
+        }
+
+        assert!(
+            world.player.pos.x <= 0.8 - MIN_COMBAT_DISTANCE_M + 1e-3,
+            "Approach tunneled through fallen enemy: player.pos = {:?}",
+            world.player.pos
+        );
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn enemies_do_not_overlap_each_other_during_movement() {
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let e1 = crate::state::Enemy::new(1, "E1", Vec2::new(1.5, 0.0), 80, EnemyRole::Engager);
+        let e2 = crate::state::Enemy::new(2, "E2", Vec2::new(1.5, 0.1), 80, EnemyRole::Flanker);
+        let mut world = SimulationWorld::new(player, vec![e1, e2]);
+        assert!(world.enemies[0].pos.distance(world.enemies[1].pos) >= MIN_COMBAT_DISTANCE_M - 1e-4);
+
+        for _ in 0..10 {
+            world.step_tick();
+            assert!(
+                world.enemies[0].pos.distance(world.enemies[1].pos)
+                    >= MIN_COMBAT_DISTANCE_M - 1e-4
+            );
+            for enemy in &world.enemies {
+                assert!(world.player.pos.distance(enemy.pos) >= MIN_COMBAT_DISTANCE_M - 1e-4);
+            }
+        }
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn simulated_1v1_1v2_1v3_combat_validates_grapple_unlock_and_zero_pass_through() {
+        for enemy_count in [1, 2, 3] {
+            for clinch_first in [false, true] {
+                let mut world = SimulationWorld::preset_scenario(enemy_count);
+                let mut grapple_seen = false;
+                let mut grapple_used = false;
+                let mut steps = 0;
+
+                while world.outcome == GameOutcome::Ongoing && steps < 180 {
+                    steps += 1;
+                    let cmds = world.available_commands();
+                    assert!(!cmds.is_empty());
+
+                    let chosen = if clinch_first {
+                        // Clinch-focused fighter: Grapple > Approach (to close in) > KravStrike > Strike > GuardCounter
+                        cmds.iter()
+                            .find(|c| matches!(c, PlayerCommand::Grapple { .. }))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Approach { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::KravStrike { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Strike { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::GuardCounter)))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::SelectTarget { .. })))
+                            .unwrap_or(&cmds[0])
+                            .clone()
+                    } else {
+                        // Strike-focused fighter: Grapple > KravStrike > Strike > Approach > GuardCounter
+                        cmds.iter()
+                            .find(|c| matches!(c, PlayerCommand::Grapple { .. }))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::KravStrike { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Strike { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Approach { .. })))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::GuardCounter)))
+                            .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::SelectTarget { .. })))
+                            .unwrap_or(&cmds[0])
+                            .clone()
+                    };
+
+                    if cmds.iter().any(|c| matches!(c, PlayerCommand::Grapple { .. })) {
+                        grapple_seen = true;
+                    }
+                    if matches!(chosen, PlayerCommand::Grapple { .. }) {
+                        grapple_used = true;
+                    }
+
+                    world.apply_command(chosen);
+                    world.run_until_decision(20);
+
+                    // Invariant: no pass-through / overlap with ANY enemy (active or neutralized)
+                    for enemy in &world.enemies {
+                        let d = world.player.pos.distance(enemy.pos);
+                        assert!(
+                            d >= MIN_COMBAT_DISTANCE_M - 1e-4,
+                            "1v{enemy_count} step {steps}: player-enemy #{} distance {d:.3} < {MIN_COMBAT_DISTANCE_M}",
+                            enemy.id
+                        );
+                    }
+                    for i in 0..world.enemies.len() {
+                        for j in (i + 1)..world.enemies.len() {
+                            let d = world.enemies[i].pos.distance(world.enemies[j].pos);
+                            assert!(
+                                d >= MIN_COMBAT_DISTANCE_M - 1e-4,
+                                "1v{enemy_count} step {steps}: enemy-enemy distance {d:.3} < {MIN_COMBAT_DISTANCE_M}"
+                            );
+                        }
+                    }
+                }
+
+                assert!(
+                    world.is_healthy(),
+                    "1v{enemy_count} (clinch_first={clinch_first}) produced anomalies: {:?}",
+                    world.anomalies()
+                );
+                eprintln!(
+                    "[SIM 1v{enemy_count} clinch={clinch_first}] steps={steps}, outcome={:?}, grapple_seen={grapple_seen}, grapple_used={grapple_used}, player_hp={}",
+                    world.outcome, world.player.hp
+                );
+                if clinch_first && enemy_count == 1 {
+                    assert!(grapple_seen, "1v1 clinch_first must unlock Grapple");
+                    assert!(grapple_used, "1v1 clinch_first must execute Grapple");
+                }
+            }
+        }
     }
 }

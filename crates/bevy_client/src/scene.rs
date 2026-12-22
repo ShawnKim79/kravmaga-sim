@@ -39,7 +39,7 @@ pub struct RangeRingAnchor;
 
 /// Range ring metadata `(radius_m, inner_thickness_m, srgb_color)`.
 pub const TACTICAL_RINGS: [(f32, f32, [f32; 3]); 4] = [
-    (GRAPPLE_RANGE_M, 0.024, [0.92, 0.30, 0.82]),      // 0.5m Grapple / Clinch
+    (GRAPPLE_RANGE_M, 0.024, [0.92, 0.30, 0.82]),      // Grapple / Clinch
     (CLOSE_COMBAT_RANGE_M, 0.026, [0.98, 0.72, 0.18]), // 1.0m Close-combat
     (MELEE_RANGE_M, 0.030, [0.96, 0.28, 0.26]),        // 1.5m Melee strike
     (ESCAPE_DISTANCE_M, 0.036, [0.22, 0.88, 0.56]),    // 4.0m Escape window

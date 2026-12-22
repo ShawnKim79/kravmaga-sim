@@ -5,17 +5,17 @@ use crate::state::{
     Enemy, EnemyState, HitReactionKind, Player, PlayerState, StrikeTechnique, StrikeZone, Vec2,
 };
 
-/// Minimum physical separation (meters) so entities never overlap at `0.0m`.
-pub const MIN_COMBAT_DISTANCE_M: f32 = 0.35;
+/// Minimum physical separation (meters) so entities never overlap (3D humanoid shoulder/torso clearance).
+pub const MIN_COMBAT_DISTANCE_M: f32 = 0.60;
 
-/// Half-extent (meters) of the playable dojo floor clamping knockback displacement.
+/// Half-extent (meters) of the playable dojo floor clamping movement and knockback displacement.
 pub const ARENA_HALF_EXTENT_M: f32 = 6.5;
 
 /// Close-quarters engagement threshold (meters): enemies within `1.0m` must attack or defend.
 pub const CLOSE_COMBAT_RANGE_M: f32 = 1.0;
 
-/// Grapple / clinch threshold (meters): within `0.5m`, grappling is available alongside strike/guard.
-pub const GRAPPLE_RANGE_M: f32 = 0.5;
+/// Grapple / clinch threshold (meters): within `0.85m`, grappling is available alongside strike/guard.
+pub const GRAPPLE_RANGE_M: f32 = 0.85;
 
 /// Maximum melee strike distance in meters.
 pub const MELEE_RANGE_M: f32 = 1.5;
@@ -368,6 +368,17 @@ fn resolve_strike_with_spec(
 /// Pushes an active enemy away from `player_pos` along the player->enemy vector,
 /// clamped to `[-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M]`.
 pub fn apply_knockback(player_pos: Vec2, enemy: &mut Enemy, knockback_m: f32) {
+    apply_knockback_with_obstacles(player_pos, enemy, knockback_m, &[]);
+}
+
+/// Pushes an active enemy away from `player_pos` along the player->enemy vector while
+/// respecting obstacle collisions (other enemies, including neutralized ones) and arena bounds.
+pub fn apply_knockback_with_obstacles(
+    player_pos: Vec2,
+    enemy: &mut Enemy,
+    knockback_m: f32,
+    obstacles: &[Vec2],
+) {
     if !enemy.is_active() || knockback_m <= 0.0 {
         return;
     }
@@ -379,10 +390,8 @@ pub fn apply_knockback(player_pos: Vec2, enemy: &mut Enemy, knockback_m: f32) {
     } else {
         (1.0, 0.0)
     };
-    enemy.pos = Vec2::new(
-        (enemy.pos.x + nx * knockback_m).clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
-        (enemy.pos.y + ny * knockback_m).clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
-    );
+    let desired = Vec2::new(enemy.pos.x + nx * knockback_m, enemy.pos.y + ny * knockback_m);
+    enemy.pos = move_with_collision(enemy.pos, desired, obstacles, MIN_COMBAT_DISTANCE_M);
 }
 
 fn apply_damage_and_stagger(
@@ -429,21 +438,154 @@ pub fn resolve_player_grapple(player: &Player, enemy: &mut Enemy) -> GrappleReso
     }
 }
 
-/// Enforces `MIN_COMBAT_DISTANCE_M` between the player and every active enemy so `0.0m` overlap never occurs.
-pub fn enforce_min_separation(player_pos: Vec2, enemies: &mut [Enemy]) {
-    for enemy in enemies {
-        if !enemy.is_active() {
-            continue;
+/// Clamps a 2D world coordinate to the playable dojo bounds `[-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M]`.
+pub fn clamp_to_arena(pos: Vec2) -> Vec2 {
+    Vec2::new(
+        pos.x.clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
+        pos.y.clamp(-ARENA_HALF_EXTENT_M, ARENA_HALF_EXTENT_M),
+    )
+}
+
+/// Moves a circle from `start` toward `desired_end` using small sub-steps so it cannot tunnel
+/// through any obstacle in `obstacles`, sliding along obstacle surfaces on glancing contact and
+/// stopping cleanly on head-on contact. Always clamps to arena bounds.
+pub fn move_with_collision(
+    start: Vec2,
+    desired_end: Vec2,
+    obstacles: &[Vec2],
+    min_sep: f32,
+) -> Vec2 {
+    let total_dx = desired_end.x - start.x;
+    let total_dy = desired_end.y - start.y;
+    let total_dist = (total_dx * total_dx + total_dy * total_dy).sqrt();
+    if total_dist <= f32::EPSILON {
+        return clamp_to_arena(start);
+    }
+
+    let dir_x = total_dx / total_dist;
+    let dir_y = total_dy / total_dist;
+
+    // Sub-step size much smaller than min_sep prevents tunneling through obstacles.
+    const MAX_SUBSTEP_M: f32 = 0.04;
+    let steps = ((total_dist / MAX_SUBSTEP_M).ceil() as usize).max(1);
+    let step_len = total_dist / (steps as f32);
+
+    let mut cur = start;
+    for _ in 0..steps {
+        let mut next = Vec2::new(cur.x + dir_x * step_len, cur.y + dir_y * step_len);
+
+        // Resolve overlaps against all obstacles (2 passes handle corner wedges cleanly).
+        for _ in 0..2 {
+            for &obs in obstacles {
+                let ox = next.x - obs.x;
+                let oy = next.y - obs.y;
+                let dist = (ox * ox + oy * oy).sqrt();
+                if dist < min_sep {
+                    let (nx, ny) = if dist > f32::EPSILON {
+                        (ox / dist, oy / dist)
+                    } else {
+                        (-dir_x, -dir_y)
+                    };
+                    next = Vec2::new(obs.x + nx * min_sep, obs.y + ny * min_sep);
+                }
+            }
         }
-        let dx = enemy.pos.x - player_pos.x;
-        let dy = enemy.pos.y - player_pos.y;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < MIN_COMBAT_DISTANCE_M {
-            if dist <= f32::EPSILON {
-                enemy.pos = Vec2::new(player_pos.x + MIN_COMBAT_DISTANCE_M, player_pos.y);
-            } else {
-                let scale = MIN_COMBAT_DISTANCE_M / dist;
-                enemy.pos = Vec2::new(player_pos.x + dx * scale, player_pos.y + dy * scale);
+
+        next = clamp_to_arena(next);
+
+        // If blocked head-on (no forward progress along intended direction), stop moving.
+        let moved_x = next.x - cur.x;
+        let moved_y = next.y - cur.y;
+        let forward_progress = moved_x * dir_x + moved_y * dir_y;
+        if forward_progress <= 1e-4 {
+            break;
+        }
+        cur = next;
+    }
+
+    cur
+}
+
+/// Enforces `MIN_COMBAT_DISTANCE_M` between the player and every enemy (including `Neutralized`
+/// enemies so fallen bodies remain impassable) as well as between pairs of enemies, clamping all
+/// resulting positions inside the arena bounds.
+pub fn enforce_min_separation(player_pos: &mut Vec2, enemies: &mut [Enemy]) {
+    *player_pos = clamp_to_arena(*player_pos);
+    for e in enemies.iter_mut() {
+        e.pos = clamp_to_arena(e.pos);
+    }
+
+    // Multiple relaxation passes resolve multi-body chains cleanly.
+    for _ in 0..4 {
+        // 1. Player vs every enemy (active and neutralized)
+        for enemy in enemies.iter_mut() {
+            let dx = enemy.pos.x - player_pos.x;
+            let dy = enemy.pos.y - player_pos.y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < MIN_COMBAT_DISTANCE_M {
+                let (nx, ny) = if dist > f32::EPSILON {
+                    (dx / dist, dy / dist)
+                } else {
+                    (1.0, 0.0)
+                };
+                let push = MIN_COMBAT_DISTANCE_M - dist;
+                if enemy.is_active() {
+                    enemy.pos = clamp_to_arena(Vec2::new(
+                        enemy.pos.x + nx * push,
+                        enemy.pos.y + ny * push,
+                    ));
+                } else {
+                    // Fallen enemy stays put; push the player out instead.
+                    *player_pos = clamp_to_arena(Vec2::new(
+                        player_pos.x - nx * push,
+                        player_pos.y - ny * push,
+                    ));
+                }
+            }
+        }
+
+        // 2. Enemy vs Enemy
+        let n = enemies.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = enemies[j].pos.x - enemies[i].pos.x;
+                let dy = enemies[j].pos.y - enemies[i].pos.y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < MIN_COMBAT_DISTANCE_M {
+                    let (nx, ny) = if dist > f32::EPSILON {
+                        (dx / dist, dy / dist)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    let push = MIN_COMBAT_DISTANCE_M - dist;
+                    let i_active = enemies[i].is_active();
+                    let j_active = enemies[j].is_active();
+                    match (i_active, j_active) {
+                        (true, false) => {
+                            enemies[i].pos = clamp_to_arena(Vec2::new(
+                                enemies[i].pos.x - nx * push,
+                                enemies[i].pos.y - ny * push,
+                            ));
+                        }
+                        (false, true) => {
+                            enemies[j].pos = clamp_to_arena(Vec2::new(
+                                enemies[j].pos.x + nx * push,
+                                enemies[j].pos.y + ny * push,
+                            ));
+                        }
+                        _ => {
+                            let half = push * 0.5;
+                            enemies[i].pos = clamp_to_arena(Vec2::new(
+                                enemies[i].pos.x - nx * half,
+                                enemies[i].pos.y - ny * half,
+                            ));
+                            enemies[j].pos = clamp_to_arena(Vec2::new(
+                                enemies[j].pos.x + nx * half,
+                                enemies[j].pos.y + ny * half,
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

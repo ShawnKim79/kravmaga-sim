@@ -47,8 +47,8 @@ pub struct SimulationWorld {
 
 impl SimulationWorld {
     /// Creates a new scenario with the given player and enemy initial states.
-    pub fn new(player: Player, mut enemies: Vec<Enemy>) -> Self {
-        enforce_min_separation(player.pos, &mut enemies);
+    pub fn new(mut player: Player, mut enemies: Vec<Enemy>) -> Self {
+        enforce_min_separation(&mut player.pos, &mut enemies);
         let mut world = Self {
             tick: 0,
             player,
@@ -254,6 +254,22 @@ impl SimulationWorld {
                 technique,
                 after_feint,
             );
+            let raw_knockback_m = pos_before.distance(self.enemies[idx].pos);
+            if raw_knockback_m > 0.0 {
+                let obstacles: Vec<Vec2> = self
+                    .enemies
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(_, e)| e.pos)
+                    .collect();
+                self.enemies[idx].pos = combat::move_with_collision(
+                    pos_before,
+                    self.enemies[idx].pos,
+                    &obstacles,
+                    combat::MIN_COMBAT_DISTANCE_M,
+                );
+            }
             let knockback_m = pos_before.distance(self.enemies[idx].pos);
             let hp_after = self.enemies[idx].hp;
             let next_state = enemy_state_label(&self.enemies[idx].state);
@@ -280,7 +296,7 @@ impl SimulationWorld {
             }
 
             if knockback_m > 0.0 {
-                enforce_min_separation(self.player.pos, &mut self.enemies);
+                enforce_min_separation(&mut self.player.pos, &mut self.enemies);
                 self.update_body_blocks();
             }
             res
