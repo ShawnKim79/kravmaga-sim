@@ -421,6 +421,92 @@ pub fn player_guard_pose() -> EnemyPoseSpec {
     }
 }
 
+/// Maps a canonical `PlayerState` label (live or replay) to its articulated VF1 humanoid pose.
+pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
+    match label {
+        "OBSERVE" | "TARGET_SELECT" => player_guard_pose(),
+        "APPROACH" => pose_and_style_for_state_label("ADVANCE").pose,
+        "STRIKE" => pose_and_style_for_state_label("STRIKE").pose,
+        "STRIKE_PALM_HEEL" => pose_and_style_for_state_label("STRIKE_PALM_HEEL").pose,
+        "STRIKE_PUSH_KICK" => pose_and_style_for_state_label("STRIKE_PUSH_KICK").pose,
+        "STRIKE_GROIN_KICK" => pose_and_style_for_state_label("STRIKE_GROIN_KICK").pose,
+        "STRIKE_ELBOW" => pose_and_style_for_state_label("STRIKE_ELBOW").pose,
+        "FEINT" => EnemyPoseSpec {
+            hip_offset_y: -0.03,
+            lunge_offset_z: -0.10,
+            torso_pitch_rad: -0.16,
+            torso_yaw_rad: -0.18,
+            torso_roll_rad: -0.04,
+            waist_euler: [-0.06, -0.16, -0.02],
+            head_euler: [0.16, 0.30, 0.02],
+            left_arm_euler: [1.38, -0.18, 0.16],
+            right_arm_euler: [0.98, 0.30, -0.24],
+            left_elbow_pitch_rad: 0.72,
+            right_elbow_pitch_rad: 1.54,
+            left_hip_euler: [0.62, -0.12, -0.08],
+            right_hip_euler: [-0.22, 0.14, 0.08],
+            left_knee_pitch_rad: -0.78,
+            right_knee_pitch_rad: -0.34,
+        },
+        "GRAPPLE" => pose_and_style_for_state_label("GRAPPLE").pose,
+        "GUARD_COUNTER" => pose_and_style_for_state_label("GUARD").pose,
+        "PARRY_SLIP" => EnemyPoseSpec {
+            hip_offset_y: -0.05,
+            lunge_offset_z: -0.04,
+            torso_pitch_rad: -0.12,
+            torso_yaw_rad: -0.26,
+            torso_roll_rad: -0.16,
+            waist_euler: [-0.06, -0.18, -0.08],
+            head_euler: [0.16, 0.42, 0.18],
+            left_arm_euler: [1.44, -0.46, 0.38],
+            right_arm_euler: [1.36, 0.34, -0.30],
+            left_elbow_pitch_rad: 1.22,
+            right_elbow_pitch_rad: 1.56,
+            left_hip_euler: [0.58, -0.12, -0.16],
+            right_hip_euler: [-0.18, 0.14, 0.18],
+            left_knee_pitch_rad: -0.80,
+            right_knee_pitch_rad: -0.46,
+        },
+        "RECOVERY" => pose_and_style_for_state_label("RECOVER").pose,
+        "STAGGER" => pose_and_style_for_state_label("STAGGER_SNAP_BACK").pose,
+        "TURN_HEAD" => EnemyPoseSpec {
+            hip_offset_y: -0.02,
+            lunge_offset_z: 0.0,
+            torso_pitch_rad: -0.06,
+            torso_yaw_rad: 0.30,
+            torso_roll_rad: 0.0,
+            waist_euler: [-0.03, 0.24, 0.0],
+            head_euler: [0.06, 0.62, 0.0],
+            left_arm_euler: [0.96, -0.24, 0.22],
+            right_arm_euler: [0.88, 0.28, -0.22],
+            left_elbow_pitch_rad: 1.44,
+            right_elbow_pitch_rad: 1.52,
+            left_hip_euler: [0.48, -0.12, -0.08],
+            right_hip_euler: [-0.24, 0.14, 0.10],
+            left_knee_pitch_rad: -0.70,
+            right_knee_pitch_rad: -0.36,
+        },
+        "INTERCEPT_REACT" => EnemyPoseSpec {
+            hip_offset_y: -0.06,
+            lunge_offset_z: 0.06,
+            torso_pitch_rad: -0.14,
+            torso_yaw_rad: -0.34,
+            torso_roll_rad: 0.06,
+            waist_euler: [-0.08, -0.24, 0.04],
+            head_euler: [0.16, 0.52, -0.06],
+            left_arm_euler: [1.62, -0.38, 0.34],
+            right_arm_euler: [1.58, 0.42, -0.34],
+            left_elbow_pitch_rad: 1.46,
+            right_elbow_pitch_rad: 1.50,
+            left_hip_euler: [0.56, -0.12, -0.12],
+            right_hip_euler: [-0.12, 0.14, 0.12],
+            left_knee_pitch_rad: -0.86,
+            right_knee_pitch_rad: -0.58,
+        },
+        _ => player_guard_pose(),
+    }
+}
+
 /// Maps a canonical state label (as stored in `ReplayFrame` snapshots and combat logs)
 /// to its 3D color and articulated VF1 humanoid pose.
 pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
@@ -936,6 +1022,49 @@ pub struct EnemyTargetHighlight {
 #[derive(Component, Debug, Clone)]
 pub struct PlayerVisualRoot {
     pub body_material: Handle<StandardMaterial>,
+    pub current_pose: EnemyPoseSpec,
+}
+
+/// Pelvis/hip whole-body pose pivot child of [`PlayerVisualRoot`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerPosePivot;
+
+/// Upper torso / waist twist joint child of [`PlayerPosePivot`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerTorsoJoint;
+
+/// Head & neck joint child of [`PlayerTorsoJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerHeadJoint;
+
+/// Left or right shoulder joint child of [`PlayerTorsoJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerArmJoint {
+    pub is_left: bool,
+}
+
+/// Left or right elbow joint child of [`PlayerArmJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerElbowJoint {
+    pub is_left: bool,
+}
+
+/// Left or right hip joint child of [`PlayerPosePivot`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerHipJoint {
+    pub is_left: bool,
+}
+
+/// Left or right knee joint child of [`PlayerHipJoint`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerKneeJoint {
+    pub is_left: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RigJointOwner {
+    Enemy(EntityId),
+    Player,
 }
 
 /// Builds a flat-shaded Bevy 0.15 `Mesh` from indexed `TriangleList` geometry via
@@ -1240,23 +1369,27 @@ impl HumanoidMeshAssets {
 
 /// Shared builder for spawning the multi-segment VF1 humanoid rig under a root entity.
 ///
-/// When `enemy_id` is `Some(id)`, joint entities receive `EnemyPosePivot`, `EnemyTorsoJoint`,
-/// `EnemyHeadJoint`, `EnemyArmJoint`, `EnemyElbowJoint`, `EnemyHipJoint`, and `EnemyKneeJoint`
-/// components for real-time & replay animation.
+/// Inserts `Enemy*Joint` components for [`RigJointOwner::Enemy`] or `Player*Joint` components
+/// for [`RigJointOwner::Player`] so real-time & replay animation drives each rig independently.
 fn spawn_vf1_rig_hierarchy(
     root: &mut ChildBuilder,
     assets: &HumanoidMeshAssets,
     body_mat: Handle<StandardMaterial>,
     role_mat: Option<Handle<StandardMaterial>>,
     pose: &EnemyPoseSpec,
-    enemy_id: Option<EntityId>,
+    owner: RigJointOwner,
 ) {
     let mut pivot_cmd = root.spawn((
         Transform::from_translation(pose.pivot_translation()).with_rotation(pose.pivot_rotation()),
         Visibility::Inherited,
     ));
-    if let Some(id) = enemy_id {
-        pivot_cmd.insert(EnemyPosePivot { enemy_id: id });
+    match owner {
+        RigJointOwner::Enemy(id) => {
+            pivot_cmd.insert(EnemyPosePivot { enemy_id: id });
+        }
+        RigJointOwner::Player => {
+            pivot_cmd.insert(PlayerPosePivot);
+        }
     }
 
     pivot_cmd.with_children(|pivot| {
@@ -1281,11 +1414,16 @@ fn spawn_vf1_rig_hierarchy(
                 Transform::from_xyz(hip_x, HIP_PIVOT_Y, 0.0).with_rotation(hip_rot),
                 Visibility::Inherited,
             ));
-            if let Some(id) = enemy_id {
-                hip_cmd.insert(EnemyHipJoint {
-                    enemy_id: id,
-                    is_left,
-                });
+            match owner {
+                RigJointOwner::Enemy(id) => {
+                    hip_cmd.insert(EnemyHipJoint {
+                        enemy_id: id,
+                        is_left,
+                    });
+                }
+                RigJointOwner::Player => {
+                    hip_cmd.insert(PlayerHipJoint { is_left });
+                }
             }
             hip_cmd.with_children(|hip| {
                 hip.spawn((
@@ -1303,11 +1441,16 @@ fn spawn_vf1_rig_hierarchy(
                     Transform::from_xyz(0.0, -THIGH_LEN_M, 0.0).with_rotation(knee_rot),
                     Visibility::Inherited,
                 ));
-                if let Some(id) = enemy_id {
-                    knee_cmd.insert(EnemyKneeJoint {
-                        enemy_id: id,
-                        is_left,
-                    });
+                match owner {
+                    RigJointOwner::Enemy(id) => {
+                        knee_cmd.insert(EnemyKneeJoint {
+                            enemy_id: id,
+                            is_left,
+                        });
+                    }
+                    RigJointOwner::Player => {
+                        knee_cmd.insert(PlayerKneeJoint { is_left });
+                    }
                 }
                 knee_cmd.with_children(|knee| {
                     knee.spawn((
@@ -1334,8 +1477,13 @@ fn spawn_vf1_rig_hierarchy(
             Transform::from_xyz(0.0, WAIST_PIVOT_Y, 0.0).with_rotation(pose.waist_rotation()),
             Visibility::Inherited,
         ));
-        if let Some(id) = enemy_id {
-            torso_cmd.insert(EnemyTorsoJoint { enemy_id: id });
+        match owner {
+            RigJointOwner::Enemy(id) => {
+                torso_cmd.insert(EnemyTorsoJoint { enemy_id: id });
+            }
+            RigJointOwner::Player => {
+                torso_cmd.insert(PlayerTorsoJoint);
+            }
         }
 
         torso_cmd.with_children(|torso| {
@@ -1357,8 +1505,13 @@ fn spawn_vf1_rig_hierarchy(
                 Transform::from_xyz(0.0, HEAD_PIVOT_Y, 0.0).with_rotation(pose.head_rotation()),
                 Visibility::Inherited,
             ));
-            if let Some(id) = enemy_id {
-                head_cmd.insert(EnemyHeadJoint { enemy_id: id });
+            match owner {
+                RigJointOwner::Enemy(id) => {
+                    head_cmd.insert(EnemyHeadJoint { enemy_id: id });
+                }
+                RigJointOwner::Player => {
+                    head_cmd.insert(PlayerHeadJoint);
+                }
             }
             head_cmd.with_children(|head| {
                 head.spawn((
@@ -1382,11 +1535,16 @@ fn spawn_vf1_rig_hierarchy(
                     Transform::from_xyz(shoulder_x, SHOULDER_PIVOT_Y, 0.0).with_rotation(arm_rot),
                     Visibility::Inherited,
                 ));
-                if let Some(id) = enemy_id {
-                    shoulder_cmd.insert(EnemyArmJoint {
-                        enemy_id: id,
-                        is_left,
-                    });
+                match owner {
+                    RigJointOwner::Enemy(id) => {
+                        shoulder_cmd.insert(EnemyArmJoint {
+                            enemy_id: id,
+                            is_left,
+                        });
+                    }
+                    RigJointOwner::Player => {
+                        shoulder_cmd.insert(PlayerArmJoint { is_left });
+                    }
                 }
                 shoulder_cmd.with_children(|shoulder| {
                     shoulder.spawn((
@@ -1404,11 +1562,16 @@ fn spawn_vf1_rig_hierarchy(
                         Transform::from_xyz(0.0, -UPPER_ARM_LEN_M, 0.0).with_rotation(elbow_rot),
                         Visibility::Inherited,
                     ));
-                    if let Some(id) = enemy_id {
-                        elbow_cmd.insert(EnemyElbowJoint {
-                            enemy_id: id,
-                            is_left,
-                        });
+                    match owner {
+                        RigJointOwner::Enemy(id) => {
+                            elbow_cmd.insert(EnemyElbowJoint {
+                                enemy_id: id,
+                                is_left,
+                            });
+                        }
+                        RigJointOwner::Player => {
+                            elbow_cmd.insert(PlayerElbowJoint { is_left });
+                        }
                     }
                     elbow_cmd.with_children(|elbow| {
                         elbow.spawn((
@@ -1489,7 +1652,7 @@ pub fn spawn_enemy_humanoid(
                 body_mat,
                 Some(role_mat),
                 &spec.pose,
-                Some(enemy_id),
+                RigJointOwner::Enemy(enemy_id),
             );
         })
         .id()
@@ -1516,12 +1679,20 @@ pub fn spawn_player_humanoid(
         .spawn((
             PlayerVisualRoot {
                 body_material: body_mat.clone(),
+                current_pose: guard_pose,
             },
             initial_transform,
-            Visibility::Hidden,
+            Visibility::Visible,
         ))
         .with_children(|root| {
-            spawn_vf1_rig_hierarchy(root, assets, body_mat, None, &guard_pose, None);
+            spawn_vf1_rig_hierarchy(
+                root,
+                assets,
+                body_mat,
+                None,
+                &guard_pose,
+                RigJointOwner::Player,
+            );
         })
         .id()
 }

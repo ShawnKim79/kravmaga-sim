@@ -207,6 +207,13 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
         }
         PlayerCommand::SelectTarget { target_id } => {
             world.player.target_id = Some(target_id);
+            if let Some(target) = world
+                .enemies
+                .iter()
+                .find(|e| e.id == target_id && e.is_active())
+            {
+                world.player.look_angle_deg = world.player.pos.angle_to_deg(target.pos);
+            }
             world.player.state = PlayerState::Observe;
         }
         PlayerCommand::Approach { target_id } => {
@@ -1217,5 +1224,36 @@ mod tests {
                 reaction: HitReactionKind::GroinClutch,
             }
         );
+    }
+
+    #[test]
+    fn select_target_aligns_look_angle_to_zero_relative_bearing() {
+        use crate::fov::relative_bearing_deg;
+
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let e1 = crate::state::Enemy::new(1, "Alpha", Vec2::new(2.0, 0.0), 80, EnemyRole::Engager);
+        let e2 = crate::state::Enemy::new(2, "Bravo", Vec2::new(1.5, 1.5), 80, EnemyRole::Flanker);
+        let mut dead = crate::state::Enemy::new(3, "Down", Vec2::new(0.0, -2.0), 0, EnemyRole::Circler);
+        dead.state = EnemyState::Neutralized;
+        let mut world = SimulationWorld::new(player, vec![e1, e2, dead]);
+
+        // Selecting active enemy #2 at (1.5, 1.5) sets look_angle_deg to +45° (0° relative bearing).
+        world.apply_command(PlayerCommand::SelectTarget { target_id: 2 });
+        assert_eq!(world.player.target_id, Some(2));
+        let bearing = relative_bearing_deg(
+            world.player.pos,
+            world.player.look_angle_deg,
+            world.enemies[1].pos,
+        );
+        assert!(
+            bearing.abs() < 1e-4,
+            "SelectTarget must align relative bearing to 0°, got {bearing:.5}°"
+        );
+        assert!((world.player.look_angle_deg - 45.0).abs() < 1e-4);
+
+        // Selecting an inactive enemy must not alter look_angle_deg.
+        let prev_angle = world.player.look_angle_deg;
+        world.apply_command(PlayerCommand::SelectTarget { target_id: 3 });
+        assert!((world.player.look_angle_deg - prev_angle).abs() < 1e-5);
     }
 }

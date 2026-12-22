@@ -20,11 +20,12 @@ use crate::coords::{
     DEFAULT_ASPECT_RATIO, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    player_state_color_from_label, player_state_short_label, pose_and_style_for_enemy_state,
-    pose_and_style_for_state_label, spawn_enemy_humanoid, spawn_player_humanoid, EnemyArmJoint,
-    EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot,
-    EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets,
-    PlayerVisualRoot,
+    player_pose_for_state_label, player_state_color_from_label, player_state_short_label,
+    pose_and_style_for_enemy_state, pose_and_style_for_state_label, spawn_enemy_humanoid,
+    spawn_player_humanoid, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint,
+    EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot,
+    EnemyVisualSpec, HumanoidMeshAssets, PlayerArmJoint, PlayerElbowJoint, PlayerHeadJoint,
+    PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
 
@@ -175,13 +176,23 @@ pub fn setup_3d_scene(
             }
         });
 
-    // Primary Camera3d with ±55° (= 110°) horizontal FOV converted to vertical FOV
-    let initial_cam_tf = first_person_camera_transform(
-        client.world.player.pos,
-        client.world.player.look_angle_deg,
-    );
-    let initial_vfov =
-        vertical_fov_from_horizontal_deg(PLAYER_HORIZONTAL_FOV_DEG, DEFAULT_ASPECT_RATIO);
+    // Primary Camera3d (defaults to tight 3rd-person over-the-shoulder view; `C` toggles 1st-person ±55° FOV)
+    let (initial_cam_tf, initial_vfov) = match client.live_camera {
+        LiveCameraMode::FirstPerson => (
+            first_person_camera_transform(
+                client.world.player.pos,
+                client.world.player.look_angle_deg,
+            ),
+            vertical_fov_from_horizontal_deg(PLAYER_HORIZONTAL_FOV_DEG, DEFAULT_ASPECT_RATIO),
+        ),
+        LiveCameraMode::ThirdPerson => (
+            third_person_camera_transform(
+                client.world.player.pos,
+                client.world.player.look_angle_deg,
+            ),
+            60.0_f32.to_radians(),
+        ),
+    };
     commands.spawn((
         MainSceneCamera,
         Camera3d::default(),
@@ -282,7 +293,7 @@ pub fn sync_3d_world_visuals(
         ),
     >,
     mut player_q: Query<
-        (&PlayerVisualRoot, &mut Transform, &mut Visibility),
+        (&mut PlayerVisualRoot, &mut Transform, &mut Visibility),
         (
             Without<MainSceneCamera>,
             Without<EnemyVisualRoot>,
@@ -297,24 +308,44 @@ pub fn sync_3d_world_visuals(
             Without<RangeRingAnchor>,
         ),
     >,
-    mut enemy_joints: Query<
-        (
-            &mut Transform,
-            Option<&EnemyPosePivot>,
-            Option<&EnemyTorsoJoint>,
-            Option<&EnemyHeadJoint>,
-            Option<&EnemyArmJoint>,
-            Option<&EnemyElbowJoint>,
-            Option<&EnemyHipJoint>,
-            Option<&EnemyKneeJoint>,
-        ),
-        (
-            Without<MainSceneCamera>,
-            Without<PlayerVisualRoot>,
-            Without<RangeRingAnchor>,
-            Without<EnemyVisualRoot>,
-        ),
-    >,
+    mut joints: ParamSet<(
+        Query<
+            (
+                &mut Transform,
+                Option<&EnemyPosePivot>,
+                Option<&EnemyTorsoJoint>,
+                Option<&EnemyHeadJoint>,
+                Option<&EnemyArmJoint>,
+                Option<&EnemyElbowJoint>,
+                Option<&EnemyHipJoint>,
+                Option<&EnemyKneeJoint>,
+            ),
+            (
+                Without<MainSceneCamera>,
+                Without<PlayerVisualRoot>,
+                Without<RangeRingAnchor>,
+                Without<EnemyVisualRoot>,
+            ),
+        >,
+        Query<
+            (
+                &mut Transform,
+                Option<&PlayerPosePivot>,
+                Option<&PlayerTorsoJoint>,
+                Option<&PlayerHeadJoint>,
+                Option<&PlayerArmJoint>,
+                Option<&PlayerElbowJoint>,
+                Option<&PlayerHipJoint>,
+                Option<&PlayerKneeJoint>,
+            ),
+            (
+                Without<MainSceneCamera>,
+                Without<PlayerVisualRoot>,
+                Without<RangeRingAnchor>,
+                Without<EnemyVisualRoot>,
+            ),
+        >,
+    )>,
     mut target_highlights: Query<(&EnemyTargetHighlight, &mut Visibility), Without<PlayerVisualRoot>>,
 ) {
     client.sync_mode_transition();
@@ -414,7 +445,9 @@ pub fn sync_3d_world_visuals(
     let show_player_body =
         client.is_replay_mode() || client.live_camera == LiveCameraMode::ThirdPerson;
     let desired_player_rot = look_quat_from_angle_deg(look_angle_deg);
-    for (p_root, mut p_tf, mut p_vis) in &mut player_q {
+    let desired_player_pose = player_pose_for_state_label(&player_state_code);
+    let mut active_player_pose = None;
+    for (mut p_root, mut p_tf, mut p_vis) in &mut player_q {
         *p_vis = if show_player_body {
             Visibility::Visible
         } else {
@@ -422,6 +455,8 @@ pub fn sync_3d_world_visuals(
         };
         p_tf.translation = p_tf.translation.lerp(player_ground_3d, blend);
         p_tf.rotation = p_tf.rotation.slerp(desired_player_rot, blend);
+        p_root.current_pose = p_root.current_pose.lerp(desired_player_pose, blend);
+        active_player_pose = Some(p_root.current_pose);
         if let Some(mat) = materials.get_mut(&p_root.body_material) {
             mat.base_color = player_state_color_from_label(&player_state_code);
         }
@@ -511,7 +546,7 @@ pub fn sync_3d_world_visuals(
         }
     }
 
-    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut enemy_joints {
+    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints.p0() {
         if let Some(pivot) = pivot {
             if let Some(pose) = interpolated_poses.get(&pivot.enemy_id) {
                 j_tf.translation = pose.pivot_translation();
@@ -551,6 +586,43 @@ pub fn sync_3d_world_visuals(
             }
         } else if let Some(knee) = knee {
             if let Some(pose) = interpolated_poses.get(&knee.enemy_id) {
+                j_tf.rotation = if knee.is_left {
+                    pose.left_knee_rotation()
+                } else {
+                    pose.right_knee_rotation()
+                };
+            }
+        }
+    }
+
+    if let Some(pose) = active_player_pose {
+        for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints.p1() {
+            if pivot.is_some() {
+                j_tf.translation = pose.pivot_translation();
+                j_tf.rotation = pose.pivot_rotation();
+            } else if torso.is_some() {
+                j_tf.rotation = pose.waist_rotation();
+            } else if head.is_some() {
+                j_tf.rotation = pose.head_rotation();
+            } else if let Some(arm) = arm {
+                j_tf.rotation = if arm.is_left {
+                    pose.left_arm_rotation()
+                } else {
+                    pose.right_arm_rotation()
+                };
+            } else if let Some(elbow) = elbow {
+                j_tf.rotation = if elbow.is_left {
+                    pose.left_elbow_rotation()
+                } else {
+                    pose.right_elbow_rotation()
+                };
+            } else if let Some(hip) = hip {
+                j_tf.rotation = if hip.is_left {
+                    pose.left_hip_rotation()
+                } else {
+                    pose.right_hip_rotation()
+                };
+            } else if let Some(knee) = knee {
                 j_tf.rotation = if knee.is_left {
                     pose.left_knee_rotation()
                 } else {

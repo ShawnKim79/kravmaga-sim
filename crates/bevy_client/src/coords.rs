@@ -97,12 +97,12 @@ pub fn first_person_camera_transform(player_pos: SimVec2, look_angle_deg: f32) -
     }
 }
 
-/// Builds an over-the-shoulder / elevated 3rd-person tactical camera transform behind the player.
+/// Builds a tight over-the-shoulder 3rd-person tactical camera transform behind the player.
 pub fn third_person_camera_transform(player_pos: SimVec2, look_angle_deg: f32) -> Transform {
-    let anchor = sim_to_world_3d(player_pos, 1.25);
     let forward = forward_dir_from_look_deg(look_angle_deg);
-    let cam_pos = anchor - forward * 3.8 + Vec3::Y * 2.85;
-    let look_target = anchor + forward * 1.4;
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let cam_pos = sim_to_world_3d(player_pos, 1.95) - forward * 1.7 + right * 0.28;
+    let look_target = sim_to_world_3d(player_pos, 1.25) + forward * 1.6;
     Transform::from_translation(cam_pos).looking_at(look_target, Vec3::Y)
 }
 

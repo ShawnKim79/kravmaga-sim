@@ -19,14 +19,17 @@ use game_core::SimulationWorld;
 
 use crate::coords::{
     facing_quat_from_sim, first_person_camera_transform, forward_dir_from_look_deg,
-    look_quat_from_angle_deg, sim_to_world_3d, vertical_fov_from_horizontal_deg, world_3d_to_sim,
-    DEFAULT_ASPECT_RATIO, PLAYER_EYE_HEIGHT_M, PLAYER_HORIZONTAL_FOV_DEG,
+    look_quat_from_angle_deg, sim_to_world_3d, third_person_camera_transform,
+    vertical_fov_from_horizontal_deg, world_3d_to_sim, DEFAULT_ASPECT_RATIO, PLAYER_EYE_HEIGHT_M,
+    PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    player_guard_pose, pose_and_style_for_enemy_state, pose_and_style_for_state_label,
-    validate_pose_biomechanics, validate_rig_global_transforms, EnemyArmJoint, EnemyElbowJoint,
-    EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyPoseSpec,
-    EnemyTorsoJoint, EnemyVisualRoot, HumanoidMeshAssets, PlayerVisualRoot, RigKinematicsMetrics,
+    player_guard_pose, player_pose_for_state_label, pose_and_style_for_enemy_state,
+    pose_and_style_for_state_label, validate_pose_biomechanics, validate_rig_global_transforms,
+    EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot,
+    EnemyPoseSpec, EnemyTorsoJoint, EnemyVisualRoot, HumanoidMeshAssets, PlayerArmJoint,
+    PlayerElbowJoint, PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot,
+    PlayerTorsoJoint, PlayerVisualRoot, RigKinematicsMetrics,
 };
 use crate::scene::{MainSceneCamera, RangeRingAnchor, TACTICAL_RINGS};
 use crate::state::{replay_frame_at, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
@@ -348,21 +351,34 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
     // Initial Startup + Update tick
     app.update();
 
-    // 1. Verify Camera3d eye height (1.65m) and ±55° horizontal FOV projection
+    // 1. Verify default live camera is tight 3rd-person over-the-shoulder view (60° vFOV)
     {
+        assert_eq!(
+            app.world().resource::<ClientState>().live_camera,
+            LiveCameraMode::ThirdPerson
+        );
         let mut cam_q = app
             .world_mut()
             .query_filtered::<(&Transform, &Projection), With<MainSceneCamera>>();
         let (cam_tf, proj) = cam_q.single(app.world());
-        assert!((cam_tf.translation.y - PLAYER_EYE_HEIGHT_M).abs() < 1e-5);
+        let expected_cam = third_person_camera_transform(SimVec2::ZERO, 0.0);
+        assert!(
+            (cam_tf.translation - expected_cam.translation).length() < 1e-5,
+            "default camera must match tight 3rd-person view, got {:?}",
+            cam_tf.translation
+        );
+        assert!((cam_tf.translation.y - 1.95).abs() < 1e-5);
         match proj {
             Projection::Perspective(persp) => {
-                let expected_vfov =
-                    vertical_fov_from_horizontal_deg(PLAYER_HORIZONTAL_FOV_DEG, DEFAULT_ASPECT_RATIO);
-                assert!((persp.fov - expected_vfov).abs() < 1e-5);
+                assert!((persp.fov - 60.0_f32.to_radians()).abs() < 1e-5);
             }
             other => panic!("expected Perspective projection, got {other:?}"),
         }
+
+        let mut p_q = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<PlayerVisualRoot>>();
+        assert_eq!(*p_q.single(app.world()), Visibility::Visible);
     }
 
     // 2. Verify RangeRingAnchor has 4 child ring meshes & Enemy/Player rigs have 15+ articulated segments
@@ -422,7 +438,35 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
         );
     }
 
-    // 3. Toggle 3rd-person live camera ('C') and verify PlayerVisualRoot becomes Visible
+    // 3. Toggle 1st-person live camera ('C') and verify eye height, ±55° hFOV, and hidden PlayerVisualRoot
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.live_camera = LiveCameraMode::FirstPerson;
+        client.snap_visuals = true;
+    }
+    app.update();
+    {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<(&Transform, &Projection), With<MainSceneCamera>>();
+        let (cam_tf, proj) = cam_q.single(app.world());
+        assert!((cam_tf.translation.y - PLAYER_EYE_HEIGHT_M).abs() < 1e-5);
+        match proj {
+            Projection::Perspective(persp) => {
+                let expected_vfov =
+                    vertical_fov_from_horizontal_deg(PLAYER_HORIZONTAL_FOV_DEG, DEFAULT_ASPECT_RATIO);
+                assert!((persp.fov - expected_vfov).abs() < 1e-5);
+            }
+            other => panic!("expected Perspective projection, got {other:?}"),
+        }
+
+        let mut p_q = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<PlayerVisualRoot>>();
+        assert_eq!(*p_q.single(app.world()), Visibility::Hidden);
+    }
+
+    // Toggle back to 3rd-person live camera ('C') and verify PlayerVisualRoot becomes Visible
     {
         let mut client = app.world_mut().resource_mut::<ClientState>();
         client.live_camera = LiveCameraMode::ThirdPerson;
@@ -1315,4 +1359,224 @@ fn switching_opponent_presets_reconciles_enemy_visuals_and_overhead_tags() {
         2
     );
     assert_eq!(sorted_ids(&mut app), (vec![1, 2], vec![1, 2]));
+}
+
+#[test]
+fn third_person_camera_is_tight_over_the_shoulder_and_excludes_rear_enemies() {
+    let player_pos = SimVec2::ZERO;
+    let cam_tf = third_person_camera_transform(player_pos, 0.0);
+    // ~1.7m behind player (-X), height ~1.95m (+Y)
+    assert!((cam_tf.translation.x - (-1.7)).abs() < 1e-4);
+    assert!((cam_tf.translation.y - 1.95).abs() < 1e-4);
+
+    let inv_cam = cam_tf.compute_matrix().inverse();
+    // Forward melee target at (1.5, 0.0) must be well in front (-Z in camera space)
+    let front_in_cam = inv_cam.transform_point3(sim_to_world_3d(SimVec2::new(1.5, 0.0), 1.1));
+    assert!(front_in_cam.z < -2.0, "front enemy must be in camera view, got {front_in_cam:?}");
+
+    // Rear OUT_OF_FOV enemy at (-2.0, 0.0) must lie behind the camera (+Z in camera space)
+    let rear_in_cam = inv_cam.transform_point3(sim_to_world_3d(SimVec2::new(-2.0, 0.0), 1.1));
+    assert!(rear_in_cam.z > 0.0, "rear enemy must stay behind camera, got {rear_in_cam:?}");
+}
+
+#[test]
+fn player_poses_pass_biomechanics_and_articulate_in_headless_app() {
+    use game_core::state::{
+        DefenseState, EngagingState, OffenseState, PlayerState, StrikeTechnique,
+    };
+
+    let all_labels = [
+        "OBSERVE",
+        "APPROACH",
+        "STRIKE",
+        "STRIKE_PALM_HEEL",
+        "STRIKE_PUSH_KICK",
+        "STRIKE_GROIN_KICK",
+        "STRIKE_ELBOW",
+        "FEINT",
+        "GRAPPLE",
+        "GUARD_COUNTER",
+        "PARRY_SLIP",
+        "RECOVERY",
+        "STAGGER",
+        "TURN_HEAD",
+        "INTERCEPT_REACT",
+    ];
+
+    let observe_pose = player_pose_for_state_label("OBSERVE");
+    for label in all_labels {
+        let pose = player_pose_for_state_label(label);
+        validate_pose_biomechanics(&format!("PLAYER_{label}"), &pose, false)
+            .unwrap_or_else(|e| panic!("ROM failed for player pose {label}: {e}"));
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = observe_pose.lerp(pose, t);
+            validate_pose_biomechanics(&format!("PLAYER_OBSERVE->{label}@t={t:.2}"), &mid, false)
+                .unwrap_or_else(|e| panic!("Transition ROM failed for player {label}@{t}: {e}"));
+        }
+    }
+
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "SparPartner", SimVec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin);
+    app.update();
+
+    // Confirm Player*Joint hierarchy counts are complete and isolated from Enemy*Joint counts
+    assert_eq!(app.world_mut().query::<&PlayerPosePivot>().iter(app.world()).count(), 1);
+    assert_eq!(app.world_mut().query::<&PlayerTorsoJoint>().iter(app.world()).count(), 1);
+    assert_eq!(app.world_mut().query::<&PlayerHeadJoint>().iter(app.world()).count(), 1);
+    assert_eq!(app.world_mut().query::<&PlayerArmJoint>().iter(app.world()).count(), 2);
+    assert_eq!(app.world_mut().query::<&PlayerElbowJoint>().iter(app.world()).count(), 2);
+    assert_eq!(app.world_mut().query::<&PlayerHipJoint>().iter(app.world()).count(), 2);
+    assert_eq!(app.world_mut().query::<&PlayerKneeJoint>().iter(app.world()).count(), 2);
+    assert_eq!(app.world_mut().query::<&EnemyPosePivot>().iter(app.world()).count(), 1);
+    assert_eq!(app.world_mut().query::<&EnemyArmJoint>().iter(app.world()).count(), 2);
+
+    let assert_rot_eq = |actual: Quat, expected: Quat, label: &str| {
+        let angle = actual.angle_between(expected);
+        assert!(
+            angle < 2e-3,
+            "{label} rotation mismatch: actual={actual:?} expected={expected:?} angle={angle}"
+        );
+    };
+
+    let sequence = [
+        ("OBSERVE", PlayerState::Observe),
+        (
+            "STRIKE_PUSH_KICK",
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+                target_id: 1,
+                technique: StrikeTechnique::PushKick,
+                remaining_ticks: 2,
+                after_feint: false,
+            })),
+        ),
+        (
+            "GUARD_COUNTER",
+            PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
+                remaining_ticks: 4,
+                counter_ready: false,
+            })),
+        ),
+        (
+            "STAGGER",
+            PlayerState::Stagger {
+                remaining_ticks: 3,
+                blind_hits_taken: 0,
+            },
+        ),
+    ];
+
+    for (label, state) in sequence {
+        {
+            let mut client = app.world_mut().resource_mut::<ClientState>();
+            client.world.player.state = state;
+            client.snap_visuals = true;
+        }
+        app.update();
+
+        let expected = player_pose_for_state_label(label);
+        let p_root = app
+            .world_mut()
+            .query::<&PlayerVisualRoot>()
+            .single(app.world());
+        assert!(
+            (p_root.current_pose.torso_pitch_rad - expected.torso_pitch_rad).abs() < 1e-5
+                && (p_root.current_pose.right_hip_euler[0] - expected.right_hip_euler[0]).abs()
+                    < 1e-5,
+            "{label}: current_pose={:?} != expected={:?}",
+            p_root.current_pose,
+            expected
+        );
+
+        let pivot_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<PlayerPosePivot>>()
+            .single(app.world());
+        assert!((pivot_tf.translation - expected.pivot_translation()).length() < 1e-4);
+        assert_rot_eq(pivot_tf.rotation, expected.pivot_rotation(), &format!("{label}.pivot"));
+
+        let torso_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<PlayerTorsoJoint>>()
+            .single(app.world());
+        assert_rot_eq(torso_tf.rotation, expected.waist_rotation(), &format!("{label}.torso"));
+
+        let head_tf = app
+            .world_mut()
+            .query_filtered::<&Transform, With<PlayerHeadJoint>>()
+            .single(app.world());
+        assert_rot_eq(head_tf.rotation, expected.head_rotation(), &format!("{label}.head"));
+
+        for (arm, tf) in app
+            .world_mut()
+            .query::<(&PlayerArmJoint, &Transform)>()
+            .iter(app.world())
+        {
+            let target = if arm.is_left {
+                expected.left_arm_rotation()
+            } else {
+                expected.right_arm_rotation()
+            };
+            assert_rot_eq(tf.rotation, target, &format!("{label}.arm"));
+        }
+
+        for (hip, tf) in app
+            .world_mut()
+            .query::<(&PlayerHipJoint, &Transform)>()
+            .iter(app.world())
+        {
+            let target = if hip.is_left {
+                expected.left_hip_rotation()
+            } else {
+                expected.right_hip_rotation()
+            };
+            assert_rot_eq(tf.rotation, target, &format!("{label}.hip"));
+        }
+
+        // Validate player FK grounding & zero self-clipping via GlobalTransform
+        let w = app.world_mut();
+        let torso_gtf = *w
+            .query_filtered::<&GlobalTransform, With<PlayerTorsoJoint>>()
+            .single(w);
+        let head_gtf = *w
+            .query_filtered::<&GlobalTransform, With<PlayerHeadJoint>>()
+            .single(w);
+        let mut left_elbow = None;
+        let mut right_elbow = None;
+        for (e, gtf) in w.query::<(&PlayerElbowJoint, &GlobalTransform)>().iter(w) {
+            if e.is_left {
+                left_elbow = Some(*gtf);
+            } else {
+                right_elbow = Some(*gtf);
+            }
+        }
+        let mut left_knee = None;
+        let mut right_knee = None;
+        for (k, gtf) in w.query::<(&PlayerKneeJoint, &GlobalTransform)>().iter(w) {
+            if k.is_left {
+                left_knee = Some(*gtf);
+            } else {
+                right_knee = Some(*gtf);
+            }
+        }
+        validate_rig_global_transforms(
+            &format!("PLAYER_{label}"),
+            &torso_gtf,
+            &head_gtf,
+            &left_elbow.expect("player left elbow"),
+            &right_elbow.expect("player right elbow"),
+            &left_knee.expect("player left knee"),
+            &right_knee.expect("player right knee"),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("Player FK failed for {label}: {e}"));
+    }
 }

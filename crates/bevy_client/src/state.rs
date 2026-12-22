@@ -18,8 +18,8 @@ use game_core::SimulationWorld;
 /// Active camera perspective during live combat (`C` toggles 1st <-> 3rd person).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveCameraMode {
-    #[default]
     FirstPerson,
+    #[default]
     ThirdPerson,
 }
 
@@ -183,7 +183,7 @@ impl ClientState {
             world,
             enemy_count_preset,
             selected_idx: 0,
-            live_camera: LiveCameraMode::FirstPerson,
+            live_camera: LiveCameraMode::ThirdPerson,
             locale: UiLocale::Ko,
             replay: ReplayController::default(),
             snap_visuals: true,
