@@ -155,9 +155,18 @@ impl ReplayController {
     }
 }
 
+/// High-level application lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppPhase {
+    #[default]
+    Title,
+    Playing,
+}
+
 /// Primary Bevy resource driving the 3D simulation scene, HUD, and post-combat replay.
 #[derive(Resource)]
 pub struct ClientState {
+    pub phase: AppPhase,
     pub world: SimulationWorld,
     pub enemy_count_preset: usize,
     pub selected_idx: usize,
@@ -171,7 +180,9 @@ pub struct ClientState {
 
 impl Default for ClientState {
     fn default() -> Self {
-        Self::from_world(SimulationWorld::default_1v3_scenario())
+        let mut state = Self::from_world(SimulationWorld::default_1v3_scenario());
+        state.phase = AppPhase::Title;
+        state
     }
 }
 
@@ -180,6 +191,7 @@ impl ClientState {
         let is_replay = world.outcome != GameOutcome::Ongoing;
         let enemy_count_preset = world.enemies.len().clamp(1, 3);
         Self {
+            phase: AppPhase::Playing,
             world,
             enemy_count_preset,
             selected_idx: 0,
@@ -191,13 +203,46 @@ impl ClientState {
         }
     }
 
+    pub fn is_title_phase(&self) -> bool {
+        self.phase == AppPhase::Title
+    }
+
     pub fn is_replay_mode(&self) -> bool {
-        self.world.outcome != GameOutcome::Ongoing
+        self.phase == AppPhase::Playing && self.world.outcome != GameOutcome::Ongoing
+    }
+
+    pub fn select_title_preset(&mut self, count: usize) {
+        let clamped = count.clamp(1, 3);
+        self.enemy_count_preset = clamped;
+        self.world = SimulationWorld::preset_scenario(clamped);
+        self.selected_idx = 0;
+        self.replay.reset();
+        self.snap_visuals = true;
+        self.was_replay_mode = false;
+    }
+
+    pub fn start_combat_from_title(&mut self) {
+        self.world = SimulationWorld::preset_scenario(self.enemy_count_preset);
+        self.phase = AppPhase::Playing;
+        self.selected_idx = 0;
+        self.replay.reset();
+        self.snap_visuals = true;
+        self.was_replay_mode = false;
+    }
+
+    pub fn return_to_title(&mut self) {
+        self.phase = AppPhase::Title;
+        self.world = SimulationWorld::preset_scenario(self.enemy_count_preset);
+        self.selected_idx = 0;
+        self.replay.reset();
+        self.snap_visuals = true;
+        self.was_replay_mode = false;
     }
 
     pub fn restart_with_preset(&mut self, count: usize) {
         let clamped = count.clamp(1, 3);
         self.enemy_count_preset = clamped;
+        self.phase = AppPhase::Playing;
         self.world = SimulationWorld::preset_scenario(clamped);
         self.selected_idx = 0;
         self.replay.reset();

@@ -241,10 +241,13 @@ pub fn sync_camera_projection_fov(
         })
         .unwrap_or(DEFAULT_ASPECT_RATIO);
 
-    let desired_vfov = if !client.is_replay_mode() && client.live_camera == LiveCameraMode::FirstPerson {
+    let desired_vfov = if !client.is_title_phase()
+        && !client.is_replay_mode()
+        && client.live_camera == LiveCameraMode::FirstPerson
+    {
         vertical_fov_from_horizontal_deg(PLAYER_HORIZONTAL_FOV_DEG, aspect)
     } else {
-        // Overview camera in 3rd-person or 3D Replay uses a balanced 60° vertical FOV
+        // Overview camera in Title, 3rd-person, or 3D Replay uses a balanced 60° vertical FOV
         60.0_f32.to_radians()
     };
 
@@ -463,7 +466,10 @@ pub fn sync_3d_world_visuals(
     }
 
     // 3. Update MainSceneCamera transform
-    let desired_cam_tf = if client.is_replay_mode() {
+    let desired_cam_tf = if client.is_title_phase() {
+        let title_orbit = (time.elapsed_secs() * 0.22) % TAU;
+        replay_orbit_camera_transform(player_pos, title_orbit)
+    } else if client.is_replay_mode() {
         match client.replay.camera_mode {
             ReplayCameraMode::TopDown => replay_topdown_camera_transform(player_pos),
             ReplayCameraMode::ThirdPersonOrbit => {

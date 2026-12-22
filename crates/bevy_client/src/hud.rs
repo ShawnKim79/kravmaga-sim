@@ -62,6 +62,14 @@ pub enum HudTextSlot {
     ReplayNextBtnLabel,
     ReplayCamBtnLabel,
     ReplayRestartBtnLabel,
+    ReplayTitleBtnLabel,
+    ReplayQuitBtnLabel,
+    TitleSubtitle,
+    TitlePresetHint,
+    TitleStartBtnLabel,
+    TitleLocaleBtnLabel,
+    TitleQuitBtnLabel,
+    TitleControlsHint,
 }
 
 /// Dynamic styled container slots updated in-place each frame.
@@ -73,10 +81,29 @@ pub enum HudBoxSlot {
     BlindRear,
     BlindRight,
     ReplayPanel,
+    TitlePanel,
     Crosshair,
     EdgeWarnLeft,
     EdgeWarnRight,
     EdgeWarnRear,
+}
+
+/// Marker on primary gameplay HUD panels hidden during [`crate::state::AppPhase::Title`].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct GameplayHudPanel;
+
+/// Interactive opponent-count preset button on the Title screen (`1v1`, `1v2`, `1v3`).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitlePresetButton {
+    pub count: usize,
+}
+
+/// Interactive action buttons on the Title screen.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleActionButton {
+    StartCombat,
+    ToggleLocale,
+    QuitGame,
 }
 
 /// Scrollable container holding [`CommandButtonItem`] rows.
@@ -103,6 +130,8 @@ pub enum ReplayActionButton {
     StepNext,
     ToggleCamera,
     Restart,
+    ReturnToTitle,
+    QuitGame,
 }
 
 /// Loads a CJK-capable system font if present on disk so Korean HUD text renders crisply,
@@ -213,6 +242,7 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
     // Left Panel: Scrollable Command Selection HUD + IN_FOV Threats
     commands
         .spawn((
+            GameplayHudPanel,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(14.0),
@@ -360,6 +390,7 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
     // Top-Right Panel: Tick, HP, ESCAPE badge, Health/Anomaly badge, Blind-Spot Left/Rear/Right radar, Recent Logs
     commands
         .spawn((
+            GameplayHudPanel,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(14.0),
@@ -644,7 +675,223 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                         "Restart (R)",
                         Some(HudTextSlot::ReplayRestartBtnLabel),
                     );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::ReturnToTitle,
+                        "Title (T)",
+                        Some(HudTextSlot::ReplayTitleBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::QuitGame,
+                        "Quit (Q)",
+                        Some(HudTextSlot::ReplayQuitBtnLabel),
+                    );
                 });
+        });
+
+    // Centered Title Screen Overlay (visible when AppPhase::Title)
+    commands
+        .spawn((
+            HudBoxSlot::TitlePanel,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                top: Val::Percent(50.0),
+                width: Val::Px(460.0),
+                margin: UiRect {
+                    left: Val::Px(-230.0),
+                    top: Val::Px(-200.0),
+                    ..default()
+                },
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                padding: UiRect::all(Val::Px(24.0)),
+                row_gap: Val::Px(14.0),
+                border: UiRect::all(Val::Px(2.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.08, 0.14, 0.90)),
+            BorderColor(Color::srgba(0.35, 0.72, 0.96, 0.90)),
+            BorderRadius::all(Val::Px(12.0)),
+            ZIndex(20),
+            Visibility::Hidden,
+        ))
+        .with_children(|title| {
+            title.spawn((
+                Text::new("KRAV MAGA SIM"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 28.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.96, 0.98, 1.0)),
+            ));
+
+            title.spawn((
+                HudTextSlot::TitleSubtitle,
+                Text::new("1:N Tactical Krav Maga Simulation"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 13.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.66, 0.82, 0.96)),
+            ));
+
+            title.spawn((
+                HudTextSlot::TitlePresetHint,
+                Text::new("Select Opponents (1 / 2 / 3)"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 13.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.90, 0.94, 0.98)),
+            ));
+
+            title
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(10.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (count, label) in [(1usize, "1v1"), (2, "1v2"), (3, "1v3")] {
+                        row.spawn((
+                            Button,
+                            TitlePresetButton { count },
+                            Node {
+                                width: Val::Px(96.0),
+                                padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                                border: UiRect::all(Val::Px(2.0)),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95)),
+                            BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85)),
+                            BorderRadius::all(Val::Px(6.0)),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                Text::new(label),
+                                TextFont {
+                                    font: font.clone(),
+                                    font_size: 15.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                    }
+                });
+
+            title
+                .spawn((
+                    Button,
+                    TitleActionButton::StartCombat,
+                    Node {
+                        width: Val::Px(308.0),
+                        padding: UiRect::axes(Val::Px(16.0), Val::Px(11.0)),
+                        border: UiRect::all(Val::Px(2.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.14, 0.46, 0.28, 0.96)),
+                    BorderColor(Color::srgb(0.32, 0.88, 0.56)),
+                    BorderRadius::all(Val::Px(7.0)),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        HudTextSlot::TitleStartBtnLabel,
+                        Text::new("Start Combat (Enter)"),
+                        TextFont {
+                            font: font.clone(),
+                            font_size: 15.5,
+                            ..default()
+                        },
+                        TextColor(Color::WHITE),
+                    ));
+                });
+
+            title
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(10.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Button,
+                        TitleActionButton::ToggleLocale,
+                        Node {
+                            width: Val::Px(149.0),
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.12, 0.18, 0.28, 0.94)),
+                        BorderColor(Color::srgba(0.34, 0.48, 0.64, 0.85)),
+                        BorderRadius::all(Val::Px(6.0)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            HudTextSlot::TitleLocaleBtnLabel,
+                            Text::new("Language (Tab)"),
+                            TextFont {
+                                font: font.clone(),
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.90, 0.94, 0.98)),
+                        ));
+                    });
+
+                    row.spawn((
+                        Button,
+                        TitleActionButton::QuitGame,
+                        Node {
+                            width: Val::Px(149.0),
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.34, 0.12, 0.15, 0.94)),
+                        BorderColor(Color::srgba(0.82, 0.32, 0.36, 0.88)),
+                        BorderRadius::all(Val::Px(6.0)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            HudTextSlot::TitleQuitBtnLabel,
+                            Text::new("Quit (Esc)"),
+                            TextFont {
+                                font: font.clone(),
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.98, 0.88, 0.90)),
+                        ));
+                    });
+                });
+
+            title.spawn((
+                HudTextSlot::TitleControlsHint,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 11.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.64, 0.74, 0.86)),
+            ));
         });
 }
 
@@ -686,15 +933,82 @@ fn spawn_replay_button(
         });
 }
 
-/// Handles keyboard shortcuts & mouse-wheel scrolling for both Live Combat and 3D Replay modes.
+/// Handles keyboard shortcuts & mouse-wheel scrolling for Title, Live Combat, and 3D Replay modes.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_keyboard_and_scroll_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse_wheel: EventReader<MouseWheel>,
     mut client: ResMut<ClientState>,
     ui_font: Option<Res<UiFontHandle>>,
+    mut app_exit: EventWriter<AppExit>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
 ) {
-    // Global controls: Restart (R), Opponent preset (F1/F2/F3), Camera perspective (C), Locale (Tab / L)
+    if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyL) {
+        let can_ko = ui_font.as_ref().map(|f| f.supports_korean).unwrap_or(false);
+        if can_ko {
+            client.locale = client.locale.toggle();
+        } else {
+            client.locale = UiLocale::En;
+        }
+    }
+
+    if client.is_title_phase() {
+        for (key, preset_count) in [
+            (KeyCode::Digit1, 1),
+            (KeyCode::F1, 1),
+            (KeyCode::Digit2, 2),
+            (KeyCode::F2, 2),
+            (KeyCode::Digit3, 3),
+            (KeyCode::F3, 3),
+        ] {
+            if keys.just_pressed(key) {
+                client.select_title_preset(preset_count);
+                return;
+            }
+        }
+        if keys.just_pressed(KeyCode::ArrowLeft) {
+            let next = if client.enemy_count_preset <= 1 {
+                3
+            } else {
+                client.enemy_count_preset - 1
+            };
+            client.select_title_preset(next);
+            return;
+        }
+        if keys.just_pressed(KeyCode::ArrowRight) {
+            let next = if client.enemy_count_preset >= 3 {
+                1
+            } else {
+                client.enemy_count_preset + 1
+            };
+            client.select_title_preset(next);
+            return;
+        }
+        if keys.just_pressed(KeyCode::Enter)
+            || keys.just_pressed(KeyCode::NumpadEnter)
+            || keys.just_pressed(KeyCode::Space)
+        {
+            client.start_combat_from_title();
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
+        if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyQ) {
+            app_exit.send(AppExit::Success);
+        }
+        return;
+    }
+
+    // Playing phase global controls: Title (Esc), Restart (R), Opponent preset (F1/F2/F3), Camera (C)
+    if keys.just_pressed(KeyCode::Escape) {
+        client.return_to_title();
+        if let Ok(mut sp) = scroll_q.get_single_mut() {
+            sp.offset_y = 0.0;
+        }
+        return;
+    }
+
     if keys.just_pressed(KeyCode::KeyR) {
         client.restart_default_scenario();
         if let Ok(mut sp) = scroll_q.get_single_mut() {
@@ -763,6 +1077,12 @@ pub fn handle_keyboard_and_scroll_input(
         if keys.just_pressed(KeyCode::Space) {
             client.replay.toggle_autoplay(total);
         }
+        if keys.just_pressed(KeyCode::KeyT) {
+            client.return_to_title();
+        }
+        if keys.just_pressed(KeyCode::KeyQ) {
+            app_exit.send(AppExit::Success);
+        }
         return;
     }
 
@@ -824,14 +1144,54 @@ pub fn handle_keyboard_and_scroll_input(
     }
 }
 
-/// Handles mouse hover & click execution on command rows, preset buttons, and replay control buttons.
+/// Handles mouse hover & click execution on Title, command rows, preset buttons, and replay control buttons.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_hud_button_interactions(
     mut client: ResMut<ClientState>,
+    ui_font: Option<Res<UiFontHandle>>,
+    mut app_exit: EventWriter<AppExit>,
+    title_presets: Query<(&Interaction, &TitlePresetButton), Changed<Interaction>>,
+    title_actions: Query<(&Interaction, &TitleActionButton), Changed<Interaction>>,
     cmd_buttons: Query<(&Interaction, &CommandButtonItem), Changed<Interaction>>,
     preset_buttons: Query<(&Interaction, &PresetButtonItem), Changed<Interaction>>,
     replay_buttons: Query<(&Interaction, &ReplayActionButton), Changed<Interaction>>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
 ) {
+    for (interaction, preset) in &title_presets {
+        if *interaction == Interaction::Pressed {
+            client.select_title_preset(preset.count);
+            return;
+        }
+    }
+
+    for (interaction, action) in &title_actions {
+        if *interaction == Interaction::Pressed {
+            match *action {
+                TitleActionButton::StartCombat => {
+                    client.start_combat_from_title();
+                    if let Ok(mut sp) = scroll_q.get_single_mut() {
+                        sp.offset_y = 0.0;
+                    }
+                }
+                TitleActionButton::ToggleLocale => {
+                    let can_ko = ui_font.as_ref().map(|f| f.supports_korean).unwrap_or(false);
+                    if can_ko {
+                        client.locale = client.locale.toggle();
+                    } else {
+                        client.locale = UiLocale::En;
+                    }
+                }
+                TitleActionButton::QuitGame => {
+                    app_exit.send(AppExit::Success);
+                }
+            }
+            return;
+        }
+    }
+
+    if client.is_title_phase() {
+        return;
+    }
     for (interaction, preset) in &preset_buttons {
         if *interaction == Interaction::Pressed {
             client.restart_with_preset(preset.count);
@@ -886,6 +1246,12 @@ pub fn handle_hud_button_interactions(
                 }
                 ReplayActionButton::Restart => {
                     client.restart_default_scenario();
+                }
+                ReplayActionButton::ReturnToTitle => {
+                    client.return_to_title();
+                }
+                ReplayActionButton::QuitGame => {
+                    app_exit.send(AppExit::Success);
                 }
             }
         }
@@ -1012,21 +1378,63 @@ pub fn sync_command_menu_buttons(
     }
 }
 
-/// Synchronizes all HUD text labels, preset buttons, warning badges, health/anomaly badges, and 3D replay panels.
-#[allow(clippy::type_complexity)]
+/// Synchronizes all HUD text labels, title overlay, preset buttons, warning badges, health/anomaly badges, and 3D replay panels.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn sync_hud_panels(
     client: Res<ClientState>,
     mut texts: Query<(&HudTextSlot, &mut Text, &mut TextColor)>,
-    mut boxes: Query<(&HudBoxSlot, &mut BackgroundColor, &mut BorderColor, &mut Visibility)>,
+    mut gameplay_panels: Query<
+        &mut Visibility,
+        (With<GameplayHudPanel>, Without<HudBoxSlot>),
+    >,
+    mut boxes: Query<
+        (&HudBoxSlot, &mut BackgroundColor, &mut BorderColor, &mut Visibility),
+        Without<GameplayHudPanel>,
+    >,
     mut preset_btns: Query<
         (&PresetButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
-        (With<Button>, Without<HudBoxSlot>),
+        (With<Button>, Without<HudBoxSlot>, Without<TitlePresetButton>),
+    >,
+    mut title_preset_btns: Query<
+        (&TitlePresetButton, &Interaction, &mut BackgroundColor, &mut BorderColor),
+        (With<Button>, Without<HudBoxSlot>, Without<PresetButtonItem>),
     >,
 ) {
     let locale = client.locale;
     let snap = HudSnapshot::from_world(&client.world, locale);
     let cmds = client.world.available_commands();
+    let in_title = client.is_title_phase();
     let in_replay = client.is_replay_mode();
+
+    for mut panel_vis in &mut gameplay_panels {
+        *panel_vis = if in_title {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
+    }
+
+    for (preset, interaction, mut bg, mut border) in &mut title_preset_btns {
+        let is_active = preset.count == client.enemy_count_preset;
+        match (*interaction, is_active) {
+            (Interaction::Pressed, _) => {
+                *bg = BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98));
+                *border = BorderColor(Color::srgb(0.85, 0.96, 1.0));
+            }
+            (_, true) => {
+                *bg = BackgroundColor(Color::srgba(0.18, 0.42, 0.70, 0.98));
+                *border = BorderColor(Color::srgb(0.98, 0.78, 0.24));
+            }
+            (Interaction::Hovered, false) => {
+                *bg = BackgroundColor(Color::srgba(0.16, 0.24, 0.36, 0.95));
+                *border = BorderColor(Color::srgb(0.54, 0.74, 0.94));
+            }
+            (Interaction::None, false) => {
+                *bg = BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95));
+                *border = BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85));
+            }
+        }
+    }
 
     // Highlight active opponent-count preset button
     for (preset, interaction, mut bg, mut border) in &mut preset_btns {
@@ -1096,36 +1504,44 @@ pub fn sync_hud_panels(
                     &mut border,
                 );
             }
+            HudBoxSlot::TitlePanel => {
+                *vis = if in_title {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                };
+            }
             HudBoxSlot::ReplayPanel => {
-                *vis = if in_replay {
+                *vis = if !in_title && in_replay {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
                 };
             }
             HudBoxSlot::Crosshair => {
-                *vis = if !in_replay && client.live_camera == LiveCameraMode::FirstPerson {
+                *vis = if !in_title && !in_replay && client.live_camera == LiveCameraMode::FirstPerson
+                {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
                 };
             }
             HudBoxSlot::EdgeWarnLeft => {
-                *vis = if !in_replay && snap.blind_spot.has_left_warning() {
+                *vis = if !in_title && !in_replay && snap.blind_spot.has_left_warning() {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
                 };
             }
             HudBoxSlot::EdgeWarnRight => {
-                *vis = if !in_replay && snap.blind_spot.has_right_warning() {
+                *vis = if !in_title && !in_replay && snap.blind_spot.has_right_warning() {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
                 };
             }
             HudBoxSlot::EdgeWarnRear => {
-                *vis = if !in_replay && snap.blind_spot.has_rear_warning() {
+                *vis = if !in_title && !in_replay && snap.blind_spot.has_rear_warning() {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
@@ -1428,8 +1844,68 @@ pub fn sync_hud_panels(
             }
             HudTextSlot::ReplayRestartBtnLabel => {
                 **text = match locale {
-                    UiLocale::Ko => "새 전투 (R)".to_string(),
-                    UiLocale::En => "Restart (R)".to_string(),
+                    UiLocale::Ko => "재대결 (R)".to_string(),
+                    UiLocale::En => "Rematch (R)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayTitleBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "타이틀 (T)".to_string(),
+                    UiLocale::En => "Title (T)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayQuitBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "종료 (Q)".to_string(),
+                    UiLocale::En => "Quit (Q)".to_string(),
+                };
+            }
+            HudTextSlot::TitleSubtitle => {
+                **text = match locale {
+                    UiLocale::Ko => "1:N 전술 크라브마가 수싸움 시뮬레이션".to_string(),
+                    UiLocale::En => "1:N Tactical Krav Maga Mind-Game Sim".to_string(),
+                };
+            }
+            HudTextSlot::TitlePresetHint => {
+                **text = match locale {
+                    UiLocale::Ko => format!(
+                        "상대 인원 선택 (현재: 1v{})",
+                        client.enemy_count_preset
+                    ),
+                    UiLocale::En => format!(
+                        "Select Opponents (Current: 1v{})",
+                        client.enemy_count_preset
+                    ),
+                };
+            }
+            HudTextSlot::TitleStartBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "전투 시작 (Enter)".to_string(),
+                    UiLocale::En => "Start Combat (Enter)".to_string(),
+                };
+            }
+            HudTextSlot::TitleLocaleBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "언어: 한국어 (Tab)".to_string(),
+                    UiLocale::En => "Lang: English (Tab)".to_string(),
+                };
+            }
+            HudTextSlot::TitleQuitBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "종료 (Esc)".to_string(),
+                    UiLocale::En => "Quit (Esc)".to_string(),
+                };
+            }
+            HudTextSlot::TitleControlsHint => {
+                **text = match locale {
+                    UiLocale::Ko => {
+                        "1~3 / ←→: 인원 변경  |  전투 중 Esc: 타이틀 복귀  |  C: 시점 전환"
+                            .to_string()
+                    }
+                    UiLocale::En => {
+                        "1-3 / ←→: Opponents  |  Esc in-game: Title  |  C: Camera"
+                            .to_string()
+                    }
                 };
             }
         }
@@ -1556,8 +2032,13 @@ pub fn sync_enemy_overhead_tags(
     };
 
     let viewport_size = camera.logical_viewport_size();
+    let hide_all = client.is_title_phase();
 
     for (_, tag, mut node, mut vis, mut bg, mut border) in &mut tag_q {
+        if hide_all {
+            *vis = Visibility::Hidden;
+            continue;
+        }
         let Some((root, world_pos)) = active_enemies.get(&tag.enemy_id) else {
             *vis = Visibility::Hidden;
             continue;

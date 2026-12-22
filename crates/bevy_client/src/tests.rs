@@ -1580,3 +1580,60 @@ fn player_poses_pass_biomechanics_and_articulate_in_headless_app() {
         .unwrap_or_else(|e| panic!("Player FK failed for {label}: {e}"));
     }
 }
+
+#[test]
+fn title_screen_lifecycle_previews_presets_and_transitions_cleanly() {
+    use crate::state::AppPhase;
+
+    let default_state = ClientState::default();
+    assert_eq!(default_state.phase, AppPhase::Title);
+    assert_eq!(default_state.enemy_count_preset, 3);
+    assert!(default_state.is_title_phase());
+    assert!(!default_state.is_replay_mode());
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_plugins(CoreScenePlugin);
+
+    // Default ClientState starts in Title with 3 preview enemies
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyVisualRoot>()
+            .iter(app.world())
+            .count(),
+        3
+    );
+
+    // Selecting 1v1 on Title updates 3D background preview immediately while staying in Title
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .select_title_preset(1);
+    app.update();
+    assert!(app.world().resource::<ClientState>().is_title_phase());
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyVisualRoot>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+
+    // Starting combat transitions cleanly to Playing with selected preset (1v1)
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .start_combat_from_title();
+    app.update();
+    assert_eq!(app.world().resource::<ClientState>().phase, AppPhase::Playing);
+    assert_eq!(app.world().resource::<ClientState>().world.enemies.len(), 1);
+
+    // Returning to Title restores Title phase and keeps chosen preset
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .return_to_title();
+    app.update();
+    assert!(app.world().resource::<ClientState>().is_title_phase());
+    assert_eq!(app.world().resource::<ClientState>().enemy_count_preset, 1);
+}
