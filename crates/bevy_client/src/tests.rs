@@ -394,7 +394,11 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
             .query::<(Entity, &EnemyVisualRoot, &Transform)>();
         let (e_entity, e_root, e_tf) = enemy_q.single(app.world());
         assert_eq!(e_root.enemy_id, 1);
-        assert!((e_tf.translation - Vec3::new(0.45, 0.0, 0.0)).length() < 1e-5);
+        assert!(
+            (e_tf.translation - Vec3::new(game_core::combat::MIN_COMBAT_DISTANCE_M, 0.0, 0.0))
+                .length()
+                < 1e-5
+        );
 
         let pivot_count = app.world_mut().query::<&EnemyPosePivot>().iter(app.world()).count();
         let torso_count = app.world_mut().query::<&EnemyTorsoJoint>().iter(app.world()).count();
