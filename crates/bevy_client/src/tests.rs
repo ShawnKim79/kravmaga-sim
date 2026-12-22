@@ -480,22 +480,24 @@ fn headless_bevy_app_synchronizes_3d_scene_and_post_combat_replay_frames() {
         assert_eq!(*p_q.single(app.world()), Visibility::Visible);
     }
 
-    // 4. Drive combat to VictoryAllNeutralized (Grapple 15 dmg -> High Strike 30 dmg)
+    // 4. Drive combat to VictoryAllNeutralized via RTS stepping (Grapple -> High Strike)
     {
         let mut client = app.world_mut().resource_mut::<ClientState>();
         client.execute_command(PlayerCommand::Grapple { target_id: 1 });
-        while !matches!(client.world.player.state, game_core::state::PlayerState::Observe)
-            && client.world.outcome == GameOutcome::Ongoing
-        {
-            client.execute_command(PlayerCommand::Continue);
+        client.world.run_until_decision(40);
+        for _ in 0..8 {
+            if client.world.outcome != GameOutcome::Ongoing {
+                break;
+            }
+            if matches!(client.world.player.state, game_core::state::PlayerState::Observe) {
+                client.execute_command(PlayerCommand::Strike {
+                    target_id: 1,
+                    zone: StrikeZone::High,
+                });
+            }
+            client.world.run_until_decision(40);
         }
-        client.execute_command(PlayerCommand::Strike {
-            target_id: 1,
-            zone: StrikeZone::High,
-        });
-        while client.world.outcome == GameOutcome::Ongoing {
-            client.execute_command(PlayerCommand::Continue);
-        }
+        client.sync_mode_transition();
         assert_eq!(client.world.outcome, GameOutcome::VictoryAllNeutralized);
         assert!(client.is_replay_mode());
         // Pause auto-play at frame 0 first to test deterministic frame stepping
@@ -1636,4 +1638,56 @@ fn title_screen_lifecycle_previews_presets_and_transitions_cleanly() {
     app.update();
     assert!(app.world().resource::<ClientState>().is_title_phase());
     assert_eq!(app.world().resource::<ClientState>().enemy_count_preset, 1);
+}
+
+#[test]
+fn rts_active_pause_advances_ticks_and_interrupts_on_threat() {
+    let mut client = ClientState::default();
+    client.select_title_preset(1);
+    client.start_combat_from_title();
+    assert!(!client.rts_paused);
+    assert_eq!(client.world.tick, 0);
+
+    // Step RTS frames until an interrupt pauses the simulation (enemy enters melee or telegraphs)
+    for _ in 0..80 {
+        client.step_rts_frame(0.14);
+        if client.rts_paused {
+            break;
+        }
+    }
+    assert!(client.world.tick > 0, "RTS mode should advance ticks automatically");
+    assert!(
+        client.rts_paused,
+        "RTS mode should auto-pause on melee entry / telegraph interrupt"
+    );
+    assert!(client.last_interrupt.is_some());
+}
+
+#[test]
+fn physical_stats_and_hp_affect_command_success_probability() {
+    use game_core::state::StrikeTechnique;
+
+    let mut world = SimulationWorld::preset_scenario(1);
+    let grapple = PlayerCommand::Grapple { target_id: 1 };
+    let groin = PlayerCommand::KravStrike {
+        target_id: 1,
+        technique: StrikeTechnique::GroinKick,
+    };
+
+    // Engager has higher strength (74 vs 62) -> Grapple should have lower chance than GroinKick
+    let grapple_base = world.command_success_chance_pct(&grapple).unwrap();
+    let groin_base = world.command_success_chance_pct(&groin).unwrap();
+    assert!(
+        groin_base > grapple_base,
+        "GroinKick ({groin_base}%) should exceed strength-heavy Grapple ({grapple_base}%) against stronger Engager"
+    );
+
+    // Raising player strength & lowering enemy HP should increase Grapple probability
+    world.player.stats.strength = 90;
+    world.enemies[0].hp = 20;
+    let grapple_adv = world.command_success_chance_pct(&grapple).unwrap();
+    assert!(
+        grapple_adv > grapple_base,
+        "Higher strength & enemy HP loss should boost Grapple chance ({grapple_base}% -> {grapple_adv}%)"
+    );
 }

@@ -159,7 +159,92 @@ pub enum StrikeResolution {
     Hit { damage: i32, stagger_ticks: u64 },
     CounterHit { damage: i32, stagger_ticks: u64 },
     Guarded { penetrated_stagger: u64 },
+    Evaded,
     OutOfRange,
+}
+
+/// Computes strike success probability (`15..=98%`) from HP ratio, strength, physicality, stamina,
+/// enemy state, and multi-opponent pressure.
+pub fn strike_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+    is_groin_kick: bool,
+    is_push_kick: bool,
+) -> u8 {
+    let p_hp = (player.hp.max(0) as f32) / (player.max_hp.max(1) as f32);
+    let e_hp = (enemy.hp.max(0) as f32) / (enemy.max_hp.max(1) as f32);
+    let hp_delta = (p_hp - e_hp) * 14.0;
+
+    let d_str = f32::from(player.stats.strength) - f32::from(enemy.stats.strength);
+    let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
+
+    let stat_bonus = if is_groin_kick {
+        // Groin kick neutralizes raw strength gap, relies on speed/timing
+        d_phy * 0.45
+    } else if is_push_kick {
+        d_str * 0.40 + d_phy * 0.60
+    } else {
+        d_str * 0.25 + d_phy * 0.55
+    };
+
+    let state_bonus = match enemy.state {
+        EnemyState::Stagger { .. } => 25.0,
+        EnemyState::Telegraph { .. } | EnemyState::Recover { .. } => 15.0,
+        EnemyState::Guard { .. } => {
+            if is_groin_kick {
+                -5.0
+            } else {
+                -15.0
+            }
+        }
+        _ => 0.0,
+    };
+
+    let feint_bonus = if player.feint_primed { 18.0 } else { 0.0 };
+    let stamina_penalty = if player.stats.stamina < 30 { -12.0 } else { 0.0 };
+    let crowd_penalty = -6.0 * (nearby_active_enemies.saturating_sub(1) as f32);
+
+    let raw = 78.0 + hp_delta + stat_bonus + state_bonus + feint_bonus + stamina_penalty + crowd_penalty;
+    raw.round().clamp(15.0, 98.0) as u8
+}
+
+/// Computes grapple/clinch success probability (`15..=98%`); heavily weighted by strength & HP.
+pub fn grapple_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+) -> u8 {
+    let p_hp = (player.hp.max(0) as f32) / (player.max_hp.max(1) as f32);
+    let e_hp = (enemy.hp.max(0) as f32) / (enemy.max_hp.max(1) as f32);
+    let hp_delta = (p_hp - e_hp) * 16.0;
+
+    let d_str = f32::from(player.stats.strength) - f32::from(enemy.stats.strength);
+    let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
+
+    let state_bonus = match enemy.state {
+        EnemyState::Stagger { .. } => 28.0,
+        EnemyState::Recover { .. } => 14.0,
+        _ => 0.0,
+    };
+    let stamina_penalty = if player.stats.stamina < 30 { -15.0 } else { 0.0 };
+    let crowd_penalty = -8.0 * (nearby_active_enemies.saturating_sub(1) as f32);
+
+    let raw = 68.0 + hp_delta + d_str * 0.80 + d_phy * 0.30 + state_bonus + stamina_penalty + crowd_penalty;
+    raw.round().clamp(15.0, 98.0) as u8
+}
+
+/// Computes defensive counter/slip success probability (`20..=98%`).
+pub fn defense_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+) -> u8 {
+    let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
+    let stamina_penalty = if player.stats.stamina < 25 { -10.0 } else { 0.0 };
+    let crowd_penalty = -5.0 * (nearby_active_enemies.saturating_sub(1) as f32);
+    let raw = 84.0 + d_phy * 0.60 + stamina_penalty + crowd_penalty;
+    raw.round().clamp(20.0, 98.0) as u8
 }
 
 /// Resolves a completed player strike against `enemy` using the prototype matrix.
@@ -322,6 +407,7 @@ fn apply_damage_and_stagger(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrappleResolution {
     Clinched { damage: i32, stagger_ticks: u64 },
+    Resisted,
     OutOfRange,
 }
 

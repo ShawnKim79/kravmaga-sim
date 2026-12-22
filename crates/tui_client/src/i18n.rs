@@ -618,6 +618,10 @@ impl I18n {
             StrikeResolution::Guarded { penetrated_stagger } => s
                 .strike_res_guarded
                 .replace("{stagger}", &penetrated_stagger.to_string()),
+            StrikeResolution::Evaded => match self.locale {
+                Locale::Ko => "빗맞음/회피됨".to_string(),
+                Locale::En => "EVADED".to_string(),
+            },
             StrikeResolution::OutOfRange => s.res_out_of_range.clone(),
         }
     }
@@ -632,6 +636,10 @@ impl I18n {
                 .grapple_res_clinched
                 .replace("{dmg}", &damage.to_string())
                 .replace("{stagger}", &stagger_ticks.to_string()),
+            GrappleResolution::Resisted => match self.locale {
+                Locale::Ko => "저항됨/밀려남".to_string(),
+                Locale::En => "RESISTED".to_string(),
+            },
             GrappleResolution::OutOfRange => s.res_out_of_range.clone(),
         }
     }

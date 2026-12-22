@@ -1,10 +1,10 @@
 //! Active-Pause tick loop, 4 Decision Point triggers, and player command dispatch.
 
 use crate::combat::{
-    can_escape, can_guard_attack, enforce_min_separation, GameOutcome, StrikeResolution,
-    CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS,
-    GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M,
-    PARRY_SLIP_ENEMY_STAGGER_TICKS,
+    can_escape, can_guard_attack, enforce_min_separation, GameOutcome, GrappleResolution,
+    StrikeResolution, CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS,
+    GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M,
+    PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
 use crate::log::{
@@ -338,6 +338,9 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     let mut pause_reason: Option<DecisionPoint> = None;
 
     // 1. Advance player state timers
+    if matches!(world.player.state, PlayerState::Observe | PlayerState::TargetSelect) {
+        world.player.stats.recover_stamina(2);
+    }
     let prev_player_label = player_state_label(&world.player.state);
     let next_player_state = match world.player.state.clone() {
         PlayerState::TurnHead {
@@ -429,11 +432,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             after_feint,
         })) => {
             if remaining_ticks <= 1 {
+                world.player.stats.spend_stamina(8);
                 let mut recovery = zone.spec().recovery_ticks;
-                if let StrikeResolution::Guarded { .. } =
-                    world.resolve_player_strike(target_id, zone, after_feint)
-                {
-                    recovery = GUARDED_STRIKE_RECOVERY_TICKS;
+                match world.resolve_player_strike_probabilistic(target_id, zone, after_feint) {
+                    StrikeResolution::Guarded { .. } => {
+                        recovery = GUARDED_STRIKE_RECOVERY_TICKS;
+                    }
+                    StrikeResolution::Evaded => {
+                        recovery = 4;
+                    }
+                    _ => {}
                 }
                 PlayerState::Recovery {
                     remaining_ticks: recovery,
@@ -454,11 +462,20 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             after_feint,
         })) => {
             if remaining_ticks <= 1 {
+                world.player.stats.spend_stamina(10);
                 let mut recovery = technique.spec().recovery_ticks;
-                if let StrikeResolution::Guarded { .. } =
-                    world.resolve_player_krav_strike(target_id, technique, after_feint)
-                {
-                    recovery = GUARDED_STRIKE_RECOVERY_TICKS;
+                match world.resolve_player_krav_strike_probabilistic(
+                    target_id,
+                    technique,
+                    after_feint,
+                ) {
+                    StrikeResolution::Guarded { .. } => {
+                        recovery = GUARDED_STRIKE_RECOVERY_TICKS;
+                    }
+                    StrikeResolution::Evaded => {
+                        recovery = 4;
+                    }
+                    _ => {}
                 }
                 PlayerState::Recovery {
                     remaining_ticks: recovery,
@@ -477,9 +494,13 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             remaining_ticks,
         })) => {
             if remaining_ticks <= 1 {
-                world.resolve_player_grapple(target_id);
+                world.player.stats.spend_stamina(14);
+                let recovery = match world.resolve_player_grapple_probabilistic(target_id) {
+                    GrappleResolution::Resisted => 5,
+                    _ => GRAPPLE_RECOVERY_TICKS,
+                };
                 PlayerState::Recovery {
-                    remaining_ticks: GRAPPLE_RECOVERY_TICKS,
+                    remaining_ticks: recovery,
                 }
             } else {
                 PlayerState::Engaging(EngagingState::Offense(OffenseState::Grapple {

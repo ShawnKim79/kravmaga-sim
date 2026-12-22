@@ -198,6 +198,71 @@ pub enum DefenseState {
     },
 }
 
+/// Physical attributes & endurance used for probabilistic combat resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FighterStats {
+    /// Raw upper-body/core power (`1..=100`); strongly impacts `Grapple` and `PushKick`.
+    pub strength: u8,
+    /// Reflexes, balance, and technique execution (`1..=100`); impacts strikes, counters, and slips.
+    pub physical: u8,
+    /// Current stamina (`0..=max_stamina`). Low stamina degrades technique success probability.
+    pub stamina: u8,
+    pub max_stamina: u8,
+}
+
+impl FighterStats {
+    pub const fn player_default() -> Self {
+        Self {
+            strength: 62,
+            physical: 68,
+            stamina: 100,
+            max_stamina: 100,
+        }
+    }
+
+    pub const fn for_enemy_role(role: EnemyRole) -> Self {
+        match role {
+            // Frontal brawler: stronger than player in raw strength, slightly slower reflexes
+            EnemyRole::Engager => Self {
+                strength: 74,
+                physical: 60,
+                stamina: 100,
+                max_stamina: 100,
+            },
+            // Agile flanker: lighter strength, higher physicality
+            EnemyRole::Flanker => Self {
+                strength: 58,
+                physical: 74,
+                stamina: 100,
+                max_stamina: 100,
+            },
+            // Balanced circler
+            EnemyRole::Circler => Self {
+                strength: 64,
+                physical: 64,
+                stamina: 100,
+                max_stamina: 100,
+            },
+        }
+    }
+
+    pub fn stamina_ratio(self) -> f32 {
+        if self.max_stamina == 0 {
+            0.0
+        } else {
+            f32::from(self.stamina) / f32::from(self.max_stamina)
+        }
+    }
+
+    pub fn spend_stamina(&mut self, cost: u8) {
+        self.stamina = self.stamina.saturating_sub(cost);
+    }
+
+    pub fn recover_stamina(&mut self, amount: u8) {
+        self.stamina = self.stamina.saturating_add(amount).min(self.max_stamina);
+    }
+}
+
 /// Player entity state.
 #[derive(Debug, Clone)]
 pub struct Player {
@@ -206,6 +271,7 @@ pub struct Player {
     pub look_angle_deg: f32,
     pub hp: i32,
     pub max_hp: i32,
+    pub stats: FighterStats,
     pub target_id: Option<EntityId>,
     pub state: PlayerState,
     /// True immediately after a completed `FEINT` so the next `STRIKE` bypasses guard.
@@ -219,6 +285,7 @@ impl Player {
             look_angle_deg,
             hp: max_hp,
             max_hp,
+            stats: FighterStats::player_default(),
             target_id: None,
             state: PlayerState::Observe,
             feint_primed: false,
@@ -268,6 +335,7 @@ pub struct Enemy {
     pub pos: Vec2,
     pub hp: i32,
     pub max_hp: i32,
+    pub stats: FighterStats,
     pub role: EnemyRole,
     pub state: EnemyState,
     /// Last known position/velocity remembered by the player before leaving FOV.
@@ -288,6 +356,7 @@ impl Enemy {
             pos,
             hp: max_hp,
             max_hp,
+            stats: FighterStats::for_enemy_role(role),
             role,
             state: EnemyState::Stalk,
             last_seen_pos: None,

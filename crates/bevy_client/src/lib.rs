@@ -21,6 +21,10 @@ use crate::scene::{
 };
 use crate::state::ClientState;
 
+fn advance_rts_simulation(time: Res<Time>, mut client: ResMut<ClientState>) {
+    client.step_rts_frame(time.delta_secs());
+}
+
 /// Ordered system sets ensuring input runs before 3D world sync, and gizmos/HUD run after.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ClientSystemSet {
@@ -68,6 +72,7 @@ impl Plugin for KravMagaBevyPlugin {
                 (
                     handle_keyboard_and_scroll_input,
                     handle_hud_button_interactions,
+                    advance_rts_simulation,
                 )
                     .chain()
                     .in_set(ClientSystemSet::Input),

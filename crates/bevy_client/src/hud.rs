@@ -13,8 +13,8 @@ use game_core::timeline::PlayerCommand;
 use crate::model::EnemyVisualRoot;
 use crate::scene::MainSceneCamera;
 use crate::state::{
-    format_anomaly, format_command, format_enemy_state, format_outcome, format_player_state,
-    ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale,
+    format_anomaly, format_command_with_chance, format_enemy_state, format_outcome,
+    format_player_state, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale,
 };
 
 const COMMAND_ROW_STRIDE_PX: f32 = 38.0;
@@ -1093,6 +1093,15 @@ pub fn handle_keyboard_and_scroll_input(
     }
 
     let mut selection_changed = false;
+    if keys.just_pressed(KeyCode::Space) {
+        client.rts_paused = !client.rts_paused;
+        if !client.rts_paused {
+            client.last_interrupt = None;
+            client.rts_tick_accum_s = 0.0;
+        }
+        return;
+    }
+
     if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyK) {
         client.selected_idx = client.selected_idx.saturating_sub(1);
         selection_changed = true;
@@ -1317,7 +1326,10 @@ pub fn sync_command_menu_buttons(
                     } else {
                         "    ".to_string()
                     };
-                    let label = format!("{shortcut}{}", format_command(cmd, client.locale));
+                    let label = format!(
+                        "{shortcut}{}",
+                        format_command_with_chance(&client.world, cmd, client.locale)
+                    );
                     let is_escape = matches!(cmd, PlayerCommand::Escape);
                     list.spawn((
                         Button,
@@ -1402,7 +1414,7 @@ pub fn sync_hud_panels(
 ) {
     let locale = client.locale;
     let snap = HudSnapshot::from_world(&client.world, locale);
-    let cmds = client.world.available_commands();
+    let _cmds = client.world.available_commands();
     let in_title = client.is_title_phase();
     let in_replay = client.is_replay_mode();
 
@@ -1560,15 +1572,12 @@ pub fn sync_hud_panels(
                         UiLocale::En => "Post-Combat · 3D Replay Mode".to_string(),
                     };
                 } else {
-                    let cur = if cmds.is_empty() {
-                        0
+                    **text = client.format_interrupt_banner();
+                    *color = TextColor(if client.rts_paused {
+                        Color::srgb(0.98, 0.80, 0.28)
                     } else {
-                        client.selected_idx.min(cmds.len() - 1) + 1
-                    };
-                    **text = match locale {
-                        UiLocale::Ko => format!("전술 커맨드 선택 [{cur}/{}]", cmds.len()),
-                        UiLocale::En => format!("Tactical Commands [{cur}/{}]", cmds.len()),
-                    };
+                        Color::srgb(0.36, 0.92, 0.60)
+                    });
                 }
             }
             HudTextSlot::PlayerStateSummary => {
@@ -1592,9 +1601,16 @@ pub fn sync_hud_panels(
                     None => "-".to_string(),
                 };
                 let p_state = format_player_state(&client.world.player.state, locale);
+                let ps = client.world.player.stats;
                 **text = match locale {
-                    UiLocale::Ko => format!("상태: {p_state}\n타겟: {target_tag}  |  시점: {cam_tag}"),
-                    UiLocale::En => format!("State: {p_state}\nTarget: {target_tag}  |  Cam: {cam_tag}"),
+                    UiLocale::Ko => format!(
+                        "상태: {p_state}  |  근력 {} 피지컬 {} 스태미나 {}\n타겟: {target_tag}  |  시점: {cam_tag}",
+                        ps.strength, ps.physical, ps.stamina
+                    ),
+                    UiLocale::En => format!(
+                        "State: {p_state}  |  STR {} PHY {} STM {}\nTarget: {target_tag}  |  Cam: {cam_tag}",
+                        ps.strength, ps.physical, ps.stamina
+                    ),
                 };
             }
             HudTextSlot::PresetRowLabel => {

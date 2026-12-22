@@ -12,7 +12,8 @@ pub mod state;
 pub mod timeline;
 
 use combat::{
-    can_escape, enforce_min_separation, evaluate_outcome, GameOutcome, GrappleResolution,
+    can_escape, defense_success_chance_pct, enforce_min_separation, evaluate_outcome,
+    grapple_success_chance_pct, strike_success_chance_pct, GameOutcome, GrappleResolution,
     StrikeResolution,
 };
 use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
@@ -40,6 +41,8 @@ pub struct SimulationWorld {
     pub combat_logs: Vec<CombatLogEntry>,
     pub pending_cues: Vec<BlindSpotCue>,
     pub outcome: GameOutcome,
+    /// Deterministic PRNG state for probabilistic technique resolution.
+    pub rng_state: u64,
 }
 
 impl SimulationWorld {
@@ -54,6 +57,7 @@ impl SimulationWorld {
             combat_logs: Vec::new(),
             pending_cues: Vec::new(),
             outcome: GameOutcome::Ongoing,
+            rng_state: 0x4B52_4156_2026_0001,
         };
         world.replay.record(world.tick, &world.player, &world.enemies);
         world.push_log(CombatEvent::ScenarioInitialized {
@@ -337,6 +341,172 @@ impl SimulationWorld {
         };
         self.audit_anomalies();
         res
+    }
+
+    /// Advances deterministic xorshift64 PRNG and returns a roll in `1..=100`.
+    pub fn next_roll_pct(&mut self) -> u8 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x % 100) + 1) as u8
+    }
+
+    /// Counts active enemies within `radius_m` of the player.
+    pub fn nearby_active_enemy_count(&self, radius_m: f32) -> usize {
+        self.enemies
+            .iter()
+            .filter(|e| e.is_active() && self.player.pos.distance(e.pos) <= radius_m)
+            .count()
+    }
+
+    /// Returns the estimated success probability (`Some(15..=98)`) for probabilistic combat commands.
+    pub fn command_success_chance_pct(&self, cmd: &PlayerCommand) -> Option<u8> {
+        let nearby = self.nearby_active_enemy_count(2.0);
+        match *cmd {
+            PlayerCommand::Strike { target_id, zone } => {
+                let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
+                Some(strike_success_chance_pct(
+                    &self.player,
+                    enemy,
+                    nearby,
+                    zone == StrikeZone::Low,
+                    false,
+                ))
+            }
+            PlayerCommand::KravStrike {
+                target_id,
+                technique,
+            } => {
+                let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
+                Some(strike_success_chance_pct(
+                    &self.player,
+                    enemy,
+                    nearby,
+                    technique == StrikeTechnique::GroinKick,
+                    technique == StrikeTechnique::PushKick,
+                ))
+            }
+            PlayerCommand::Grapple { target_id } => {
+                let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
+                Some(grapple_success_chance_pct(&self.player, enemy, nearby))
+            }
+            PlayerCommand::GuardCounter | PlayerCommand::ParrySlip { .. } => {
+                let target_enemy = self
+                    .player
+                    .target_id
+                    .and_then(|id| self.enemies.iter().find(|e| e.id == id && e.is_active()))
+                    .or_else(|| self.enemies.iter().find(|e| e.is_active()))?;
+                Some(defense_success_chance_pct(&self.player, target_enemy, nearby))
+            }
+            _ => None,
+        }
+    }
+
+    /// Probabilistic strike resolution used during live timeline progression.
+    pub fn resolve_player_strike_probabilistic(
+        &mut self,
+        target_id: EntityId,
+        zone: StrikeZone,
+        after_feint: bool,
+    ) -> StrikeResolution {
+        let cmd = PlayerCommand::Strike { target_id, zone };
+        if let Some(chance) = self.command_success_chance_pct(&cmd) {
+            if self.next_roll_pct() > chance {
+                let dist = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| self.player.pos.distance(e.pos));
+                let hp = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| e.hp);
+                self.push_log(CombatEvent::PlayerStrikeResolved {
+                    target_id,
+                    zone,
+                    after_feint,
+                    distance_m: dist,
+                    resolution: StrikeResolution::Evaded,
+                    enemy_hp_before: hp,
+                    enemy_hp_after: hp,
+                });
+                return StrikeResolution::Evaded;
+            }
+        }
+        self.resolve_player_strike(target_id, zone, after_feint)
+    }
+
+    /// Probabilistic signature Krav Maga strike resolution used during live timeline progression.
+    pub fn resolve_player_krav_strike_probabilistic(
+        &mut self,
+        target_id: EntityId,
+        technique: StrikeTechnique,
+        after_feint: bool,
+    ) -> StrikeResolution {
+        let cmd = PlayerCommand::KravStrike {
+            target_id,
+            technique,
+        };
+        if let Some(chance) = self.command_success_chance_pct(&cmd) {
+            if self.next_roll_pct() > chance {
+                let dist = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| self.player.pos.distance(e.pos));
+                let hp = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| e.hp);
+                self.push_log(CombatEvent::PlayerKravStrikeResolved {
+                    target_id,
+                    technique,
+                    after_feint,
+                    distance_m: dist,
+                    resolution: StrikeResolution::Evaded,
+                    enemy_hp_before: hp,
+                    enemy_hp_after: hp,
+                    knockback_m: 0.0,
+                });
+                return StrikeResolution::Evaded;
+            }
+        }
+        self.resolve_player_krav_strike(target_id, technique, after_feint)
+    }
+
+    /// Probabilistic grapple resolution used during live timeline progression.
+    pub fn resolve_player_grapple_probabilistic(&mut self, target_id: EntityId) -> GrappleResolution {
+        let cmd = PlayerCommand::Grapple { target_id };
+        if let Some(chance) = self.command_success_chance_pct(&cmd) {
+            if self.next_roll_pct() > chance {
+                let dist = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| self.player.pos.distance(e.pos));
+                let hp = self
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == target_id)
+                    .map(|e| e.hp);
+                self.push_log(CombatEvent::PlayerGrappleResolved {
+                    target_id,
+                    distance_m: dist,
+                    resolution: GrappleResolution::Resisted,
+                    enemy_hp_before: hp,
+                    enemy_hp_after: hp,
+                });
+                return GrappleResolution::Resisted;
+            }
+        }
+        self.resolve_player_grapple(target_id)
     }
 
     /// Returns whether the `ESCAPE` action is currently unlocked.
