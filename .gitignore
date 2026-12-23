@@ -1,3 +1,4 @@
 target/
 logs/
 graphify-out/
+*.mp4

@@ -20,8 +20,9 @@ use crate::coords::{
     DEFAULT_ASPECT_RATIO, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    player_pose_for_state_label, player_state_color_from_label, player_state_short_label,
-    pose_and_style_for_enemy_state, pose_and_style_for_state_label, spawn_enemy_humanoid,
+    apply_idle_combat_rhythm, apply_locomotion_gait, collapse_pose_for_progress,
+    player_pose_for_state_label, player_state_color_from_label, pose_and_style_for_enemy_state,
+    pose_and_style_for_state_label, pose_for_action_phase, spawn_enemy_humanoid,
     spawn_player_humanoid, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint,
     EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot,
     EnemyVisualSpec, HumanoidMeshAssets, PlayerArmJoint, PlayerElbowJoint, PlayerHeadJoint,
@@ -264,8 +265,81 @@ struct ActiveEnemyTarget {
     id: EntityId,
     pos: SimVec2,
     spec: EnemyVisualSpec,
+    action_phase: Option<f32>,
     is_selected_target: bool,
     template: Option<Enemy>,
+}
+
+#[inline]
+fn lerp_sim_vec2(a: SimVec2, b: SimVec2, t: f32) -> SimVec2 {
+    SimVec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+#[inline]
+fn lerp_angle_deg(a_deg: f32, b_deg: f32, t: f32) -> f32 {
+    let delta = (b_deg - a_deg + 180.0).rem_euclid(360.0) - 180.0;
+    a_deg + delta * t
+}
+
+/// Computes the 3D player humanoid facing angle in degrees so active strikes, grapples, blocks,
+/// and close-range duels aim directly at the engaged opponent instead of punching empty air
+/// when `look_angle_deg` is slightly offset from the target bearing.
+fn compute_player_body_facing_deg(
+    player_pos: SimVec2,
+    look_angle_deg: f32,
+    player_pose_code: &str,
+    player_target_id: Option<EntityId>,
+    enemies: &[ActiveEnemyTarget],
+) -> f32 {
+    let engaged_enemy = player_target_id
+        .and_then(|tid| {
+            enemies
+                .iter()
+                .find(|e| e.id == tid && e.spec.state_code != "NEUTRALIZED")
+        })
+        .or_else(|| {
+            enemies
+                .iter()
+                .filter(|e| e.spec.state_code != "NEUTRALIZED")
+                .filter(|e| player_pos.distance(e.pos) <= MELEE_RANGE_M + 0.35)
+                .min_by(|a, b| {
+                    player_pos
+                        .distance(a.pos)
+                        .total_cmp(&player_pos.distance(b.pos))
+                })
+        });
+
+    let Some(target) = engaged_enemy else {
+        return look_angle_deg;
+    };
+    let dist = player_pos.distance(target.pos);
+    if dist <= 1e-4 {
+        return look_angle_deg;
+    }
+
+    let bearing_to_target = player_pos.angle_to_deg(target.pos);
+    let rel_deg = (bearing_to_target - look_angle_deg + 180.0).rem_euclid(360.0) - 180.0;
+
+    let is_committed_engagement = player_pose_code.starts_with("STRIKE")
+        || matches!(
+            player_pose_code,
+            "APPROACH"
+                | "FEINT"
+                | "GRAPPLE"
+                | "GUARD_COUNTER"
+                | "PARRY_SLIP"
+                | "PARRY_SLIP_LEFT"
+                | "PARRY_SLIP_RIGHT"
+        );
+
+    if is_committed_engagement && rel_deg.abs() <= 105.0 {
+        bearing_to_target
+    } else if dist <= 2.4 && rel_deg.abs() <= 70.0 {
+        // Square up naturally toward a close in-FOV opponent while keeping subtle gaze lead
+        look_angle_deg + (rel_deg * 0.82).clamp(-55.0, 55.0)
+    } else {
+        look_angle_deg
+    }
 }
 
 /// Synchronizes the 3D camera, range rings, player humanoid, and enemy humanoids
@@ -368,17 +442,54 @@ pub fn sync_3d_world_visuals(
     let blend = if snap || dt <= 0.0 {
         1.0
     } else {
-        (dt * 12.0).clamp(0.05, 1.0)
+        (dt * 14.0).clamp(0.05, 1.0)
     };
+    let elapsed_s = time.elapsed_secs();
+    let time_flowing = dt >= (1.0 / 240.0)
+        && (client.is_title_phase()
+            || (client.is_replay_mode() && client.replay.playing)
+            || (!client.is_replay_mode() && !client.rts_paused));
 
-    // Extract target spatial & visual state from either ReplayFrame or live SimulationWorld
-    let (player_pos, look_angle_deg, player_state_code, enemy_targets): (
+    // Extract target spatial & visual state from either ReplayFrame (with sub-tick interpolation) or live SimulationWorld
+    let (
+        player_pos,
+        look_angle_deg,
+        player_pose_code,
+        player_action_phase,
+        player_target_id,
+        enemy_targets,
+    ): (
         SimVec2,
         f32,
         String,
+        Option<f32>,
+        Option<EntityId>,
         Vec<ActiveEnemyTarget>,
     ) = if client.is_replay_mode() {
+        let frames = client.world.replay.frames();
         if let Some(frame) = client.active_replay_frame() {
+            let sub_alpha = if snap {
+                0.0
+            } else {
+                client.replay_sub_tick_alpha()
+            };
+            let next_frame = frames.get((client.replay.cursor + 1).min(frames.len().saturating_sub(1)));
+            let interp_player_pos = match next_frame {
+                Some(nf) if sub_alpha > 0.0 => lerp_sim_vec2(frame.player_pos, nf.player_pos, sub_alpha),
+                _ => frame.player_pos,
+            };
+            let interp_look_deg = match next_frame {
+                Some(nf) if sub_alpha > 0.0 => {
+                    lerp_angle_deg(frame.look_angle_deg, nf.look_angle_deg, sub_alpha)
+                }
+                _ => frame.look_angle_deg,
+            };
+            let p_phase = if snap {
+                None
+            } else {
+                client.replay_player_action_phase()
+            };
+
             let targets = frame
                 .enemies
                 .iter()
@@ -388,6 +499,21 @@ pub fn sync_3d_world_visuals(
                     } else {
                         pose_and_style_for_state_label(&snap_e.state_label)
                     };
+                    let interp_e_pos = next_frame
+                        .and_then(|nf| nf.enemies.iter().find(|ne| ne.id == snap_e.id))
+                        .map(|ne| {
+                            if sub_alpha > 0.0 {
+                                lerp_sim_vec2(snap_e.pos, ne.pos, sub_alpha)
+                            } else {
+                                snap_e.pos
+                            }
+                        })
+                        .unwrap_or(snap_e.pos);
+                    let e_phase = if snap {
+                        None
+                    } else {
+                        client.replay_enemy_action_phase(snap_e.id)
+                    };
                     let template = client
                         .world
                         .enemies
@@ -396,28 +522,39 @@ pub fn sync_3d_world_visuals(
                         .cloned();
                     ActiveEnemyTarget {
                         id: snap_e.id,
-                        pos: snap_e.pos,
+                        pos: interp_e_pos,
                         spec,
-                        is_selected_target: false,
+                        action_phase: e_phase,
+                        is_selected_target: frame.player_target_id == Some(snap_e.id)
+                            && snap_e.hp > 0,
                         template,
                     }
                 })
                 .collect();
             (
-                frame.player_pos,
-                frame.look_angle_deg,
-                frame.player_state_label.clone(),
+                interp_player_pos,
+                interp_look_deg,
+                frame.player_pose_label.clone(),
+                p_phase,
+                frame.player_target_id,
                 targets,
             )
         } else {
             (
                 client.world.player.pos,
                 client.world.player.look_angle_deg,
-                player_state_short_label(&client.world.player.state).to_string(),
+                game_core::replay::player_visual_pose_label(&client.world.player.state).to_string(),
+                None,
+                client.world.player.target_id,
                 Vec::new(),
             )
         }
     } else {
+        let p_phase = if snap {
+            None
+        } else {
+            client.live_player_action_phase()
+        };
         let targets = client
             .world
             .enemies
@@ -426,6 +563,11 @@ pub fn sync_3d_world_visuals(
                 id: e.id,
                 pos: e.pos,
                 spec: pose_and_style_for_enemy_state(&e.state),
+                action_phase: if snap {
+                    None
+                } else {
+                    client.live_enemy_action_phase(&e.state)
+                },
                 is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
                 template: Some(e.clone()),
             })
@@ -433,7 +575,9 @@ pub fn sync_3d_world_visuals(
         (
             client.world.player.pos,
             client.world.player.look_angle_deg,
-            player_state_short_label(&client.world.player.state).to_string(),
+            game_core::replay::player_visual_pose_label(&client.world.player.state).to_string(),
+            p_phase,
+            client.world.player.target_id,
             targets,
         )
     };
@@ -447,17 +591,32 @@ pub fn sync_3d_world_visuals(
     // 2. Update PlayerVisualRoot (visible in 3rd-person and 3D Replay, hidden in 1st-person)
     let show_player_body =
         client.is_replay_mode() || client.live_camera == LiveCameraMode::ThirdPerson;
-    let desired_player_rot = look_quat_from_angle_deg(look_angle_deg);
-    let desired_player_pose = player_pose_for_state_label(&player_state_code);
-    let player_pose_blend = if snap {
-        1.0
-    } else if player_state_code.starts_with("STRIKE")
-        || player_state_code == "GRAPPLE"
-        || player_state_code == "FEINT"
-    {
-        (dt * 24.0).clamp(0.18, 1.0)
+    let body_facing_deg = if snap {
+        look_angle_deg
     } else {
-        blend
+        compute_player_body_facing_deg(
+            player_pos,
+            look_angle_deg,
+            &player_pose_code,
+            player_target_id,
+            &enemy_targets,
+        )
+    };
+    let desired_player_rot = look_quat_from_angle_deg(body_facing_deg);
+    let base_player_pose = player_pose_for_state_label(&player_pose_code);
+    let phased_player_pose = match player_action_phase {
+        Some(phase_t) if !snap => pose_for_action_phase(&player_pose_code, base_player_pose, phase_t),
+        _ => base_player_pose,
+    };
+    let player_pose_blend = if snap || dt <= 0.0 {
+        1.0
+    } else if player_pose_code.starts_with("STRIKE")
+        || player_pose_code == "GRAPPLE"
+        || player_pose_code == "FEINT"
+    {
+        (dt * 22.0).clamp(0.16, 1.0)
+    } else {
+        (dt * 14.0).clamp(0.08, 1.0)
     };
     let mut active_player_pose = None;
     for (mut p_root, mut p_tf, mut p_vis) in &mut player_q {
@@ -466,12 +625,46 @@ pub fn sync_3d_world_visuals(
         } else {
             Visibility::Hidden
         };
-        p_tf.translation = p_tf.translation.lerp(player_ground_3d, blend);
-        p_tf.rotation = p_tf.rotation.slerp(desired_player_rot, blend);
-        p_root.current_pose = p_root.current_pose.lerp(desired_player_pose, player_pose_blend);
-        active_player_pose = Some(p_root.current_pose);
+        if snap {
+            p_tf.translation = player_ground_3d;
+            p_tf.rotation = desired_player_rot;
+            p_root.gait.reset(player_ground_3d);
+            p_root.current_pose = base_player_pose;
+            active_player_pose = Some(base_player_pose);
+        } else {
+            p_tf.translation = p_tf.translation.lerp(player_ground_3d, blend);
+            p_tf.rotation = p_tf.rotation.slerp(desired_player_rot, (dt * 16.0).clamp(0.08, 1.0));
+            p_root.gait.update(p_tf.translation, p_tf.rotation, dt, true);
+            p_root.current_pose = p_root.current_pose.lerp(phased_player_pose, player_pose_blend);
+            let with_gait = apply_locomotion_gait(
+                p_root.current_pose,
+                &player_pose_code,
+                p_root.gait.phase_rad,
+                p_root.gait.blend,
+                p_root.gait.strafe_ratio,
+            );
+            let idle_weight = if time_flowing {
+                (1.0 - p_root.gait.blend)
+                    * if matches!(
+                        player_pose_code.as_str(),
+                        "OBSERVE" | "TARGET_SELECT" | "GUARD_COUNTER"
+                    ) {
+                        1.0
+                    } else {
+                        0.35
+                    }
+            } else {
+                0.0
+            };
+            active_player_pose = Some(apply_idle_combat_rhythm(
+                with_gait,
+                &player_pose_code,
+                elapsed_s,
+                idle_weight,
+            ));
+        }
         if let Some(mat) = materials.get_mut(&p_root.body_material) {
-            mat.base_color = player_state_color_from_label(&player_state_code);
+            mat.base_color = player_state_color_from_label(&player_pose_code);
         }
     }
 
@@ -532,17 +725,92 @@ pub fn sync_3d_world_visuals(
     for (_, mut root, mut tf) in &mut enemy_roots {
         if let Some(target) = enemy_targets.iter().find(|t| t.id == root.enemy_id) {
             let desired_pos = sim_to_world_3d(target.pos, 0.0);
-            let desired_rot = facing_quat_from_sim(target.pos, player_pos);
+            let is_downed = target.spec.state_code == "NEUTRALIZED";
 
-            tf.translation = tf.translation.lerp(desired_pos, blend);
-            tf.rotation = tf.rotation.slerp(desired_rot, blend);
+            if snap {
+                tf.translation = desired_pos;
+                tf.rotation = facing_quat_from_sim(target.pos, player_pos);
+                root.gait.reset(desired_pos);
+                root.was_downed = is_downed;
+                root.downed_progress = if is_downed { 1.0 } else { 0.0 };
+                root.fall_start_pose = target.spec.pose;
+                root.current_pose = target.spec.pose;
+                root.current_srgb = target.spec.base_srgb;
+                root.current_emissive = target.spec.emissive_linear;
+                interpolated_poses.insert(root.enemy_id, root.current_pose);
+            } else {
+                tf.translation = tf.translation.lerp(desired_pos, blend);
+                // Once downed on the dojo mat, freeze ground yaw so the fallen body doesn't spin as the player walks around it
+                if !is_downed || root.downed_progress < 0.25 {
+                    let desired_rot = facing_quat_from_sim(target.pos, player_pos);
+                    tf.rotation = tf.rotation.slerp(desired_rot, blend);
+                }
 
-            root.current_pose = root.current_pose.lerp(target.spec.pose, blend);
-            for c in 0..3 {
-                root.current_srgb[c] +=
-                    (target.spec.base_srgb[c] - root.current_srgb[c]) * blend;
-                root.current_emissive[c] +=
-                    (target.spec.emissive_linear[c] - root.current_emissive[c]) * blend;
+                root.gait.update(tf.translation, tf.rotation, dt, !is_downed);
+
+                let final_pose = if is_downed {
+                    if !root.was_downed {
+                        root.was_downed = true;
+                        root.downed_progress = 0.0;
+                        root.fall_start_pose = root.current_pose;
+                    }
+                    root.downed_progress = (root.downed_progress + dt * 2.35).clamp(0.0, 1.0);
+                    root.current_pose = collapse_pose_for_progress(
+                        root.fall_start_pose,
+                        target.spec.pose,
+                        root.downed_progress,
+                    );
+                    root.current_pose
+                } else {
+                    root.was_downed = false;
+                    root.downed_progress = 0.0;
+                    let phased_target = match target.action_phase {
+                        Some(phase_t) => {
+                            pose_for_action_phase(target.spec.state_code, target.spec.pose, phase_t)
+                        }
+                        None => target.spec.pose,
+                    };
+                    let e_pose_blend = if target.spec.state_code == "STRIKE"
+                        || target.spec.state_code.starts_with("STAGGER")
+                    {
+                        (dt * 20.0).clamp(0.14, 1.0)
+                    } else {
+                        blend
+                    };
+                    root.current_pose = root.current_pose.lerp(phased_target, e_pose_blend);
+                    let with_gait = apply_locomotion_gait(
+                        root.current_pose,
+                        target.spec.state_code,
+                        root.gait.phase_rad,
+                        root.gait.blend,
+                        root.gait.strafe_ratio,
+                    );
+                    let phase_offset = (root.enemy_id as f32) * 1.37;
+                    let idle_weight = if time_flowing {
+                        (1.0 - root.gait.blend)
+                            * if matches!(target.spec.state_code, "STALK" | "GUARD" | "BLOCKED") {
+                                1.0
+                            } else {
+                                0.35
+                            }
+                    } else {
+                        0.0
+                    };
+                    apply_idle_combat_rhythm(
+                        with_gait,
+                        target.spec.state_code,
+                        elapsed_s + phase_offset,
+                        idle_weight,
+                    )
+                };
+
+                for c in 0..3 {
+                    root.current_srgb[c] +=
+                        (target.spec.base_srgb[c] - root.current_srgb[c]) * blend;
+                    root.current_emissive[c] +=
+                        (target.spec.emissive_linear[c] - root.current_emissive[c]) * blend;
+                }
+                interpolated_poses.insert(root.enemy_id, final_pose);
             }
 
             if let Some(mat) = materials.get_mut(&root.body_material) {
@@ -557,8 +825,6 @@ pub fn sync_3d_world_visuals(
                     root.current_emissive[2],
                 );
             }
-
-            interpolated_poses.insert(root.enemy_id, root.current_pose);
         }
     }
 

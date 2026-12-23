@@ -1,8 +1,9 @@
 //! Per-tick replay recording and lightweight serialization.
 
+use crate::log::{enemy_state_label, player_state_label};
 use crate::state::{
-    Enemy, EnemyRole, EnemyState, EngagingState, EntityId, HitReactionKind, OffenseState, Player,
-    PlayerState, Tick, Vec2,
+    DefenseState, Direction, Enemy, EnemyRole, EngagingState, EntityId, OffenseState, Player,
+    PlayerState, StrikeZone, Tick, Vec2,
 };
 
 #[derive(Debug, Clone)]
@@ -20,7 +21,37 @@ pub struct ReplayFrame {
     pub player_pos: Vec2,
     pub look_angle_deg: f32,
     pub player_state_label: String,
+    pub player_pose_label: String,
+    pub player_target_id: Option<EntityId>,
     pub enemies: Vec<EnemySnapshot>,
+}
+
+/// Returns a fine-grained visual pose label for [`PlayerState`] (distinguishing High/Mid/Low
+/// strikes, Left/Right parry slips, and directional head turns) while preserving canonical
+/// HFSM labels for all other states.
+pub fn player_visual_pose_label(state: &PlayerState) -> &'static str {
+    match state {
+        PlayerState::TurnHead { dir, .. } => match dir {
+            Direction::Left => "TURN_HEAD_LEFT",
+            Direction::Right => "TURN_HEAD_RIGHT",
+            Direction::Back => "TURN_HEAD_BACK",
+            Direction::Front => "TURN_HEAD",
+        },
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike { zone, .. })) => {
+            match zone {
+                StrikeZone::High => "STRIKE",
+                StrikeZone::Mid => "STRIKE_MID",
+                StrikeZone::Low => "STRIKE_LOW",
+            }
+        }
+        PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip { dir, .. })) => {
+            match dir {
+                Direction::Right => "PARRY_SLIP_RIGHT",
+                _ => "PARRY_SLIP_LEFT",
+            }
+        }
+        other => player_state_label(other),
+    }
 }
 
 /// Stores per-tick simulation snapshots for post-combat top-down or 3D replay.
@@ -39,7 +70,9 @@ impl ReplayBuffer {
             tick,
             player_pos: player.pos,
             look_angle_deg: player.look_angle_deg,
-            player_state_label: format_player_state(&player.state),
+            player_state_label: player_state_label(&player.state).to_string(),
+            player_pose_label: player_visual_pose_label(&player.state).to_string(),
+            player_target_id: player.target_id,
             enemies: enemies
                 .iter()
                 .map(|e| EnemySnapshot {
@@ -47,7 +80,7 @@ impl ReplayBuffer {
                     pos: e.pos,
                     hp: e.hp,
                     role: e.role,
-                    state_label: format_enemy_state(&e.state),
+                    state_label: enemy_state_label(&e.state).to_string(),
                 })
                 .collect(),
         };
@@ -73,40 +106,5 @@ impl ReplayBuffer {
             ));
         }
         out
-    }
-}
-
-fn format_player_state(state: &PlayerState) -> String {
-    match state {
-        PlayerState::Observe => "OBSERVE".to_string(),
-        PlayerState::TurnHead { .. } => "TURN_HEAD".to_string(),
-        PlayerState::TargetSelect => "TARGET_SELECT".to_string(),
-        PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
-            technique, ..
-        })) => technique.state_label().to_string(),
-        PlayerState::Engaging(_) => "ENGAGING".to_string(),
-        PlayerState::Recovery { .. } => "RECOVERY".to_string(),
-        PlayerState::Stagger { .. } => "STAGGER".to_string(),
-    }
-}
-
-fn format_enemy_state(state: &EnemyState) -> String {
-    match state {
-        EnemyState::Stalk => "STALK".to_string(),
-        EnemyState::Advance { .. } => "ADVANCE".to_string(),
-        EnemyState::Guard { .. } => "GUARD".to_string(),
-        EnemyState::Telegraph { .. } => "TELEGRAPH".to_string(),
-        EnemyState::Strike { .. } => "STRIKE".to_string(),
-        EnemyState::Grapple { .. } => "GRAPPLE".to_string(),
-        EnemyState::Recover { .. } => "RECOVER".to_string(),
-        EnemyState::Stagger { reaction, .. } => match reaction {
-            HitReactionKind::SnapBack => "STAGGER_SNAP_BACK".to_string(),
-            HitReactionKind::DoubleOver => "STAGGER_DOUBLE_OVER".to_string(),
-            HitReactionKind::GroinClutch => "STAGGER_GROIN_CLUTCH".to_string(),
-            HitReactionKind::Knockback => "STAGGER_KNOCKBACK".to_string(),
-            HitReactionKind::GuardFlinch => "STAGGER_GUARD_FLINCH".to_string(),
-        },
-        EnemyState::Blocked => "BLOCKED".to_string(),
-        EnemyState::Neutralized => "NEUTRALIZED".to_string(),
     }
 }

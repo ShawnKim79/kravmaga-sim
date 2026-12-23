@@ -1252,14 +1252,29 @@ fn krav_strike_poses_pass_rom_fk_grounding_and_hud_formatting() {
         errors.join("\n")
     );
 
-    // Confirm PushKick drives the kicking knee higher/further forward than GroinKick
-    let (_, _, _, push_rk) = rig_metrics["STRIKE_PUSH_KICK"];
-    let (_, _, _, groin_rk) = rig_metrics["STRIKE_GROIN_KICK"];
+    // Confirm PushKick drives the kicking knee & foot substantially higher than GroinKick
+    // while leaning the upper body significantly further back to counter-balance the push thrust.
+    let (push_m, _, _, push_rk) = rig_metrics["STRIKE_PUSH_KICK"];
+    let (groin_m, _, _, groin_rk) = rig_metrics["STRIKE_GROIN_KICK"];
     assert!(
-        push_rk.y > groin_rk.y + 0.08,
-        "PushKick kicking knee ({:.3}m) must be visibly higher than GroinKick ({:.3}m)",
+        push_rk.y > groin_rk.y + 0.22,
+        "PushKick kicking knee ({:.3}m) must be substantially higher than GroinKick ({:.3}m)",
         push_rk.y,
         groin_rk.y
+    );
+    assert!(
+        push_m.right_ankle_y > groin_m.right_ankle_y + 0.40 && push_m.right_ankle_y > 1.00,
+        "PushKick kicking foot ({:.3}m) must thrust at chest height well above GroinKick ({:.3}m)",
+        push_m.right_ankle_y,
+        groin_m.right_ankle_y
+    );
+    let push_pose = pose_and_style_for_state_label("STRIKE_PUSH_KICK").pose;
+    let groin_pose = pose_and_style_for_state_label("STRIKE_GROIN_KICK").pose;
+    let push_lean = push_pose.torso_pitch_rad + push_pose.waist_euler[0];
+    let groin_lean = groin_pose.torso_pitch_rad + groin_pose.waist_euler[0];
+    assert!(
+        push_lean > groin_lean + 0.55,
+        "PushKick upper-body backward counter-lean ({push_lean:.3} rad) must be much deeper than GroinKick ({groin_lean:.3} rad)"
     );
 
     // 3. Verify Ko and En formatting for all 4 techniques
@@ -1693,5 +1708,233 @@ fn physical_stats_and_hp_affect_command_success_probability() {
     assert!(
         grapple_adv > grapple_base,
         "Higher strength & enemy HP loss should boost Grapple chance ({grapple_base}% -> {grapple_adv}%)"
+    );
+}
+
+#[test]
+fn dynamic_action_arcs_locomotion_gait_and_collapse_pass_biomechanics_and_fk() {
+    use crate::model::{
+        apply_idle_combat_rhythm, apply_locomotion_gait, chamber_pose_for_action,
+        collapse_pose_for_progress, pose_for_action_phase,
+    };
+    use std::f32::consts::TAU;
+
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    // Spawn enemy at minimum 0.60m clinch distance to verify downed corpse legs never clip into player at (0,0)
+    let enemy = Enemy::new(
+        1,
+        "ClinchPartner",
+        SimVec2::new(game_core::combat::MIN_COMBAT_DISTANCE_M, 0.0),
+        80,
+        EnemyRole::Engager,
+    );
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<TestPoseOverride>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            apply_test_pose_override.after(ClientSystemSet::SyncScene),
+        );
+    app.update();
+
+    let eval_pose_fk = |app: &mut App, tag: &str, pose: EnemyPoseSpec, check_grounding: bool| {
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(pose);
+        app.update();
+        let w = app.world_mut();
+        let torso_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+            .single(w);
+        let head_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+            .single(w);
+        let mut left_elbow = None;
+        let mut right_elbow = None;
+        for (elbow, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+            if elbow.is_left {
+                left_elbow = Some(*gtf);
+            } else {
+                right_elbow = Some(*gtf);
+            }
+        }
+        let mut left_knee = None;
+        let mut right_knee = None;
+        for (knee, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+            if knee.is_left {
+                left_knee = Some(*gtf);
+            } else {
+                right_knee = Some(*gtf);
+            }
+        }
+        let lk = left_knee.expect("left knee");
+        let rk = right_knee.expect("right knee");
+        let metrics = validate_rig_global_transforms(
+            tag,
+            &torso_gtf,
+            &head_gtf,
+            &left_elbow.expect("left elbow"),
+            &right_elbow.expect("right elbow"),
+            &lk,
+            &rk,
+            check_grounding,
+        )
+        .unwrap_or_else(|e| panic!("FK check failed for {tag}: {e}"));
+        (metrics, lk, rk)
+    };
+
+    // 1. Extended directional & zone-specific player poses + transitions from OBSERVE
+    let observe = player_pose_for_state_label("OBSERVE");
+    let extended_player_labels = [
+        "STRIKE_MID",
+        "STRIKE_LOW",
+        "PARRY_SLIP_LEFT",
+        "PARRY_SLIP_RIGHT",
+        "TURN_HEAD_LEFT",
+        "TURN_HEAD_RIGHT",
+        "TURN_HEAD_BACK",
+        "STAGGER",
+    ];
+    for label in extended_player_labels {
+        let pose = player_pose_for_state_label(label);
+        validate_pose_biomechanics(label, &pose, false)
+            .unwrap_or_else(|e| panic!("ROM failed for {label}: {e}"));
+        eval_pose_fk(&mut app, label, pose, true);
+        for t in [0.25_f32, 0.50, 0.75] {
+            let mid = observe.lerp(pose, t);
+            let tag = format!("OBSERVE->{label}@t={t:.2}");
+            validate_pose_biomechanics(&tag, &mid, false)
+                .unwrap_or_else(|e| panic!("ROM failed for {tag}: {e}"));
+            eval_pose_fk(&mut app, &tag, mid, true);
+        }
+    }
+
+    // 2. Multi-phase action curves (chamber -> whip impact -> follow-through / damped hit-recoil)
+    let phased_labels = [
+        "STRIKE",
+        "STRIKE_MID",
+        "STRIKE_LOW",
+        "STRIKE_PALM_HEEL",
+        "STRIKE_PUSH_KICK",
+        "STRIKE_GROIN_KICK",
+        "STRIKE_ELBOW",
+        "TELEGRAPH",
+        "FEINT",
+        "GRAPPLE",
+        "STAGGER",
+        "STAGGER_SNAP_BACK",
+        "STAGGER_DOUBLE_OVER",
+        "STAGGER_GROIN_CLUTCH",
+        "STAGGER_KNOCKBACK",
+        "RECOVER",
+    ];
+    for label in phased_labels {
+        let chamber = chamber_pose_for_action(label);
+        validate_pose_biomechanics(&format!("CHAMBER_{label}"), &chamber, false)
+            .unwrap_or_else(|e| panic!("Chamber ROM failed for {label}: {e}"));
+        eval_pose_fk(&mut app, &format!("CHAMBER_{label}"), chamber, true);
+
+        let base = if label.starts_with("STAGGER_") || label == "TELEGRAPH" || label == "RECOVER" {
+            pose_and_style_for_state_label(label).pose
+        } else {
+            player_pose_for_state_label(label)
+        };
+        for step in 0..=6 {
+            let phase_t = (step as f32) / 6.0;
+            let p = pose_for_action_phase(label, base, phase_t);
+            let tag = format!("PHASE_{label}@{phase_t:.2}");
+            validate_pose_biomechanics(&tag, &p, false)
+                .unwrap_or_else(|e| panic!("Action phase ROM failed for {tag}: {e}"));
+            eval_pose_fk(&mut app, &tag, p, true);
+        }
+    }
+
+    // 3. Velocity-driven stepping gait across full 0..2pi stride cycle and idle rhythm
+    for label in ["STALK", "ADVANCE", "APPROACH", "GUARD_COUNTER", "PARRY_SLIP_LEFT"] {
+        let base = player_pose_for_state_label(label);
+        for step in 0..16 {
+            let phase_rad = (step as f32) * TAU / 16.0;
+            let walked = apply_locomotion_gait(base, label, phase_rad, 1.0, 0.35);
+            let tag = format!("GAIT_{label}_step{step}");
+            validate_pose_biomechanics(&tag, &walked, false)
+                .unwrap_or_else(|e| panic!("Gait ROM failed for {tag}: {e}"));
+            eval_pose_fk(&mut app, &tag, walked, true);
+        }
+        let breathed = apply_idle_combat_rhythm(base, label, 1.25, 1.0);
+        validate_pose_biomechanics(&format!("IDLE_{label}"), &breathed, false)
+            .expect("idle rhythm ROM");
+        eval_pose_fk(&mut app, &format!("IDLE_{label}"), breathed, true);
+    }
+
+    // 4. Two-stage gravity knockdown collapse + clinch leg-clearance guarantee (no leg clipping through player at x=0)
+    let stagger_start = pose_and_style_for_state_label("STAGGER_GROIN_CLUTCH").pose;
+    let neutralized = pose_and_style_for_state_label("NEUTRALIZED").pose;
+    for p in [0.0_f32, 0.25, 0.48, 0.75, 1.0] {
+        let collapsed = collapse_pose_for_progress(stagger_start, neutralized, p);
+        let tag = format!("COLLAPSE@{p:.2}");
+        validate_pose_biomechanics(&tag, &collapsed, true)
+            .unwrap_or_else(|e| panic!("Collapse ROM failed for {tag}: {e}"));
+        let (_, lk, rk) = eval_pose_fk(&mut app, &tag, collapsed, false);
+
+        if (p - 1.0).abs() < 1e-5 {
+            let left_ankle = lk.transform_point(Vec3::new(0.0, -crate::model::SHIN_LEN_M, 0.0));
+            let right_ankle = rk.transform_point(Vec3::new(0.0, -crate::model::SHIN_LEN_M, 0.0));
+            assert!(
+                left_ankle.x >= 0.45 && right_ankle.x >= 0.45,
+                "Downed enemy ankles ({:.3}m, {:.3}m) must stay well clear of player at x=0.0m",
+                left_ankle.x,
+                right_ankle.x
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_buffer_preserves_distinct_player_combat_pose_labels_without_dropping_to_engaging() {
+    use game_core::state::Direction;
+
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "ReplayTarget", SimVec2::new(0.75, 0.0), 100, EnemyRole::Engager);
+    let mut world = SimulationWorld::new(player, vec![enemy]);
+
+    world.apply_command(PlayerCommand::Strike {
+        target_id: 1,
+        zone: StrikeZone::Low,
+    });
+    world.step_tick();
+
+    let mut saw_low_strike = false;
+    for f in world.replay.frames() {
+        assert_ne!(
+            f.player_state_label, "ENGAGING",
+            "ReplayFrame must record concrete HFSM label instead of generic ENGAGING"
+        );
+        if f.player_pose_label == "STRIKE_LOW" {
+            saw_low_strike = true;
+            assert_eq!(f.player_state_label, "STRIKE");
+            assert_eq!(f.player_target_id, Some(1));
+        }
+    }
+    assert!(saw_low_strike, "ReplayFrame must preserve STRIKE_LOW visual pose label");
+
+    // Verify directional slip pose labels mirror properly
+    world.player.state = game_core::state::PlayerState::Observe;
+    world.apply_command(PlayerCommand::ParrySlip {
+        dir: Direction::Right,
+    });
+    world.step_tick();
+    assert!(
+        world
+            .replay
+            .frames()
+            .iter()
+            .any(|f| f.player_pose_label == "PARRY_SLIP_RIGHT"),
+        "ReplayFrame must preserve PARRY_SLIP_RIGHT visual pose label"
     );
 }

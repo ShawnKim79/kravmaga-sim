@@ -422,6 +422,163 @@ impl ClientState {
         replay_frame_at(&self.world.replay, self.replay.cursor)
     }
 
+    /// Fractional sub-tick progress (`0.0..=1.0`) between `replay.cursor` and `replay.cursor + 1`
+    /// during smooth replay auto-play (`0.0` when paused / manual frame-stepping).
+    pub fn replay_sub_tick_alpha(&self) -> f32 {
+        if !self.is_replay_mode() || !self.replay.playing {
+            return 0.0;
+        }
+        let total = self.world.replay.frames().len();
+        if total == 0 || self.replay.cursor + 1 >= total {
+            0.0
+        } else {
+            self.replay.step_timer.fraction().clamp(0.0, 1.0)
+        }
+    }
+
+    /// Normalized `[0.0, 1.0]` action progress across a contiguous multi-tick player state run in replay.
+    pub fn replay_player_action_phase(&self) -> Option<f32> {
+        let frames = self.world.replay.frames();
+        if frames.is_empty() {
+            return None;
+        }
+        let idx = self.replay.cursor.min(frames.len() - 1);
+        let label = frames[idx].player_pose_label.as_str();
+        if matches!(label, "OBSERVE" | "TARGET_SELECT") {
+            return None;
+        }
+        let mut start = idx;
+        while start > 0 && frames[start - 1].player_pose_label == label {
+            start -= 1;
+        }
+        let mut end = idx;
+        while end + 1 < frames.len() && frames[end + 1].player_pose_label == label {
+            end += 1;
+        }
+        let span = (end - start + 1) as f32;
+        let alpha = self.replay_sub_tick_alpha();
+        Some((((idx - start) as f32 + alpha) / span).clamp(0.0, 1.0))
+    }
+
+    /// Normalized `[0.0, 1.0]` action progress across a contiguous multi-tick enemy state run in replay.
+    pub fn replay_enemy_action_phase(&self, enemy_id: EntityId) -> Option<f32> {
+        let frames = self.world.replay.frames();
+        if frames.is_empty() {
+            return None;
+        }
+        let idx = self.replay.cursor.min(frames.len() - 1);
+        let state_at = |f_idx: usize| -> Option<&str> {
+            frames[f_idx]
+                .enemies
+                .iter()
+                .find(|e| e.id == enemy_id)
+                .map(|e| {
+                    if e.hp <= 0 {
+                        "NEUTRALIZED"
+                    } else {
+                        e.state_label.as_str()
+                    }
+                })
+        };
+        let label = state_at(idx)?;
+        if matches!(label, "STALK" | "BLOCKED" | "NEUTRALIZED") {
+            return None;
+        }
+        let mut start = idx;
+        while start > 0 && state_at(start - 1) == Some(label) {
+            start -= 1;
+        }
+        let mut end = idx;
+        while end + 1 < frames.len() && state_at(end + 1) == Some(label) {
+            end += 1;
+        }
+        let span = (end - start + 1) as f32;
+        let alpha = self.replay_sub_tick_alpha();
+        Some((((idx - start) as f32 + alpha) / span).clamp(0.0, 1.0))
+    }
+
+    /// Normalized `[0.0, 1.0]` action progress for the live player state during RTS playback.
+    pub fn live_player_action_phase(&self) -> Option<f32> {
+        use game_core::combat::GRAPPLE_WINDUP_TICKS;
+        use game_core::state::{DefenseState, EngagingState, OffenseState};
+
+        let sub = if self.rts_paused {
+            0.0
+        } else {
+            (self.rts_tick_accum_s / 0.14).clamp(0.0, 1.0)
+        };
+        let (rem, total) = match &self.world.player.state {
+            PlayerState::TurnHead {
+                remaining_ticks, ..
+            } => (*remaining_ticks, 3),
+            PlayerState::Engaging(EngagingState::Approach {
+                remaining_ticks, ..
+            }) => (*remaining_ticks, 4),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
+                zone,
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, zone.spec().windup_ticks),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
+                technique,
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, technique.spec().windup_ticks),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint {
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, 3),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Grapple {
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, GRAPPLE_WINDUP_TICKS),
+            PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, 6),
+            PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, 4),
+            PlayerState::Recovery { remaining_ticks } => {
+                (*remaining_ticks, (*remaining_ticks).max(5))
+            }
+            PlayerState::Stagger {
+                remaining_ticks, ..
+            } => (*remaining_ticks, (*remaining_ticks).max(8)),
+            _ => return None,
+        };
+        let total_f = (total.max(1)) as f32;
+        let elapsed = (total.saturating_sub(rem) as f32) + sub;
+        Some((elapsed / total_f).clamp(0.0, 1.0))
+    }
+
+    /// Normalized `[0.0, 1.0]` action progress for a live enemy state during RTS playback.
+    pub fn live_enemy_action_phase(&self, state: &EnemyState) -> Option<f32> {
+        let sub = if self.rts_paused {
+            0.0
+        } else {
+            (self.rts_tick_accum_s / 0.14).clamp(0.0, 1.0)
+        };
+        let (rem, total) = match state {
+            EnemyState::Advance { remaining_ticks } => (*remaining_ticks, 4),
+            EnemyState::Guard { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(4)),
+            EnemyState::Telegraph { remaining_ticks } => (*remaining_ticks, 5),
+            EnemyState::Strike { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(2)),
+            EnemyState::Grapple { remaining_ticks } => (*remaining_ticks, 4),
+            EnemyState::Recover { remaining_ticks } => {
+                (*remaining_ticks, (*remaining_ticks).max(6))
+            }
+            EnemyState::Stagger {
+                remaining_ticks, ..
+            } => (*remaining_ticks, (*remaining_ticks).max(16)),
+            _ => return None,
+        };
+        let total_f = (total.max(1)) as f32;
+        let elapsed = (total.saturating_sub(rem) as f32) + sub;
+        Some((elapsed / total_f).clamp(0.0, 1.0))
+    }
+
     pub fn player(&self) -> &Player {
         &self.world.player
     }

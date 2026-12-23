@@ -17,6 +17,15 @@ pub const CLOSE_COMBAT_RANGE_M: f32 = 1.0;
 /// Grapple / clinch threshold (meters): within `0.85m`, grappling is available alongside strike/guard.
 pub const GRAPPLE_RANGE_M: f32 = 0.85;
 
+/// Minimum voluntary enemy approach distance (meters) so advancing enemies enter clinch range
+/// without crowding all the way down to the `0.60m` body-collision floor.
+pub const ENEMY_MIN_APPROACH_DISTANCE_M: f32 = 0.82;
+
+/// Target stand-off distance (meters) for `PlayerCommand::Approach`: closes only into comfortable
+/// strike range (`<= 1.4m..1.5m` for High/Mid/Low strikes, PalmHeel, PushKick, and GroinKick)
+/// rather than walking chest-to-chest into `MIN_COMBAT_DISTANCE_M`.
+pub const STRIKE_APPROACH_DISTANCE_M: f32 = 1.30;
+
 /// Maximum melee strike distance in meters.
 pub const MELEE_RANGE_M: f32 = 1.5;
 

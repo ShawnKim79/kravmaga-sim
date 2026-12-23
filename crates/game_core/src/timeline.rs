@@ -2,9 +2,10 @@
 
 use crate::combat::{
     can_escape, can_guard_attack, enforce_min_separation, move_with_collision, GameOutcome,
-    GrappleResolution, StrikeResolution, CLOSE_COMBAT_RANGE_M, GRAPPLE_RANGE_M,
-    GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M,
-    MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
+    GrappleResolution, StrikeResolution, CLOSE_COMBAT_RANGE_M, ENEMY_MIN_APPROACH_DISTANCE_M,
+    GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS,
+    MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
+    STRIKE_APPROACH_DISTANCE_M,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
 use crate::log::{
@@ -110,7 +111,7 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                     .find(|e| e.id == target_id && e.is_active())
                 {
                     let target_dist = world.player.pos.distance(target.pos);
-                    if target_dist > MIN_COMBAT_DISTANCE_M + 0.05 {
+                    if target_dist > STRIKE_APPROACH_DISTANCE_M + 0.05 {
                         cmds.push(PlayerCommand::Approach { target_id });
                     }
                     if target_dist <= MELEE_RANGE_M {
@@ -218,6 +219,13 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
         }
         PlayerCommand::Approach { target_id } => {
             world.player.target_id = Some(target_id);
+            if let Some(target) = world
+                .enemies
+                .iter()
+                .find(|e| e.id == target_id && e.is_active())
+            {
+                world.player.look_angle_deg = world.player.pos.angle_to_deg(target.pos);
+            }
             world.player.state = PlayerState::Engaging(EngagingState::Approach {
                 target_id,
                 remaining_ticks: 4,
@@ -401,16 +409,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             target_id,
             remaining_ticks,
         }) => {
-            if let Some(target_pos) = world
+            let reached_strike_range = if let Some(target_pos) = world
                 .enemies
                 .iter()
-                .find(|e| e.id == target_id)
+                .find(|e| e.id == target_id && e.is_active())
                 .map(|e| e.pos)
             {
                 let desired = world.player.pos.move_toward_min_dist(
                     target_pos,
-                    0.35,
-                    MIN_COMBAT_DISTANCE_M,
+                    0.38,
+                    STRIKE_APPROACH_DISTANCE_M,
                 );
                 let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
                 world.player.pos = move_with_collision(
@@ -420,8 +428,11 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     MIN_COMBAT_DISTANCE_M,
                 );
                 enforce_min_separation(&mut world.player.pos, &mut world.enemies);
-            }
-            if remaining_ticks <= 1 {
+                world.player.pos.distance(target_pos) <= STRIKE_APPROACH_DISTANCE_M + 1e-3
+            } else {
+                true
+            };
+            if remaining_ticks <= 1 || reached_strike_range {
                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
                 PlayerState::Observe
             } else {
@@ -905,7 +916,8 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
 /// all other enemies (including neutralized ones).
 fn move_enemy_toward_player(enemies: &mut [Enemy], idx: usize, player_pos: Vec2, step_m: f32) {
     let start = enemies[idx].pos;
-    let desired = start.move_toward_min_dist(player_pos, step_m, MIN_COMBAT_DISTANCE_M);
+    let desired =
+        start.move_toward_min_dist(player_pos, step_m, ENEMY_MIN_APPROACH_DISTANCE_M);
     let mut obstacles: Vec<Vec2> = enemies
         .iter()
         .enumerate()
@@ -1042,17 +1054,59 @@ mod tests {
             .iter()
             .any(|c| matches!(c, PlayerCommand::Grapple { .. })));
 
-        // <= GRAPPLE_RANGE_M (and > MIN_COMBAT_DISTANCE_M + 0.05): Approach, Strike, Feint, and Grapple included.
+        // <= STRIKE_APPROACH_DISTANCE_M (e.g. 0.70m <= GRAPPLE_RANGE_M): already in strike/clinch range,
+        // so Approach is excluded while Strike, Feint, and Grapple are included.
         let clinch_enemy = crate::state::Enemy::new(1, "Clinch", Vec2::new(0.70, 0.0), 80, EnemyRole::Engager);
         let world_clinch = SimulationWorld::new(player.clone(), vec![clinch_enemy]);
         let clinch_cmds = world_clinch.available_commands();
-        assert!(clinch_cmds.contains(&PlayerCommand::Approach { target_id: 1 }));
+        assert!(!clinch_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Approach { .. })));
         assert!(clinch_cmds.contains(&PlayerCommand::Strike {
             target_id: 1,
             zone: StrikeZone::High,
         }));
         assert!(clinch_cmds.contains(&PlayerCommand::Feint { target_id: 1 }));
         assert!(clinch_cmds.contains(&PlayerCommand::Grapple { target_id: 1 }));
+
+        // At strike approach standoff (1.30m): Approach excluded, all standard Strikes & GroinKick unlocked.
+        let strike_standoff_enemy = crate::state::Enemy::new(
+            1,
+            "StrikeStandoff",
+            Vec2::new(STRIKE_APPROACH_DISTANCE_M, 0.0),
+            80,
+            EnemyRole::Circler,
+        );
+        let world_standoff = SimulationWorld::new(player.clone(), vec![strike_standoff_enemy]);
+        let standoff_cmds = world_standoff.available_commands();
+        assert!(!standoff_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Approach { .. })));
+        assert!(standoff_cmds.contains(&PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::High,
+        }));
+        assert!(standoff_cmds.contains(&PlayerCommand::KravStrike {
+            target_id: 1,
+            technique: StrikeTechnique::GroinKick,
+        }));
+
+        // Verify Approach stops cleanly at STRIKE_APPROACH_DISTANCE_M (1.30m) instead of over-closing to 0.60m.
+        let stationary_target =
+            crate::state::Enemy::new(1, "Stationary", Vec2::new(2.10, 0.0), 80, EnemyRole::Circler);
+        let mut world_approach = SimulationWorld::new(player.clone(), vec![stationary_target]);
+        world_approach.apply_command(PlayerCommand::Approach { target_id: 1 });
+        world_approach.run_until_decision(10);
+        let final_dist = world_approach.player.pos.distance(world_approach.enemies[0].pos);
+        assert!(
+            (final_dist - STRIKE_APPROACH_DISTANCE_M).abs() < 1e-3,
+            "Approach must stop at strikeable distance ({STRIKE_APPROACH_DISTANCE_M:.2}m), got {final_dist:.3}m"
+        );
+        assert_eq!(world_approach.player.state, PlayerState::Observe);
+        assert!(!world_approach
+            .available_commands()
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Approach { .. })));
 
         // At minimum separation (0.60m <= MIN_COMBAT_DISTANCE_M + 0.05): Approach excluded.
         let min_sep_enemy = crate::state::Enemy::new(
