@@ -2,11 +2,21 @@
 
 use crate::fov::{classify_fov, FovVisibility};
 use crate::state::{
-    Enemy, EnemyState, HitReactionKind, Player, PlayerState, StrikeTechnique, StrikeZone, Vec2,
+    Enemy, EnemyState, HitReactionKind, ImpactPhysics, Player, PlayerState, StrikeTechnique,
+    StrikeZone, Vec2,
 };
 
 /// Minimum physical separation (meters) so entities never overlap (3D humanoid shoulder/torso clearance).
 pub const MIN_COMBAT_DISTANCE_M: f32 = 0.60;
+
+/// Newton's 3rd-law reaction recoil multiplier applied to the attacker along `-dir_world`.
+pub const PLAYER_RECOIL_FACTOR: f32 = 0.22;
+
+/// Per-tick ground friction damping factor for enemy knockback velocity (`vel *= 0.60`).
+pub const ENEMY_VEL_FRICTION_DAMPING: f32 = 0.60;
+
+/// Speed threshold (meters/tick) below which damped enemy velocity snaps cleanly to zero.
+pub const ENEMY_VEL_STOP_EPSILON: f32 = 0.01;
 
 /// Half-extent (meters) of the playable dojo floor clamping movement and knockback displacement.
 pub const ARENA_HALF_EXTENT_M: f32 = 6.5;
@@ -256,6 +266,64 @@ pub fn defense_success_chance_pct(
     raw.round().clamp(20.0, 98.0) as u8
 }
 
+/// Computes physical impact impulse, elevation factor, lateral rotational torque, and unit
+/// force direction from attacker/defender stats, strike vector, and off-axis geometry.
+pub fn compute_impact_physics(
+    player: &Player,
+    enemy: &Enemy,
+    base_impulse: f32,
+    height_factor: f32,
+    intrinsic_torque: f32,
+    multiplier: f32,
+) -> ImpactPhysics {
+    let strength_ratio =
+        (f32::from(player.stats.strength) / f32::from(enemy.stats.strength.max(1)))
+            .clamp(0.65, 1.55);
+    let impulse = (base_impulse * strength_ratio * multiplier).max(0.0);
+    let dir_world = (enemy.pos - player.pos).normalize_or_x();
+
+    let look_rad = player.look_angle_deg.to_radians();
+    let player_fwd = Vec2::new(look_rad.cos(), look_rad.sin());
+    // 2D cross product equals sin(relative bearing): positive when target is off-axis to player's left.
+    let off_axis = (player_fwd.x * dir_world.y - player_fwd.y * dir_world.x).clamp(-1.0, 1.0);
+    let lateral_torque = (intrinsic_torque + off_axis * 0.65).clamp(-1.0, 1.0);
+
+    ImpactPhysics {
+        impulse,
+        height_factor: height_factor.clamp(-1.0, 1.0),
+        lateral_torque,
+        dir_world,
+    }
+}
+
+fn apply_enemy_impact(enemy: &mut Enemy, impact: ImpactPhysics) {
+    enemy.last_impact = Some(impact);
+    if enemy.is_active() {
+        enemy.vel += impact.dir_world * impact.impulse;
+    } else {
+        enemy.vel = Vec2::ZERO;
+    }
+}
+
+/// Applies realistic action-reaction recoil to `player_pos` along `-impact.dir_world` using
+/// swept-circle collision against `obstacles` and arena bounds clamping.
+/// Returns the actual recoil distance moved (meters).
+pub fn apply_player_recoil(
+    player_pos: &mut Vec2,
+    impact: ImpactPhysics,
+    recoil_scale: f32,
+    obstacles: &[Vec2],
+) -> f32 {
+    let recoil_dist = (impact.impulse * PLAYER_RECOIL_FACTOR * recoil_scale).max(0.0);
+    if recoil_dist <= 1e-5 {
+        return 0.0;
+    }
+    let start = *player_pos;
+    let desired = start - impact.dir_world * recoil_dist;
+    *player_pos = move_with_collision(start, desired, obstacles, MIN_COMBAT_DISTANCE_M);
+    start.distance(*player_pos)
+}
+
 /// Resolves a completed player strike against `enemy` using the prototype matrix.
 pub fn resolve_player_strike(
     player: &Player,
@@ -264,10 +332,11 @@ pub fn resolve_player_strike(
     after_feint: bool,
 ) -> StrikeResolution {
     let spec = zone.spec();
-    let hit_reaction = match zone {
-        StrikeZone::High => HitReactionKind::SnapBack,
-        StrikeZone::Mid => HitReactionKind::DoubleOver,
-        StrikeZone::Low => HitReactionKind::GroinClutch,
+    let (hit_reaction, base_impulse, height_factor, intrinsic_torque) = match zone {
+        // 3-hit Krav Maga combination finishes with a left hook imparting signed lateral torque
+        StrikeZone::High => (HitReactionKind::SnapBack, 0.18, 1.0, -0.45),
+        StrikeZone::Mid => (HitReactionKind::DoubleOver, 0.16, 0.0, -0.38),
+        StrikeZone::Low => (HitReactionKind::GroinClutch, 0.14, -1.0, -0.25),
     };
     resolve_strike_with_spec(
         player,
@@ -276,6 +345,9 @@ pub fn resolve_player_strike(
         spec,
         hit_reaction,
         0.0,
+        base_impulse,
+        height_factor,
+        intrinsic_torque,
         after_feint,
     )
 }
@@ -295,6 +367,12 @@ pub fn resolve_player_krav_strike(
         stagger_ticks: tech.stagger_ticks,
         guard_stagger_penetration: tech.guard_stagger_penetration,
     };
+    let (base_impulse, height_factor, intrinsic_torque) = match technique {
+        StrikeTechnique::PushKick => (0.34, 0.0, 0.0),
+        StrikeTechnique::PalmHeel => (0.20, 1.0, 0.15),
+        StrikeTechnique::Elbow => (0.24, 0.0, 0.75),
+        StrikeTechnique::GroinKick => (0.14, -1.0, 0.0),
+    };
     resolve_strike_with_spec(
         player,
         enemy,
@@ -302,10 +380,14 @@ pub fn resolve_player_krav_strike(
         spec,
         tech.hit_reaction,
         tech.knockback_m,
+        base_impulse,
+        height_factor,
+        intrinsic_torque,
         after_feint,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_strike_with_spec(
     player: &Player,
     enemy: &mut Enemy,
@@ -313,6 +395,9 @@ fn resolve_strike_with_spec(
     spec: StrikeSpec,
     hit_reaction: HitReactionKind,
     knockback_m: f32,
+    base_impulse: f32,
+    height_factor: f32,
+    intrinsic_torque: f32,
     after_feint: bool,
 ) -> StrikeResolution {
     if !enemy.is_active() || player.pos.distance(enemy.pos) > range_m {
@@ -321,17 +406,36 @@ fn resolve_strike_with_spec(
 
     match enemy.state {
         EnemyState::Recover { .. } | EnemyState::Stagger { .. } => {
+            let mult = if after_feint { 1.25 } else { 1.0 };
+            let impact = compute_impact_physics(
+                player,
+                enemy,
+                base_impulse,
+                height_factor,
+                intrinsic_torque,
+                mult,
+            );
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
+            apply_enemy_impact(enemy, impact);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
             }
         }
         EnemyState::Telegraph { .. } => {
+            let impact = compute_impact_physics(
+                player,
+                enemy,
+                base_impulse,
+                height_factor,
+                intrinsic_torque,
+                1.25,
+            );
             let counter_stagger = (spec.stagger_ticks * 3) / 2;
             apply_damage_and_stagger(enemy, spec.damage, counter_stagger, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
+            apply_enemy_impact(enemy, impact);
             StrikeResolution::CounterHit {
                 damage: spec.damage,
                 stagger_ticks: counter_stagger,
@@ -342,8 +446,17 @@ fn resolve_strike_with_spec(
         | EnemyState::Guard { .. }
         | EnemyState::Blocked => {
             if after_feint {
+                let impact = compute_impact_physics(
+                    player,
+                    enemy,
+                    base_impulse,
+                    height_factor,
+                    intrinsic_torque,
+                    1.25,
+                );
                 apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
                 apply_knockback(player.pos, enemy, knockback_m);
+                apply_enemy_impact(enemy, impact);
                 StrikeResolution::Hit {
                     damage: spec.damage,
                     stagger_ticks: spec.stagger_ticks,
@@ -352,10 +465,19 @@ fn resolve_strike_with_spec(
                 let penetrated =
                     ((spec.stagger_ticks as f32) * spec.guard_stagger_penetration).round() as u64;
                 if penetrated > 0 {
+                    let guarded_impact = compute_impact_physics(
+                        player,
+                        enemy,
+                        base_impulse * 0.40,
+                        height_factor,
+                        intrinsic_torque * 0.50,
+                        1.0,
+                    );
                     enemy.state = EnemyState::Stagger {
                         remaining_ticks: penetrated,
                         reaction: HitReactionKind::GuardFlinch,
                     };
+                    apply_enemy_impact(enemy, guarded_impact);
                 }
                 StrikeResolution::Guarded {
                     penetrated_stagger: penetrated,
@@ -363,8 +485,18 @@ fn resolve_strike_with_spec(
             }
         }
         EnemyState::Strike { .. } | EnemyState::Grapple { .. } => {
+            let mult = if after_feint { 1.25 } else { 1.0 };
+            let impact = compute_impact_physics(
+                player,
+                enemy,
+                base_impulse,
+                height_factor,
+                intrinsic_torque,
+                mult,
+            );
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
+            apply_enemy_impact(enemy, impact);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -435,12 +567,14 @@ pub fn resolve_player_grapple(player: &Player, enemy: &mut Enemy) -> GrappleReso
         return GrappleResolution::OutOfRange;
     }
 
+    let impact = compute_impact_physics(player, enemy, 0.12, 0.0, 0.35, 1.0);
     apply_damage_and_stagger(
         enemy,
         GRAPPLE_DAMAGE,
         GRAPPLE_STAGGER_TICKS,
         HitReactionKind::DoubleOver,
     );
+    apply_enemy_impact(enemy, impact);
     GrappleResolution::Clinched {
         damage: GRAPPLE_DAMAGE,
         stagger_ticks: GRAPPLE_STAGGER_TICKS,

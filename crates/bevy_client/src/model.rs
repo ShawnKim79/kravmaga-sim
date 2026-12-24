@@ -1346,6 +1346,75 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
     clamp_standing_pose_rom(raw)
 }
 
+/// Modulates a base enemy stagger pose using real impact physics (linear impulse magnitude,
+/// impact height factor, and lateral rotational torque) with damped elastic decay over
+/// `stagger_progress` (`0.0` at impact -> `1.0` at recovery).
+///
+/// - `impulse`: linear impact impulse (nominal medium strike ~`0.22`, heavy PushKick up to ~`0.65`).
+/// - `height_factor`: `[-1.0, 1.0]` (`+1.0` high head/upper-torso snap-back, `0.0` mid-core
+///   linear pushback / abdominal fold, `-1.0` low pelvic drop & knee buckle).
+/// - `lateral_torque`: `[-1.0, 1.0]` signed off-axis / hook rotational twist around spine & neck.
+/// - `stagger_progress`: `[0.0, 1.0]` normalized stagger timeline progress.
+///
+/// All resulting joint angles and offsets are clamped strictly inside standing human ROM limits.
+pub fn apply_action_reaction_physics(
+    base_pose: EnemyPoseSpec,
+    impulse: f32,
+    height_factor: f32,
+    lateral_torque: f32,
+    stagger_progress: f32,
+) -> EnemyPoseSpec {
+    let p = stagger_progress.clamp(0.0, 1.0);
+    // Peak whiplash at impact, smoothly damped as the fighter regains balance over stagger duration.
+    let envelope = (1.0 - p).powf(1.35);
+    let strength = (impulse.max(0.0) / 0.22).clamp(0.0, 2.0);
+    let gain = strength * envelope;
+    if gain <= 1e-4 {
+        return clamp_standing_pose_rom(base_pose);
+    }
+
+    let h = height_factor.clamp(-1.0, 1.0);
+    let torque = lateral_torque.clamp(-1.0, 1.0);
+
+    let mut out = base_pose;
+
+    // 1. Linear momentum shift along local +Z (away from attacker)
+    out.lunge_offset_z += 0.14 * gain;
+
+    // 2. Impact elevation mechanics:
+    //    - High (+1.0): whip head & upper torso backward (+pitch)
+    //    - Mid  ( 0.0): drive hips backward & fold abdomen forward (-waist pitch)
+    //    - Low  (-1.0): fold waist/torso forward (-pitch), buckle knees, and drop pelvis slightly
+    let high_w = h.max(0.0);
+    let low_w = (-h).max(0.0);
+    let mid_w = 1.0 - h.abs();
+
+    out.torso_pitch_rad += (0.14 * high_w + 0.06 * mid_w - 0.12 * low_w) * gain;
+    out.waist_euler[0] += (0.16 * high_w - 0.14 * mid_w - 0.16 * low_w) * gain;
+    out.head_euler[0] += (0.24 * high_w - 0.10 * mid_w - 0.14 * low_w) * gain;
+
+    // Conservative hip drop & knee buckle on low impacts so feet stay strictly grounded on tatami
+    out.hip_offset_y = (out.hip_offset_y - 0.01 * low_w * gain).max(-0.08);
+    out.left_knee_pitch_rad -= 0.05 * low_w * gain;
+    out.right_knee_pitch_rad -= 0.04 * low_w * gain;
+
+    // 3. Directional lateral torque (off-axis angle, horizontal Elbow, 3-hit combo hook)
+    out.torso_yaw_rad += 0.24 * torque * gain;
+    out.torso_roll_rad += 0.12 * torque * gain;
+    out.waist_euler[1] += 0.28 * torque * gain;
+    out.waist_euler[2] += 0.14 * torque * gain;
+    out.head_euler[1] += 0.34 * torque * gain;
+    out.head_euler[2] += 0.12 * torque * gain;
+
+    // 4. Arm inertia / guard disruption: heavy impulse flares arms outward (preserving torso/head clearance)
+    out.left_arm_euler[2] -= 0.16 * gain;
+    out.right_arm_euler[2] += 0.16 * gain;
+    out.left_elbow_pitch_rad -= 0.12 * gain;
+    out.right_elbow_pitch_rad -= 0.12 * gain;
+
+    clamp_standing_pose_rom(out)
+}
+
 /// Two-stage gravity knockdown trajectory from a standing `start_pose` to `neutralized_pose`:
 /// 1. Early phase (`0.0..0.48`): knees buckle deeply and pelvis drops under gravity while torso
 ///    stays relatively upright, keeping feet near the floor instead of kicking into mid-air.

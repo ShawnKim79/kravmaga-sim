@@ -2,8 +2,8 @@
 
 use crate::log::{enemy_state_label, player_state_label};
 use crate::state::{
-    DefenseState, Direction, Enemy, EnemyRole, EngagingState, EntityId, OffenseState, Player,
-    PlayerState, StrikeZone, Tick, Vec2,
+    DefenseState, Direction, Enemy, EnemyRole, EngagingState, EntityId, ImpactPhysics,
+    OffenseState, Player, PlayerState, StrikeZone, Tick, Vec2,
 };
 
 #[derive(Debug, Clone)]
@@ -13,6 +13,7 @@ pub struct EnemySnapshot {
     pub hp: i32,
     pub role: EnemyRole,
     pub state_label: String,
+    pub last_impact: Option<ImpactPhysics>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +82,7 @@ impl ReplayBuffer {
                     hp: e.hp,
                     role: e.role,
                     state_label: enemy_state_label(&e.state).to_string(),
+                    last_impact: e.last_impact,
                 })
                 .collect(),
         };

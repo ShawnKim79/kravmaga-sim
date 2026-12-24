@@ -599,6 +599,43 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         });
     }
 
+    // 1b. Integrate enemy knockback momentum with ground friction damping and swept-circle collision
+    for idx in 0..world.enemies.len() {
+        if !world.enemies[idx].is_active() {
+            world.enemies[idx].vel = Vec2::ZERO;
+            continue;
+        }
+        let speed = world.enemies[idx].vel.length();
+        if speed < crate::combat::ENEMY_VEL_STOP_EPSILON {
+            world.enemies[idx].vel = Vec2::ZERO;
+            continue;
+        }
+        let start = world.enemies[idx].pos;
+        let desired = start + world.enemies[idx].vel;
+        let mut obstacles: Vec<Vec2> = world
+            .enemies
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, e)| e.pos)
+            .collect();
+        obstacles.push(world.player.pos);
+        let next_pos = move_with_collision(start, desired, &obstacles, MIN_COMBAT_DISTANCE_M);
+        world.enemies[idx].pos = next_pos;
+
+        let moved = next_pos - start;
+        let damped = if moved.length() < speed * 0.25 {
+            moved * crate::combat::ENEMY_VEL_FRICTION_DAMPING
+        } else {
+            world.enemies[idx].vel * crate::combat::ENEMY_VEL_FRICTION_DAMPING
+        };
+        world.enemies[idx].vel = if damped.length() < crate::combat::ENEMY_VEL_STOP_EPSILON {
+            Vec2::ZERO
+        } else {
+            damped
+        };
+    }
+
     // 2. Advance enemy AI timers & check threat / blind-spot / intercept triggers
     let player_pos = world.player.pos;
     let look_angle = world.player.look_angle_deg;
@@ -628,14 +665,15 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 remaining_ticks,
                 reaction,
             } => {
-                world.enemies[idx].state = if remaining_ticks <= 1 {
-                    EnemyState::Stalk
+                if remaining_ticks <= 1 {
+                    world.enemies[idx].state = EnemyState::Stalk;
+                    world.enemies[idx].last_impact = None;
                 } else {
-                    EnemyState::Stagger {
+                    world.enemies[idx].state = EnemyState::Stagger {
                         remaining_ticks: remaining_ticks - 1,
                         reaction,
-                    }
-                };
+                    };
+                }
             }
             EnemyState::Recover { remaining_ticks } => {
                 world.enemies[idx].state = if remaining_ticks <= 1 {
@@ -1563,5 +1601,231 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn action_reaction_strength_ratio_scales_impulse_velocity_and_replay_impact() {
+        use crate::combat::{resolve_player_krav_strike, resolve_player_strike};
+
+        // Weak player vs strong enemy vs strong player vs weak enemy
+        let mut weak_player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        weak_player.stats.strength = 40;
+        let mut strong_enemy =
+            crate::state::Enemy::new(1, "Heavy", Vec2::new(1.2, 0.0), 100, EnemyRole::Engager);
+        strong_enemy.stats.strength = 90;
+        strong_enemy.state = EnemyState::Recover { remaining_ticks: 4 };
+        resolve_player_krav_strike(&weak_player, &mut strong_enemy, StrikeTechnique::PushKick, false);
+        let weak_impact = strong_enemy.last_impact.expect("weak hit records impact");
+
+        let mut strong_player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        strong_player.stats.strength = 95;
+        let mut light_enemy =
+            crate::state::Enemy::new(2, "Light", Vec2::new(1.2, 0.0), 100, EnemyRole::Flanker);
+        light_enemy.stats.strength = 50;
+        light_enemy.state = EnemyState::Recover { remaining_ticks: 4 };
+        resolve_player_krav_strike(&strong_player, &mut light_enemy, StrikeTechnique::PushKick, false);
+        let strong_impact = light_enemy.last_impact.expect("strong hit records impact");
+
+        assert!(
+            strong_impact.impulse > weak_impact.impulse * 2.0,
+            "Stronger attacker must deliver substantially greater impulse: strong={} vs weak={}",
+            strong_impact.impulse,
+            weak_impact.impulse
+        );
+        assert!(
+            light_enemy.vel.x > strong_enemy.vel.x * 2.0,
+            "Stronger attacker must impart proportionally higher initial enemy velocity"
+        );
+        // Verify clamping to [0.65, 1.55] * base(0.34)
+        assert!((weak_impact.impulse - 0.34 * 0.65).abs() < 1e-4);
+        assert!((strong_impact.impulse - 0.34 * 1.55).abs() < 1e-4);
+
+        // CounterHit / after_feint apply 1.25x impulse multiplier
+        let mut normal_e =
+            crate::state::Enemy::new(3, "Normal", Vec2::new(1.0, 0.0), 100, EnemyRole::Circler);
+        normal_e.state = EnemyState::Recover { remaining_ticks: 4 };
+        resolve_player_strike(&strong_player, &mut normal_e, StrikeZone::High, false);
+        let normal_imp = normal_e.last_impact.unwrap();
+
+        let mut counter_e =
+            crate::state::Enemy::new(4, "Counter", Vec2::new(1.0, 0.0), 100, EnemyRole::Circler);
+        counter_e.state = EnemyState::Telegraph { remaining_ticks: 4 };
+        resolve_player_strike(&strong_player, &mut counter_e, StrikeZone::High, false);
+        let counter_imp = counter_e.last_impact.unwrap();
+        assert!(
+            (counter_imp.impulse - normal_imp.impulse * 1.25).abs() < 1e-4,
+            "CounterHit must scale impulse by 1.25x"
+        );
+        assert!((normal_imp.height_factor - 1.0).abs() < 1e-5);
+
+        // Off-axis and Elbow vs High combo produce opposite / distinct lateral torque
+        let mut elbow_e =
+            crate::state::Enemy::new(5, "ElbowTarget", Vec2::new(0.8, 0.0), 100, EnemyRole::Circler);
+        elbow_e.state = EnemyState::Recover { remaining_ticks: 4 };
+        resolve_player_krav_strike(&strong_player, &mut elbow_e, StrikeTechnique::Elbow, false);
+        let elbow_imp = elbow_e.last_impact.unwrap();
+        assert!(
+            elbow_imp.lateral_torque > 0.5 && normal_imp.lateral_torque < -0.2,
+            "Elbow ({}) and left-hook combo ({}) should have distinct opposite lateral torque",
+            elbow_imp.lateral_torque,
+            normal_imp.lateral_torque
+        );
+
+        // Replay snapshot preserves last_impact
+        let mut world = SimulationWorld::new(strong_player, vec![elbow_e]);
+        world.step_tick();
+        let recorded = world.replay.frames().last().unwrap().enemies[0].last_impact;
+        assert_eq!(recorded, Some(elbow_imp));
+    }
+
+    #[test]
+    fn push_kick_applies_action_reaction_recoil_to_player_respecting_obstacles_and_walls() {
+        use crate::combat::ARENA_HALF_EXTENT_M;
+
+        // 1. Open space: PushKick along +X pushes player backward along -X
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut target =
+            crate::state::Enemy::new(1, "Target", Vec2::new(1.2, 0.0), 100, EnemyRole::Engager);
+        target.state = EnemyState::Recover { remaining_ticks: 5 };
+        let mut world = SimulationWorld::new(player, vec![target]);
+
+        world.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(
+            world.player.pos.x < -0.02,
+            "PushKick must recoil attacker backward along -X, got {:?}",
+            world.player.pos
+        );
+        assert!(world.is_healthy());
+
+        // 2. Enemy directly behind player blocks player recoil without overlap
+        let player2 = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut front =
+            crate::state::Enemy::new(1, "Front", Vec2::new(1.2, 0.0), 100, EnemyRole::Engager);
+        front.state = EnemyState::Recover { remaining_ticks: 5 };
+        let rear = crate::state::Enemy::new(
+            2,
+            "RearWall",
+            Vec2::new(-MIN_COMBAT_DISTANCE_M, 0.0),
+            100,
+            EnemyRole::Circler,
+        );
+        let mut world2 = SimulationWorld::new(player2, vec![front, rear]);
+        world2.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(
+            world2.player.pos.distance(world2.enemies[1].pos) >= MIN_COMBAT_DISTANCE_M - 1e-4,
+            "Player recoil must never overlap enemy behind: player={:?}, rear={:?}",
+            world2.player.pos,
+            world2.enemies[1].pos
+        );
+        assert!(world2.is_healthy());
+
+        // 3. Back against -X arena wall clamps player recoil strictly inside bounds
+        let wall_player =
+            crate::state::Player::new(Vec2::new(-ARENA_HALF_EXTENT_M, 0.0), 0.0, 100);
+        let mut wall_target = crate::state::Enemy::new(
+            1,
+            "WallTarget",
+            Vec2::new(-ARENA_HALF_EXTENT_M + 1.2, 0.0),
+            100,
+            EnemyRole::Engager,
+        );
+        wall_target.state = EnemyState::Recover { remaining_ticks: 5 };
+        let mut world3 = SimulationWorld::new(wall_player, vec![wall_target]);
+        world3.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(
+            world3.player.pos.x >= -ARENA_HALF_EXTENT_M - 1e-5,
+            "Player recoil must respect arena wall bounds, got {:?}",
+            world3.player.pos
+        );
+        assert!(world3.is_healthy());
+    }
+
+    #[test]
+    fn enemy_knockback_velocity_damps_smoothly_and_respects_arena_and_enemy_collision() {
+        use crate::combat::ARENA_HALF_EXTENT_M;
+
+        // 1. Open-floor velocity integration and friction damping to zero
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut enemy =
+            crate::state::Enemy::new(1, "Slider", Vec2::new(1.5, 0.0), 100, EnemyRole::Circler);
+        enemy.state = EnemyState::Stagger {
+            remaining_ticks: 15,
+            reaction: HitReactionKind::Knockback,
+        };
+        enemy.vel = Vec2::new(0.35, 0.0);
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+
+        let start_x = world.enemies[0].pos.x;
+        let mut prev_speed = world.enemies[0].vel.length();
+        for _ in 0..10 {
+            world.step_tick();
+            let cur_speed = world.enemies[0].vel.length();
+            assert!(
+                cur_speed <= prev_speed + 1e-5,
+                "Velocity must monotonically damp: prev={prev_speed}, cur={cur_speed}"
+            );
+            prev_speed = cur_speed;
+        }
+        assert!(
+            world.enemies[0].pos.x > start_x + 0.50,
+            "Enemy should slide forward along initial momentum before stopping"
+        );
+        assert_eq!(
+            world.enemies[0].vel,
+            Vec2::ZERO,
+            "Enemy velocity should damp cleanly to zero below stop epsilon"
+        );
+
+        // 2. Velocity stops cleanly against arena wall and another enemy without overlap
+        let player2 = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut pusher = crate::state::Enemy::new(
+            1,
+            "Pushed",
+            Vec2::new(1.2, 0.0),
+            100,
+            EnemyRole::Circler,
+        );
+        pusher.state = EnemyState::Stagger {
+            remaining_ticks: 10,
+            reaction: HitReactionKind::Knockback,
+        };
+        pusher.vel = Vec2::new(0.80, 0.0);
+        let mut blocker = crate::state::Enemy::new(
+            2,
+            "Blocker",
+            Vec2::new(2.0, 0.0),
+            100,
+            EnemyRole::Circler,
+        );
+        blocker.state = EnemyState::Stagger {
+            remaining_ticks: 10,
+            reaction: HitReactionKind::GuardFlinch,
+        };
+        let mut wall_runner = crate::state::Enemy::new(
+            3,
+            "WallRunner",
+            Vec2::new(ARENA_HALF_EXTENT_M - 0.15, 2.0),
+            100,
+            EnemyRole::Circler,
+        );
+        wall_runner.state = EnemyState::Stagger {
+            remaining_ticks: 10,
+            reaction: HitReactionKind::Knockback,
+        };
+        wall_runner.vel = Vec2::new(0.60, 0.0);
+
+        let mut world2 = SimulationWorld::new(player2, vec![pusher, blocker, wall_runner]);
+        for _ in 0..5 {
+            world2.step_tick();
+            assert!(
+                world2.enemies[0].pos.distance(world2.enemies[1].pos) >= MIN_COMBAT_DISTANCE_M - 1e-4,
+                "Sliding enemy must not overlap blocking enemy"
+            );
+            assert!(
+                world2.enemies[2].pos.x <= ARENA_HALF_EXTENT_M + 1e-5,
+                "Sliding enemy must stay inside arena half-extent"
+            );
+        }
+        assert!(world2.is_healthy());
     }
 }

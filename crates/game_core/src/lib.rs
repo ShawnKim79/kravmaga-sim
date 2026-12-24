@@ -196,6 +196,26 @@ impl SimulationWorld {
                 zone,
                 after_feint,
             );
+            let mut recoil_m = 0.0;
+            if matches!(
+                res,
+                StrikeResolution::Hit { .. } | StrikeResolution::CounterHit { .. }
+            ) {
+                if let Some(impact) = self.enemies[idx].last_impact {
+                    let recoil_scale = match zone {
+                        StrikeZone::High => 0.55,
+                        StrikeZone::Mid => 0.45,
+                        StrikeZone::Low => 0.35,
+                    };
+                    let obstacles: Vec<Vec2> = self.enemies.iter().map(|e| e.pos).collect();
+                    recoil_m = combat::apply_player_recoil(
+                        &mut self.player.pos,
+                        impact,
+                        recoil_scale,
+                        &obstacles,
+                    );
+                }
+            }
             let hp_after = self.enemies[idx].hp;
             let next_state = enemy_state_label(&self.enemies[idx].state);
 
@@ -214,8 +234,13 @@ impl SimulationWorld {
                     enemy_id: target_id,
                     from: prev_state.to_string(),
                     to: next_state.to_string(),
-                    distance_m: dist,
+                    distance_m: self.player.pos.distance(self.enemies[idx].pos),
                 });
+            }
+
+            if recoil_m > 0.0 {
+                enforce_min_separation(&mut self.player.pos, &mut self.enemies);
+                self.update_body_blocks();
             }
             res
         } else {
@@ -271,6 +296,27 @@ impl SimulationWorld {
                 );
             }
             let knockback_m = pos_before.distance(self.enemies[idx].pos);
+            let mut recoil_m = 0.0;
+            if matches!(
+                res,
+                StrikeResolution::Hit { .. } | StrikeResolution::CounterHit { .. }
+            ) {
+                if let Some(impact) = self.enemies[idx].last_impact {
+                    let recoil_scale = match technique {
+                        StrikeTechnique::PushKick => 1.0,
+                        StrikeTechnique::Elbow => 0.65,
+                        StrikeTechnique::PalmHeel => 0.55,
+                        StrikeTechnique::GroinKick => 0.35,
+                    };
+                    let obstacles: Vec<Vec2> = self.enemies.iter().map(|e| e.pos).collect();
+                    recoil_m = combat::apply_player_recoil(
+                        &mut self.player.pos,
+                        impact,
+                        recoil_scale,
+                        &obstacles,
+                    );
+                }
+            }
             let hp_after = self.enemies[idx].hp;
             let next_state = enemy_state_label(&self.enemies[idx].state);
 
@@ -295,7 +341,7 @@ impl SimulationWorld {
                 });
             }
 
-            if knockback_m > 0.0 {
+            if knockback_m > 0.0 || recoil_m > 0.0 {
                 enforce_min_separation(&mut self.player.pos, &mut self.enemies);
                 self.update_body_blocks();
             }

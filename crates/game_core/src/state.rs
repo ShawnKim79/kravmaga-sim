@@ -1,5 +1,7 @@
 //! Player HFSM, Enemy FSM, roles, and spatial primitives.
 
+use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub};
+
 pub type Tick = u64;
 pub type EntityId = u32;
 
@@ -15,6 +17,23 @@ impl Vec2 {
 
     pub fn new(x: f32, y: f32) -> Self {
         Self { x, y }
+    }
+
+    pub fn length(self) -> f32 {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+
+    /// Returns a unit vector in the same direction as `self`, falling back to `+X` if near zero.
+    pub fn normalize_or_x(self) -> Self {
+        let len = self.length();
+        if len > f32::EPSILON {
+            Self {
+                x: self.x / len,
+                y: self.y / len,
+            }
+        } else {
+            Self { x: 1.0, y: 0.0 }
+        }
     }
 
     pub fn distance(self, other: Self) -> f32 {
@@ -53,6 +72,73 @@ impl Vec2 {
         let allowed_step = step.min(dist - min_dist);
         self.move_toward(target, allowed_step)
     }
+}
+
+impl Add for Vec2 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            x: self.x + rhs.x,
+            y: self.y + rhs.y,
+        }
+    }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl Sub for Vec2 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self::Output {
+        Self {
+            x: self.x - rhs.x,
+            y: self.y - rhs.y,
+        }
+    }
+}
+
+impl Mul<f32> for Vec2 {
+    type Output = Self;
+    fn mul(self, rhs: f32) -> Self::Output {
+        Self {
+            x: self.x * rhs,
+            y: self.y * rhs,
+        }
+    }
+}
+
+impl MulAssign<f32> for Vec2 {
+    fn mul_assign(&mut self, rhs: f32) {
+        self.x *= rhs;
+        self.y *= rhs;
+    }
+}
+
+impl Neg for Vec2 {
+    type Output = Self;
+    fn neg(self) -> Self::Output {
+        Self {
+            x: -self.x,
+            y: -self.y,
+        }
+    }
+}
+
+/// Physical momentum and directional impact data recorded on hit for action-reaction dynamics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpactPhysics {
+    /// Linear impulse magnitude (meters/tick initial velocity kick).
+    pub impulse: f32,
+    /// Impact elevation factor in `[-1.0, 1.0]` (`+1.0` High/PalmHeel, `0.0` Mid/PushKick/Elbow, `-1.0` Low/GroinKick).
+    pub height_factor: f32,
+    /// Signed lateral rotational torque in `[-1.0, 1.0]` from off-axis angle and hooking/slashing vectors.
+    pub lateral_torque: f32,
+    /// Normalized world-space impact direction from attacker toward target.
+    pub dir_world: Vec2,
 }
 
 /// Relative direction for head turns, slips, and audio sectors.
@@ -333,6 +419,10 @@ pub struct Enemy {
     pub id: EntityId,
     pub name: String,
     pub pos: Vec2,
+    /// Ground-plane knockback/momentum velocity (meters/tick), integrated and damped each tick.
+    pub vel: Vec2,
+    /// Most recent physical impact received for momentum & 3D action-reaction hit modulation.
+    pub last_impact: Option<ImpactPhysics>,
     pub hp: i32,
     pub max_hp: i32,
     pub stats: FighterStats,
@@ -354,6 +444,8 @@ impl Enemy {
             id,
             name: name.into(),
             pos,
+            vel: Vec2::ZERO,
+            last_impact: None,
             hp: max_hp,
             max_hp,
             stats: FighterStats::for_enemy_role(role),

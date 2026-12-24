@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use game_core::combat::{CLOSE_COMBAT_RANGE_M, ESCAPE_DISTANCE_M, GRAPPLE_RANGE_M, MELEE_RANGE_M};
 use game_core::fov::FOV_HALF_ANGLE_DEG;
-use game_core::state::{Enemy, EntityId, Vec2 as SimVec2};
+use game_core::state::{Enemy, EntityId, ImpactPhysics, Vec2 as SimVec2};
 
 use crate::coords::{
     facing_quat_from_sim, first_person_camera_transform, forward_dir_from_look_deg,
@@ -20,13 +20,14 @@ use crate::coords::{
     DEFAULT_ASPECT_RATIO, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
-    apply_idle_combat_rhythm, apply_locomotion_gait, collapse_pose_for_progress,
-    player_pose_for_state_label, player_state_color_from_label, pose_and_style_for_enemy_state,
-    pose_and_style_for_state_label, pose_for_action_phase, spawn_enemy_humanoid,
-    spawn_player_humanoid, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint, EnemyHipJoint,
-    EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot,
-    EnemyVisualSpec, HumanoidMeshAssets, PlayerArmJoint, PlayerElbowJoint, PlayerHeadJoint,
-    PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
+    apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
+    collapse_pose_for_progress, player_pose_for_state_label, player_state_color_from_label,
+    pose_and_style_for_enemy_state, pose_and_style_for_state_label, pose_for_action_phase,
+    spawn_enemy_humanoid, spawn_player_humanoid, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint,
+    EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint,
+    EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerArmJoint, PlayerElbowJoint,
+    PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint,
+    PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
 
@@ -266,6 +267,7 @@ struct ActiveEnemyTarget {
     pos: SimVec2,
     spec: EnemyVisualSpec,
     action_phase: Option<f32>,
+    last_impact: Option<ImpactPhysics>,
     is_selected_target: bool,
     template: Option<Enemy>,
 }
@@ -525,6 +527,7 @@ pub fn sync_3d_world_visuals(
                         pos: interp_e_pos,
                         spec,
                         action_phase: e_phase,
+                        last_impact: snap_e.last_impact,
                         is_selected_target: frame.player_target_id == Some(snap_e.id)
                             && snap_e.hp > 0,
                         template,
@@ -568,6 +571,7 @@ pub fn sync_3d_world_visuals(
                 } else {
                     client.live_enemy_action_phase(&e.state)
                 },
+                last_impact: e.last_impact,
                 is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
                 template: Some(e.clone()),
             })
@@ -728,13 +732,28 @@ pub fn sync_3d_world_visuals(
             let is_downed = target.spec.state_code == "NEUTRALIZED";
 
             if snap {
+                let snapped_pose = if target.spec.state_code.starts_with("STAGGER") {
+                    if let Some(impact) = target.last_impact {
+                        apply_action_reaction_physics(
+                            target.spec.pose,
+                            impact.impulse,
+                            impact.height_factor,
+                            impact.lateral_torque,
+                            target.action_phase.unwrap_or(0.0),
+                        )
+                    } else {
+                        target.spec.pose
+                    }
+                } else {
+                    target.spec.pose
+                };
                 tf.translation = desired_pos;
                 tf.rotation = facing_quat_from_sim(target.pos, player_pos);
                 root.gait.reset(desired_pos);
                 root.was_downed = is_downed;
                 root.downed_progress = if is_downed { 1.0 } else { 0.0 };
-                root.fall_start_pose = target.spec.pose;
-                root.current_pose = target.spec.pose;
+                root.fall_start_pose = snapped_pose;
+                root.current_pose = snapped_pose;
                 root.current_srgb = target.spec.base_srgb;
                 root.current_emissive = target.spec.emissive_linear;
                 interpolated_poses.insert(root.enemy_id, root.current_pose);
@@ -764,12 +783,23 @@ pub fn sync_3d_world_visuals(
                 } else {
                     root.was_downed = false;
                     root.downed_progress = 0.0;
-                    let phased_target = match target.action_phase {
+                    let mut phased_target = match target.action_phase {
                         Some(phase_t) => {
                             pose_for_action_phase(target.spec.state_code, target.spec.pose, phase_t)
                         }
                         None => target.spec.pose,
                     };
+                    if target.spec.state_code.starts_with("STAGGER") {
+                        if let Some(impact) = target.last_impact {
+                            phased_target = apply_action_reaction_physics(
+                                phased_target,
+                                impact.impulse,
+                                impact.height_factor,
+                                impact.lateral_torque,
+                                target.action_phase.unwrap_or(0.0),
+                            );
+                        }
+                    }
                     let e_pose_blend = if target.spec.state_code == "STRIKE"
                         || target.spec.state_code.starts_with("STAGGER")
                     {
