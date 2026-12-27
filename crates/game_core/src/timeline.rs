@@ -1,4 +1,4 @@
-//! Active-Pause tick loop, 4 Decision Point triggers, and player command dispatch.
+//! Continuous real-time tick loop with melee-range Active-Pause Decision Points and command dispatch.
 
 use crate::combat::{
     can_escape, can_guard_attack, enforce_min_separation, move_with_collision, GameOutcome,
@@ -20,7 +20,11 @@ use crate::SimulationWorld;
 /// Simulation tick rate (`10 ticks = 1.0 second`).
 pub const TICKS_PER_SECOND: u64 = 10;
 
-/// The 4 automatic pause triggers from the specification.
+/// Automatic pause triggers for tactical decision interrupts.
+///
+/// `PlayerActionComplete` is retained for client enum compatibility, while continuous
+/// real-time progression pauses only on melee-range entry/engagement, close-range
+/// windups, blind-spot cues, and third-party intercepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionPoint {
     PlayerActionComplete,
@@ -82,7 +86,6 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
 
     match &world.player.state {
         PlayerState::Observe | PlayerState::TargetSelect => {
-            cmds.push(PlayerCommand::Wait { ticks: 2 });
             cmds.push(PlayerCommand::TurnHead {
                 dir: Direction::Left,
             });
@@ -164,7 +167,6 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
             cmds.push(PlayerCommand::Disengage);
         }
         PlayerState::TurnHead { .. } | PlayerState::Engaging(EngagingState::Approach { .. }) => {
-            cmds.push(PlayerCommand::Continue);
             cmds.push(PlayerCommand::GuardCounter);
             cmds.push(PlayerCommand::ParrySlip {
                 dir: Direction::Left,
@@ -350,9 +352,54 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
     world.audit_anomalies();
 }
 
+/// Returns `true` when the player is in a state that can immediately act on a threat interrupt
+/// without being locked inside an un-cancellable animation, recovery, or stagger.
+fn player_can_react_to_threat(state: &PlayerState) -> bool {
+    matches!(
+        state,
+        PlayerState::Observe
+            | PlayerState::TargetSelect
+            | PlayerState::TurnHead { .. }
+            | PlayerState::Engaging(EngagingState::Approach { .. })
+    )
+}
+
+/// Emits blind-spot telegraph audio cues (when `OutOfFov`) and sets a melee threat Decision Point
+/// if the player can currently react and no higher-priority interrupt is already active.
+fn notify_melee_windup(
+    world: &mut SimulationWorld,
+    player_pos: Vec2,
+    look_angle: f32,
+    enemy_id: EntityId,
+    enemy_pos: Vec2,
+    pause_reason: &mut Option<DecisionPoint>,
+) {
+    let vis = classify_fov(player_pos, look_angle, enemy_pos);
+    if vis == FovVisibility::InFov {
+        if player_can_react_to_threat(&world.player.state) && pause_reason.is_none() {
+            *pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
+        }
+    } else {
+        let sector = audio_sector(player_pos, look_angle, enemy_pos);
+        world.pending_cues.push(BlindSpotCue::TelegraphAudio {
+            enemy_id,
+            sector,
+        });
+        if player_can_react_to_threat(&world.player.state) && pause_reason.is_none() {
+            *pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
+        }
+    }
+}
+
 /// Advances player and enemy timers by 1 tick and returns any triggered Decision Point.
 pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     let mut pause_reason: Option<DecisionPoint> = None;
+    let prev_in_melee: Vec<(EntityId, bool)> = world
+        .enemies
+        .iter()
+        .map(|e| (e.id, e.is_active() && world.player.pos.distance(e.pos) <= MELEE_RANGE_M))
+        .collect();
+    let mut player_returned_to_observe = false;
 
     // 1. Advance player state timers
     if matches!(world.player.state, PlayerState::Observe | PlayerState::TargetSelect) {
@@ -372,7 +419,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     Direction::Front => 0.0,
                 };
                 world.player.look_angle_deg += delta;
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::TurnHead {
@@ -383,7 +430,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         }
         PlayerState::Recovery { remaining_ticks } => {
             if remaining_ticks <= 1 {
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Recovery {
@@ -396,7 +443,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             blind_hits_taken,
         } => {
             if remaining_ticks <= 1 {
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Stagger {
@@ -433,7 +480,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 true
             };
             if remaining_ticks <= 1 || reached_strike_range {
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Engaging(EngagingState::Approach {
@@ -448,7 +495,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         })) => {
             if remaining_ticks <= 1 {
                 world.player.feint_primed = true;
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint {
@@ -546,7 +593,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             counter_ready,
         })) => {
             if remaining_ticks <= 1 {
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
@@ -579,7 +626,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     MIN_COMBAT_DISTANCE_M,
                 );
                 enforce_min_separation(&mut world.player.pos, &mut world.enemies);
-                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
@@ -702,42 +749,36 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     );
                     world.enemies[idx].state = next_state;
                     if is_attack_windup {
-                        if vis == FovVisibility::InFov {
-                            if pause_reason.is_none() {
-                                pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
-                            }
-                        } else {
-                            let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
-                            world.pending_cues.push(BlindSpotCue::TelegraphAudio {
-                                enemy_id,
-                                sector,
-                            });
-                            if pause_reason.is_none() {
-                                pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
-                            }
-                        }
-                    }
-                } else if enemy_role == EnemyRole::Engager && dist > 1.4 {
-                    world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
-                    if vis == FovVisibility::InFov && pause_reason.is_none() {
-                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
-                    }
-                } else if enemy_role == EnemyRole::Engager && dist <= 1.5 {
-                    world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
-                    if vis == FovVisibility::InFov {
-                        pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
-                    } else {
-                        let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
-                        world.pending_cues.push(BlindSpotCue::TelegraphAudio {
+                        let enemy_pos = world.enemies[idx].pos;
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
                             enemy_id,
-                            sector,
-                        });
-                        pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
+                            enemy_pos,
+                            &mut pause_reason,
+                        );
                     }
+                } else if enemy_role == EnemyRole::Engager && dist > MELEE_RANGE_M {
+                    world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
+                } else if enemy_role == EnemyRole::Engager && dist <= MELEE_RANGE_M {
+                    world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
+                    let enemy_pos = world.enemies[idx].pos;
+                    notify_melee_windup(
+                        world,
+                        player_pos,
+                        look_angle,
+                        enemy_id,
+                        enemy_pos,
+                        &mut pause_reason,
+                    );
                 } else if enemy_role == EnemyRole::Flanker {
                     move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.18);
-                    if vis == FovVisibility::OutOfFov && dist <= 2.2 {
-                        let sector = audio_sector(player_pos, look_angle, world.enemies[idx].pos);
+                    let new_pos = world.enemies[idx].pos;
+                    let new_dist = new_pos.distance(player_pos);
+                    let new_vis = classify_fov(player_pos, look_angle, new_pos);
+                    if new_vis == FovVisibility::OutOfFov && new_dist <= 2.2 {
+                        let sector = audio_sector(player_pos, look_angle, new_pos);
                         world.pending_cues.push(BlindSpotCue::Footstep {
                             enemy_id,
                             sector,
@@ -762,13 +803,46 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             }
             EnemyState::Advance { remaining_ticks } => {
                 move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.25);
-                let new_dist = world.enemies[idx].pos.distance(player_pos);
-                if new_dist <= CLOSE_COMBAT_RANGE_M {
-                    world.enemies[idx].state =
-                        choose_close_combat_state(enemy_id, current_tick, new_dist);
+                let new_pos = world.enemies[idx].pos;
+                let new_dist = new_pos.distance(player_pos);
+                if new_dist <= GRAPPLE_RANGE_M
+                    || (new_dist <= CLOSE_COMBAT_RANGE_M && remaining_ticks <= 1)
+                {
+                    let next_state = choose_close_combat_state(enemy_id, current_tick, new_dist);
+                    let is_attack_windup = matches!(
+                        next_state,
+                        EnemyState::Telegraph { .. } | EnemyState::Grapple { .. }
+                    );
+                    world.enemies[idx].state = next_state;
+                    if is_attack_windup {
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
+                            enemy_id,
+                            new_pos,
+                            &mut pause_reason,
+                        );
+                    }
+                } else if new_dist <= MELEE_RANGE_M {
+                    if remaining_ticks <= 1 {
+                        world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
+                            enemy_id,
+                            new_pos,
+                            &mut pause_reason,
+                        );
+                    } else {
+                        world.enemies[idx].state = EnemyState::Advance {
+                            remaining_ticks: remaining_ticks - 1,
+                        };
+                    }
                 } else {
                     world.enemies[idx].state = if remaining_ticks <= 1 {
-                        EnemyState::Telegraph { remaining_ticks: 5 }
+                        EnemyState::Advance { remaining_ticks: 4 }
                     } else {
                         EnemyState::Advance {
                             remaining_ticks: remaining_ticks - 1,
@@ -947,6 +1021,75 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
 
     enforce_min_separation(&mut world.player.pos, &mut world.enemies);
 
+    // Clear any threat pause if the player became locked in an un-cancellable state
+    // (e.g. staggered by another enemy later in the same tick) rather than InterceptReact.
+    let can_pause_now = player_can_react_to_threat(&world.player.state)
+        || matches!(
+            world.player.state,
+            PlayerState::Engaging(EngagingState::InterceptReact { .. })
+        );
+    if !can_pause_now {
+        pause_reason = None;
+    }
+
+    // 3. Melee-range entry & post-action Observe re-evaluation interrupt:
+    // Pause when an active enemy newly crosses into `MELEE_RANGE_M`, or when the player
+    // finishes an action and returns to `Observe` with an active enemy already in `MELEE_RANGE_M`.
+    if pause_reason.is_none()
+        && matches!(
+            world.player.state,
+            PlayerState::Observe | PlayerState::TargetSelect
+        )
+    {
+        let was_in_melee = |id: EntityId| -> bool {
+            prev_in_melee
+                .iter()
+                .find(|(eid, _)| *eid == id)
+                .map(|(_, in_range)| *in_range)
+                .unwrap_or(false)
+        };
+
+        let trigger_enemy = world
+            .enemies
+            .iter()
+            .filter(|e| {
+                if !e.is_active() {
+                    return false;
+                }
+                let dist_now = world.player.pos.distance(e.pos);
+                dist_now <= MELEE_RANGE_M && (!was_in_melee(e.id) || player_returned_to_observe)
+            })
+            .min_by(|a, b| {
+                let da = world.player.pos.distance(a.pos);
+                let db = world.player.pos.distance(b.pos);
+                da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|e| (e.id, e.pos));
+
+        if let Some((enemy_id, enemy_pos)) = trigger_enemy {
+            let cur_vis = classify_fov(world.player.pos, world.player.look_angle_deg, enemy_pos);
+            if cur_vis == FovVisibility::InFov {
+                pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
+            } else {
+                let has_cue_for_enemy = world.pending_cues.iter().any(|cue| match cue {
+                    BlindSpotCue::Footstep { enemy_id: id, .. }
+                    | BlindSpotCue::TelegraphAudio { enemy_id: id, .. }
+                    | BlindSpotCue::InterceptWarning { enemy_id: id, .. } => *id == enemy_id,
+                });
+                if !has_cue_for_enemy {
+                    let sector =
+                        audio_sector(world.player.pos, world.player.look_angle_deg, enemy_pos);
+                    world.pending_cues.push(BlindSpotCue::Footstep {
+                        enemy_id,
+                        sector,
+                        approaching_fast: true,
+                    });
+                }
+                pause_reason = Some(DecisionPoint::BlindSpotAudioCue { enemy_id });
+            }
+        }
+    }
+
     pause_reason
 }
 
@@ -997,9 +1140,25 @@ mod tests {
             }
             let cmds = world.available_commands();
             assert!(!cmds.is_empty(), "commands must not be empty at tick {}", world.tick);
+            assert!(
+                !cmds.iter().any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)),
+                "decision pause must not depend on Wait/Continue, got {cmds:?}"
+            );
             world.apply_command(cmds[0].clone());
-            world.run_until_decision(40);
+            let res = world.run_until_decision(40);
+            if res.paused_at.is_some() && res.outcome == GameOutcome::Ongoing {
+                let paused_cmds = world.available_commands();
+                assert!(!paused_cmds.is_empty());
+                assert!(
+                    !paused_cmds
+                        .iter()
+                        .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)),
+                    "paused decision point at tick {} offered turn-based Wait/Continue: {paused_cmds:?}",
+                    world.tick
+                );
+            }
         }
+        assert!(world.is_healthy());
     }
 
     #[test]
@@ -1533,10 +1692,22 @@ mod tests {
                     assert!(!cmds.is_empty());
 
                     let chosen = if clinch_first {
-                        // Clinch-focused fighter: Grapple > Approach (to close in) > KravStrike > Strike > GuardCounter
+                        // Clinch-focused fighter: Grapple > Approach > GuardCounter (while enemy advances into clinch) > KravStrike > Strike
+                        let enemy_advancing_outside_clinch = world.enemies.iter().any(|e| {
+                            e.is_active()
+                                && matches!(e.state, EnemyState::Advance { .. })
+                                && world.player.pos.distance(e.pos) > GRAPPLE_RANGE_M
+                        });
                         cmds.iter()
                             .find(|c| matches!(c, PlayerCommand::Grapple { .. }))
                             .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Approach { .. })))
+                            .or_else(|| {
+                                if enemy_advancing_outside_clinch {
+                                    cmds.iter().find(|c| matches!(c, PlayerCommand::GuardCounter))
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::KravStrike { .. })))
                             .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::Strike { .. })))
                             .or_else(|| cmds.iter().find(|c| matches!(c, PlayerCommand::GuardCounter)))
@@ -1827,5 +1998,287 @@ mod tests {
             );
         }
         assert!(world2.is_healthy());
+    }
+
+    #[test]
+    fn far_range_runs_continuously_and_interrupts_on_exact_melee_entry_tick() {
+        // Case 1: Engager at 2.25m (> MELEE_RANGE_M = 1.5m)
+        // Tick 1: Stalk -> Advance (2.25m) -> no pause
+        // Tick 2: Advance -> 2.00m -> no pause
+        // Tick 3: Advance -> 1.75m -> no pause
+        // Tick 4: Advance -> 1.50m <= MELEE_RANGE_M -> exact interrupt tick!
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let engager =
+            crate::state::Enemy::new(1, "Engager", Vec2::new(2.25, 0.0), 80, EnemyRole::Engager);
+        let mut world = SimulationWorld::new(player.clone(), vec![engager]);
+
+        for expected_tick in 1..=3 {
+            let res = world.step_tick();
+            assert_eq!(res.tick, expected_tick);
+            assert_eq!(
+                res.paused_at, None,
+                "tick {expected_tick}: must not pause while enemy is outside MELEE_RANGE_M (dist={:.2}m)",
+                world.player.pos.distance(world.enemies[0].pos)
+            );
+            assert!(world.player.pos.distance(world.enemies[0].pos) > MELEE_RANGE_M);
+        }
+
+        let entry_res = world.step_tick();
+        assert_eq!(entry_res.tick, 4);
+        assert!(world.player.pos.distance(world.enemies[0].pos) <= MELEE_RANGE_M + 1e-5);
+        assert_eq!(
+            entry_res.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 }),
+            "must pause on the exact tick enemy enters MELEE_RANGE_M"
+        );
+        let cmds = world.available_commands();
+        assert!(!cmds.is_empty());
+        assert!(!cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)));
+        assert!(cmds.iter().any(|c| matches!(c, PlayerCommand::Strike { .. })));
+        assert!(world.is_healthy());
+
+        // Case 2: Very far Engager at 3.50m must keep advancing past the initial 4-tick Advance window
+        // without telegraphing at long range or pausing until entering MELEE_RANGE_M on tick 9.
+        let far_engager =
+            crate::state::Enemy::new(1, "FarEngager", Vec2::new(3.50, 0.0), 80, EnemyRole::Engager);
+        let mut far_world = SimulationWorld::new(player, vec![far_engager]);
+        for expected_tick in 1..=8 {
+            let res = far_world.step_tick();
+            assert_eq!(res.tick, expected_tick);
+            assert_eq!(res.paused_at, None, "tick {expected_tick} must flow continuously");
+            assert!(
+                matches!(far_world.enemies[0].state, EnemyState::Advance { .. }),
+                "far enemy at {:.2}m must stay in Advance rather than telegraphing empty air",
+                far_world.player.pos.distance(far_world.enemies[0].pos)
+            );
+        }
+        let far_entry = far_world.step_tick();
+        assert_eq!(far_entry.tick, 9);
+        assert_eq!(
+            far_entry.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 })
+        );
+        assert!(far_world.is_healthy());
+    }
+
+    #[test]
+    fn no_action_complete_pause_when_all_enemies_outside_melee_range() {
+        // Stationary Circler at 3.0m (> MELEE_RANGE_M) -> player actions completing into Observe must NOT pause.
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let far_circler =
+            crate::state::Enemy::new(1, "FarCircler", Vec2::new(3.0, 0.0), 80, EnemyRole::Circler);
+        let mut world = SimulationWorld::new(player.clone(), vec![far_circler]);
+
+        // TurnHead (3 ticks) completes into Observe with zero DecisionPoint pauses
+        world.apply_command(PlayerCommand::TurnHead {
+            dir: Direction::Left,
+        });
+        for _ in 0..3 {
+            let res = world.step_tick();
+            assert_eq!(res.paused_at, None);
+        }
+        assert_eq!(world.player.state, PlayerState::Observe);
+
+        // GuardCounter (6 ticks) completes into Observe with zero pauses
+        world.apply_command(PlayerCommand::GuardCounter);
+        let res = world.run_until_decision(6);
+        assert_eq!(res.paused_at, None);
+        assert_eq!(world.player.state, PlayerState::Observe);
+
+        // ParrySlip (4 ticks) completes into Observe with zero pauses while staying > MELEE_RANGE_M
+        world.apply_command(PlayerCommand::ParrySlip {
+            dir: Direction::Right,
+        });
+        let res = world.run_until_decision(4);
+        assert_eq!(res.paused_at, None);
+        assert_eq!(world.player.state, PlayerState::Observe);
+
+        // Stagger recovery completes into Observe with zero pauses when enemy is outside MELEE_RANGE_M
+        world.player.state = PlayerState::Stagger {
+            remaining_ticks: 2,
+            blind_hits_taken: 0,
+        };
+        let res = world.run_until_decision(3);
+        assert_eq!(res.paused_at, None);
+        assert_eq!(world.player.state, PlayerState::Observe);
+        assert!(world.is_healthy());
+
+        // Contrast: when an active enemy IS inside MELEE_RANGE_M (1.2m), returning to Observe MUST interrupt
+        // with InFovThreatStarted (if visible) or BlindSpotAudioCue (if out of FOV).
+        let mut close_enemy =
+            crate::state::Enemy::new(1, "CloseEnemy", Vec2::new(1.2, 0.0), 80, EnemyRole::Circler);
+        close_enemy.state = EnemyState::Recover { remaining_ticks: 6 };
+        let mut close_world = SimulationWorld::new(player, vec![close_enemy]);
+
+        // TurnHead Left (+75°) places enemy at -75° (OutOfFov) upon returning to Observe -> BlindSpotAudioCue
+        close_world.apply_command(PlayerCommand::TurnHead {
+            dir: Direction::Left,
+        });
+        assert_eq!(close_world.step_tick().paused_at, None);
+        assert_eq!(close_world.step_tick().paused_at, None);
+        let turn_done = close_world.step_tick();
+        assert_eq!(close_world.player.state, PlayerState::Observe);
+        assert_eq!(
+            turn_done.paused_at,
+            Some(DecisionPoint::BlindSpotAudioCue { enemy_id: 1 })
+        );
+
+        // TurnHead Right (-75°) faces enemy again (InFov) upon returning to Observe -> InFovThreatStarted
+        close_world.enemies[0].state = EnemyState::Recover { remaining_ticks: 6 };
+        close_world.apply_command(PlayerCommand::TurnHead {
+            dir: Direction::Right,
+        });
+        let turn_back = close_world.run_until_decision(5);
+        assert_eq!(close_world.player.state, PlayerState::Observe);
+        assert_eq!(
+            turn_back.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 })
+        );
+        assert!(close_world.is_healthy());
+    }
+
+    #[test]
+    fn blind_spot_flanker_entry_and_third_party_intercept_trigger_interrupts() {
+        // Sub-case A: OutOfFov Flanker at (-1.90, 0.0) steps 0.18m/tick:
+        // Tick 1 -> 1.72m (no pause), Tick 2 -> 1.54m (no pause), Tick 3 -> 1.36m <= 1.5m -> BlindSpotAudioCue!
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let flanker =
+            crate::state::Enemy::new(2, "RearFlanker", Vec2::new(-1.90, 0.0), 70, EnemyRole::Flanker);
+        let mut world = SimulationWorld::new(player.clone(), vec![flanker]);
+
+        assert_eq!(world.step_tick().paused_at, None);
+        assert_eq!(world.step_tick().paused_at, None);
+        let entry = world.step_tick();
+        assert_eq!(entry.tick, 3);
+        assert!(world.player.pos.distance(world.enemies[0].pos) <= MELEE_RANGE_M);
+        assert_eq!(
+            entry.paused_at,
+            Some(DecisionPoint::BlindSpotAudioCue { enemy_id: 2 })
+        );
+        assert!(!world.pending_cues.is_empty());
+        assert!(world.is_healthy());
+
+        // Sub-case B: Third-party Flanker intrudes while player is in Defense (GuardCounter) -> ThirdPartyIntercept
+        let mut p2 = player;
+        p2.target_id = Some(1);
+        let front =
+            crate::state::Enemy::new(1, "Front", Vec2::new(2.5, 0.0), 80, EnemyRole::Circler);
+        let intruder =
+            crate::state::Enemy::new(2, "Intruder", Vec2::new(-1.9, 0.0), 70, EnemyRole::Flanker);
+        let mut intercept_world = SimulationWorld::new(p2, vec![front, intruder]);
+        intercept_world.apply_command(PlayerCommand::GuardCounter);
+
+        let intercept_res = intercept_world.step_tick();
+        assert_eq!(
+            intercept_res.paused_at,
+            Some(DecisionPoint::ThirdPartyIntercept { intruder_id: 2 })
+        );
+        assert!(matches!(
+            intercept_world.player.state,
+            PlayerState::Engaging(EngagingState::InterceptReact { intruder_id: 2, .. })
+        ));
+        let intercept_cmds = intercept_world.available_commands();
+        assert!(intercept_cmds.contains(&PlayerCommand::SwitchToDefend { intruder_id: 2 }));
+        assert!(intercept_cmds.contains(&PlayerCommand::CommitOriginal));
+        assert!(intercept_cmds.contains(&PlayerCommand::Disengage));
+        assert!(!intercept_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)));
+        assert!(intercept_world.is_healthy());
+    }
+
+    #[test]
+    fn melee_combat_and_escape_work_without_wait_or_continue_dependency() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut enemy =
+            crate::state::Enemy::new(1, "CloseBrawler", Vec2::new(1.1, 0.0), 80, EnemyRole::Engager);
+        enemy.state = EnemyState::Recover { remaining_ticks: 8 };
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+
+        // Observe never exposes Wait or Continue
+        let init_cmds = world.available_commands();
+        assert!(!init_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)));
+
+        // Low Strike (4t windup + 6t recovery = 10t) runs smoothly without mid-action Continue pauses,
+        // staggers enemy for 28t (leaving 22t >= ESCAPE_TICKS upon returning to Observe), and pauses cleanly.
+        world.apply_command(PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::Low,
+        });
+        let res = world.run_until_decision(20);
+        assert_eq!(world.player.state, PlayerState::Observe);
+        assert_eq!(
+            res.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 })
+        );
+        assert!(world.is_escape_unlocked());
+
+        let post_cmds = world.available_commands();
+        assert!(post_cmds.contains(&PlayerCommand::Escape));
+        assert!(!post_cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)));
+
+        world.apply_command(PlayerCommand::Escape);
+        assert_eq!(world.outcome, GameOutcome::VictoryEscape);
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn close_range_windup_interrupts_approach_and_blind_spot_telegraph_pauses() {
+        // 1. Enemy #2 inside MELEE_RANGE_M starts Telegraph while player is mid-Approach toward #1 ->
+        //    interrupts immediately with defensive cancel options (and no turn-based Continue).
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let far_target =
+            crate::state::Enemy::new(1, "FarTarget", Vec2::new(2.60, 0.0), 80, EnemyRole::Circler);
+        let close_engager =
+            crate::state::Enemy::new(2, "CloseEngager", Vec2::new(1.35, 0.25), 80, EnemyRole::Engager);
+        let mut world = SimulationWorld::new(player, vec![far_target, close_engager]);
+        world.apply_command(PlayerCommand::Approach { target_id: 1 });
+
+        let res = world.step_tick();
+        assert!(matches!(
+            world.player.state,
+            PlayerState::Engaging(EngagingState::Approach { target_id: 1, .. })
+        ));
+        assert_eq!(
+            res.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 2 })
+        );
+        assert!(matches!(
+            world.enemies[1].state,
+            EnemyState::Telegraph { .. } | EnemyState::Grapple { .. }
+        ));
+        let cmds = world.available_commands();
+        assert!(cmds.contains(&PlayerCommand::GuardCounter));
+        assert!(cmds.contains(&PlayerCommand::Disengage));
+        assert!(!cmds
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Wait { .. } | PlayerCommand::Continue)));
+        assert!(world.is_healthy());
+
+        // 2. OutOfFov enemy inside MELEE_RANGE_M starts Telegraph -> BlindSpotAudioCue + TelegraphAudio cue
+        let player_rear = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let rear_engager =
+            crate::state::Enemy::new(2, "RearEngager", Vec2::new(-1.30, 0.0), 80, EnemyRole::Engager);
+        let mut rear_world = SimulationWorld::new(player_rear, vec![rear_engager]);
+
+        let rear_res = rear_world.step_tick();
+        assert_eq!(
+            rear_res.paused_at,
+            Some(DecisionPoint::BlindSpotAudioCue { enemy_id: 2 })
+        );
+        assert!(rear_world.pending_cues.iter().any(|c| matches!(
+            c,
+            BlindSpotCue::TelegraphAudio { enemy_id: 2, .. }
+        )));
+        assert!(rear_world.is_healthy());
     }
 }

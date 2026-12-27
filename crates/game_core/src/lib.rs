@@ -26,7 +26,7 @@ use state::{
     Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone, Tick,
     Vec2,
 };
-use timeline::{DecisionPoint, PlayerCommand, TickStepResult};
+use timeline::{PlayerCommand, TickStepResult};
 
 /// Default occlusion half-angle (degrees) used for the Body Block rule.
 pub const BODY_BLOCK_HALF_ANGLE_DEG: f32 = 15.0;
@@ -695,7 +695,7 @@ impl SimulationWorld {
         }
     }
 
-    /// Runs ticks until a Decision Point is reached or the match ends.
+    /// Runs ticks until a Decision Point is reached, the match ends, or `max_ticks` elapses.
     pub fn run_until_decision(&mut self, max_ticks: u64) -> TickStepResult {
         for _ in 0..max_ticks {
             let res = self.step_tick();
@@ -705,7 +705,7 @@ impl SimulationWorld {
         }
         TickStepResult {
             tick: self.tick,
-            paused_at: Some(DecisionPoint::PlayerActionComplete),
+            paused_at: None,
             outcome: self.outcome,
         }
     }
