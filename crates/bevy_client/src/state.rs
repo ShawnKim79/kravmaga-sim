@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bevy::prelude::*;
-use game_core::combat::{GameOutcome, MELEE_RANGE_M};
+use game_core::combat::GameOutcome;
 use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSector, BlindSpotCue, FovVisibility};
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
@@ -155,6 +155,9 @@ impl ReplayController {
     }
 }
 
+/// Fixed real-time simulation tick cadence in seconds (`~7.14` sim ticks/sec visual pace).
+pub const RTS_TICK_INTERVAL_S: f32 = 0.14;
+
 /// High-level application lifecycle phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppPhase {
@@ -270,14 +273,18 @@ impl ClientState {
         self.restart_with_preset(self.enemy_count_preset);
     }
 
-    /// Executes `cmd` against `SimulationWorld` and resumes RTS flow until the next interrupt.
+    /// Executes `cmd` against `SimulationWorld` and resumes continuous real-time flow until the next interrupt.
     pub fn execute_command(&mut self, cmd: PlayerCommand) {
         if self.is_replay_mode() {
             return;
         }
         let is_instant_select = matches!(cmd, PlayerCommand::SelectTarget { .. });
         self.world.apply_command(cmd);
-        if !is_instant_select {
+        if self.world.outcome != GameOutcome::Ongoing {
+            self.rts_paused = true;
+            self.last_interrupt = None;
+            self.rts_tick_accum_s = 0.0;
+        } else if !is_instant_select {
             self.rts_paused = false;
             self.last_interrupt = None;
             self.rts_tick_accum_s = 0.0;
@@ -286,68 +293,41 @@ impl ClientState {
         self.sync_mode_transition();
     }
 
-    /// Advances RTS simulation ticks when unpaused and triggers Active-Pause interrupts on key combat moments.
+    /// Toggles manual pause/resume during live combat (`Space` key).
+    pub fn toggle_manual_pause(&mut self) {
+        if self.phase != AppPhase::Playing || self.is_replay_mode() {
+            return;
+        }
+        self.rts_paused = !self.rts_paused;
+        self.last_interrupt = None;
+        self.rts_tick_accum_s = 0.0;
+    }
+
+    /// Advances continuous real-time simulation ticks when unpaused and triggers
+    /// Active-Pause interrupts strictly from `game_core`'s `DecisionPoint` contract.
     pub fn step_rts_frame(&mut self, dt_secs: f32) {
         if self.phase != AppPhase::Playing || self.is_replay_mode() || self.rts_paused {
             return;
         }
-        const RTS_TICK_INTERVAL_S: f32 = 0.14;
         self.rts_tick_accum_s += dt_secs.min(0.25);
 
         while self.rts_tick_accum_s >= RTS_TICK_INTERVAL_S {
             self.rts_tick_accum_s -= RTS_TICK_INTERVAL_S;
-
-            let had_enemy_in_melee = self
-                .world
-                .enemies
-                .iter()
-                .any(|e| e.is_active() && self.world.player.pos.distance(e.pos) <= MELEE_RANGE_M);
 
             let res = self.world.step_tick();
 
             if res.outcome != GameOutcome::Ongoing {
                 self.rts_paused = true;
                 self.last_interrupt = None;
+                self.rts_tick_accum_s = 0.0;
                 break;
             }
-
-            let now_enemy_in_melee = self
-                .world
-                .enemies
-                .iter()
-                .any(|e| e.is_active() && self.world.player.pos.distance(e.pos) <= MELEE_RANGE_M);
-            let entered_melee_unengaged = !had_enemy_in_melee
-                && now_enemy_in_melee
-                && matches!(
-                    self.world.player.state,
-                    PlayerState::Observe | PlayerState::TargetSelect
-                );
 
             if let Some(dp) = res.paused_at {
                 self.rts_paused = true;
                 self.last_interrupt = Some(dp);
                 self.selected_idx = 0;
-                break;
-            } else if entered_melee_unengaged {
-                let nearest_id = self
-                    .world
-                    .enemies
-                    .iter()
-                    .filter(|e| e.is_active())
-                    .min_by(|a, b| {
-                        self.world
-                            .player
-                            .pos
-                            .distance(a.pos)
-                            .total_cmp(&self.world.player.pos.distance(b.pos))
-                    })
-                    .map(|e| e.id)
-                    .unwrap_or(1);
-                self.rts_paused = true;
-                self.last_interrupt = Some(DecisionPoint::InFovThreatStarted {
-                    enemy_id: nearest_id,
-                });
-                self.selected_idx = 0;
+                self.rts_tick_accum_s = 0.0;
                 break;
             }
         }
@@ -357,37 +337,42 @@ impl ClientState {
     pub fn format_interrupt_banner(&self) -> String {
         if !self.rts_paused {
             return match self.locale {
-                UiLocale::Ko => "▶ RTS 실시간 진행 중 (Space: 수동 일시정지)".to_string(),
-                UiLocale::En => "▶ RTS Live (Space: Manual Pause)".to_string(),
+                UiLocale::Ko => {
+                    "▶ 실시간 진행 중 · 공격 반경(1.5m) 진입 시 자동 정지 (Space: 일시정지)"
+                        .to_string()
+                }
+                UiLocale::En => {
+                    "▶ LIVE · Auto-pause on melee range (1.5m) / threat (Space: Pause)".to_string()
+                }
             };
         }
         match (&self.last_interrupt, self.locale) {
             (Some(DecisionPoint::InFovThreatStarted { enemy_id }), UiLocale::Ko) => {
-                format!("⚡ 인터럽트: #{enemy_id} 적 근접/공격 예고 — 대응 선택!")
+                format!("⚡ 자동 정지: 적 #{enemy_id} 공격 반경 진입/위협 — 대응 선택!")
             }
             (Some(DecisionPoint::InFovThreatStarted { enemy_id }), UiLocale::En) => {
-                format!("⚡ INTERRUPT: #{enemy_id} Threat in range / Telegraphing!")
+                format!("⚡ AUTO-PAUSE: Enemy #{enemy_id} entered melee range / threat!")
             }
             (Some(DecisionPoint::BlindSpotAudioCue { enemy_id }), UiLocale::Ko) => {
-                format!("⚡ 인터럽트: 사각지대 #{enemy_id} 위협 감지 — 시선/이탈 선택!")
+                format!("⚡ 자동 정지: 사각지대 적 #{enemy_id} 위협 경보 — 시선/이탈 선택!")
             }
             (Some(DecisionPoint::BlindSpotAudioCue { enemy_id }), UiLocale::En) => {
-                format!("⚡ INTERRUPT: Blind-Spot #{enemy_id} Threat Detected!")
+                format!("⚡ AUTO-PAUSE: Blind-spot alert from Enemy #{enemy_id} — Turn / Disengage!")
             }
             (Some(DecisionPoint::PlayerActionComplete), UiLocale::Ko) => {
-                "⏸ 인터럽트: 동작 완료 — 다음 행동 선택 (Space: 재개)".to_string()
+                "⏸ 자동 정지: 동작 완료 — 다음 행동 선택 (Space: 재개)".to_string()
             }
             (Some(DecisionPoint::PlayerActionComplete), UiLocale::En) => {
-                "⏸ INTERRUPT: Action Complete — Choose Next (Space: Resume)".to_string()
+                "⏸ AUTO-PAUSE: Action complete — Choose next (Space: Resume)".to_string()
             }
             (Some(DecisionPoint::ThirdPartyIntercept { intruder_id }), UiLocale::Ko) => {
-                format!("⚡ 인터럽트: #{intruder_id} 제3자 난입 — 방어/이탈 선택!")
+                format!("⚡ 자동 정지: 적 #{intruder_id} 제3자 난입 — 방어/이탈 선택!")
             }
             (Some(DecisionPoint::ThirdPartyIntercept { intruder_id }), UiLocale::En) => {
-                format!("⚡ INTERRUPT: #{intruder_id} Third-Party Intercept!")
+                format!("⚡ AUTO-PAUSE: Enemy #{intruder_id} third-party intercept!")
             }
-            (None, UiLocale::Ko) => "⏸ 수동 일시정지 — 행동 선택 또는 Space 재개".to_string(),
-            (None, UiLocale::En) => "⏸ Paused — Select Command or Space to Resume".to_string(),
+            (None, UiLocale::Ko) => "⏸ 수동 일시정지 — 명령 선택 또는 Space 재개".to_string(),
+            (None, UiLocale::En) => "⏸ MANUAL PAUSE — Select command or Space to resume".to_string(),
         }
     }
 
@@ -505,7 +490,7 @@ impl ClientState {
         let sub = if self.rts_paused {
             0.0
         } else {
-            (self.rts_tick_accum_s / 0.14).clamp(0.0, 1.0)
+            (self.rts_tick_accum_s / RTS_TICK_INTERVAL_S).clamp(0.0, 1.0)
         };
         let (rem, total) = match &self.world.player.state {
             PlayerState::TurnHead {
@@ -558,7 +543,7 @@ impl ClientState {
         let sub = if self.rts_paused {
             0.0
         } else {
-            (self.rts_tick_accum_s / 0.14).clamp(0.0, 1.0)
+            (self.rts_tick_accum_s / RTS_TICK_INTERVAL_S).clamp(0.0, 1.0)
         };
         let (rem, total) = match state {
             EnemyState::Advance { remaining_ticks } => (*remaining_ticks, 4),
