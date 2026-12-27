@@ -21,7 +21,7 @@ use crate::scene::{
 };
 use crate::state::ClientState;
 
-fn advance_rts_simulation(time: Res<Time>, mut client: ResMut<ClientState>) {
+pub fn advance_rts_simulation(time: Res<Time>, mut client: ResMut<ClientState>) {
     client.step_rts_frame(time.delta_secs());
 }
 
