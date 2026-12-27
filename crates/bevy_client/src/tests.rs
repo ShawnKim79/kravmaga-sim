@@ -2137,3 +2137,211 @@ fn action_reaction_physics_produces_distinct_directional_height_poses_and_passes
         "Replay mode must reproduce exact action-reaction pose from recorded last_impact"
     );
 }
+
+#[test]
+fn headless_bevy_realtime_flow_pauses_on_melee_entry_and_resumes_on_command() {
+    use crate::hud::{
+        setup_hud, sync_command_menu_buttons, sync_hud_panels, CommandMenuCache, HudBoxSlot,
+        HudTextSlot, UiFontHandle,
+    };
+    use crate::state::{AppPhase, RTS_TICK_INTERVAL_S};
+    use game_core::timeline::DecisionPoint;
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<Font>>()
+        .init_resource::<CommandMenuCache>()
+        .insert_resource(UiFontHandle {
+            font: Handle::default(),
+            supports_korean: true,
+        })
+        .insert_resource(ClientState::default())
+        .add_plugins(CoreScenePlugin)
+        .add_systems(Startup, setup_hud)
+        .add_systems(
+            Update,
+            (sync_command_menu_buttons, sync_hud_panels)
+                .chain()
+                .after(ClientSystemSet::SyncScene),
+        );
+
+    // 1. Start combat from Title -> immediately enters continuous real-time flow (rts_paused = false)
+    app.update();
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        assert_eq!(client.phase, AppPhase::Title);
+        client.start_combat_from_title();
+        assert_eq!(client.phase, AppPhase::Playing);
+        assert!(!client.rts_paused, "Combat start must flow in real time immediately");
+        assert!(client.last_interrupt.is_none());
+        let cmds = client.world.available_commands();
+        assert!(
+            !cmds.iter().any(|c| matches!(c, PlayerCommand::Wait { .. })),
+            "Turn-based Wait must not appear in real-time available_commands()"
+        );
+    }
+    app.update();
+
+    // Verify HUD displays live real-time banner before melee entry
+    {
+        let mut banner_q = app.world_mut().query::<(&HudTextSlot, &Text)>();
+        let left_title = banner_q
+            .iter(app.world())
+            .find(|(slot, _)| **slot == HudTextSlot::LeftTitle)
+            .map(|(_, t)| t.0.clone())
+            .expect("LeftTitle slot must exist");
+        assert!(
+            left_title.contains("실시간 진행 중") && left_title.contains("1.5m"),
+            "Expected live real-time banner, got: {left_title}"
+        );
+    }
+
+    // 2. Advance real-time frames: must flow continuously while all enemies are > MELEE_RANGE_M,
+    //    then auto-pause the exact tick Engager #1 crosses <= MELEE_RANGE_M.
+    let mut live_ticks_before_pause = 0u64;
+    let mut paused = false;
+    for _ in 0..30 {
+        {
+            let mut client = app.world_mut().resource_mut::<ClientState>();
+            let tick_before = client.world.tick;
+            let e1_dist_before = client.world.player.pos.distance(client.world.enemies[0].pos);
+            client.step_rts_frame(RTS_TICK_INTERVAL_S);
+            assert_eq!(
+                client.world.tick,
+                tick_before + 1,
+                "Each unpaused RTS interval must advance 1 simulation tick"
+            );
+            let e1_dist_after = client.world.player.pos.distance(client.world.enemies[0].pos);
+            if e1_dist_after > MELEE_RANGE_M {
+                assert!(
+                    !client.rts_paused,
+                    "Must keep flowing in real time while enemy #1 is outside MELEE_RANGE_M ({e1_dist_before:.2}m -> {e1_dist_after:.2}m)"
+                );
+                live_ticks_before_pause += 1;
+            }
+            if client.rts_paused {
+                assert!(
+                    e1_dist_after <= MELEE_RANGE_M,
+                    "Auto-pause must trigger once enemy enters MELEE_RANGE_M, got {e1_dist_after:.2}m"
+                );
+                assert_eq!(
+                    client.last_interrupt,
+                    Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 })
+                );
+                paused = true;
+                break;
+            }
+        }
+        app.update();
+    }
+    assert!(
+        live_ticks_before_pause >= 2,
+        "Expected multiple uninterrupted real-time ticks before melee entry, got {live_ticks_before_pause}"
+    );
+    assert!(paused, "ClientState must auto-pause when enemy enters melee range");
+
+    // Verify ticks freeze while paused and HUD banner + CommandPanel border reflect auto-pause
+    app.update();
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        let frozen_tick = client.world.tick;
+        client.step_rts_frame(RTS_TICK_INTERVAL_S * 3.0);
+        assert_eq!(client.world.tick, frozen_tick, "Paused state must not advance ticks");
+    }
+    {
+        let mut banner_q = app.world_mut().query::<(&HudTextSlot, &Text)>();
+        let left_title = banner_q
+            .iter(app.world())
+            .find(|(slot, _)| **slot == HudTextSlot::LeftTitle)
+            .map(|(_, t)| t.0.clone())
+            .expect("LeftTitle slot must exist");
+        assert!(
+            left_title.contains("자동 정지") && left_title.contains("#1"),
+            "Expected auto-pause melee interrupt banner, got: {left_title}"
+        );
+
+        let mut box_q = app.world_mut().query::<(&HudBoxSlot, &BorderColor)>();
+        let cmd_border = box_q
+            .iter(app.world())
+            .find(|(slot, _)| **slot == HudBoxSlot::CommandPanel)
+            .map(|(_, b)| b.0)
+            .expect("CommandPanel box slot must exist");
+        assert_eq!(cmd_border, Color::srgb(0.98, 0.78, 0.24));
+    }
+
+    // 3. Execute a combat command -> must immediately resume real-time flow and advance ticks
+    let tick_at_command = {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        let tick_now = client.world.tick;
+        client.execute_command(PlayerCommand::GuardCounter);
+        assert!(!client.rts_paused, "Executing a combat command must immediately resume real-time flow");
+        assert!(client.last_interrupt.is_none());
+        client.step_rts_frame(RTS_TICK_INTERVAL_S);
+        assert_eq!(
+            client.world.tick,
+            tick_now + 1,
+            "Simulation tick must resume immediately on the next frame after command execution"
+        );
+        tick_now
+    };
+    app.update();
+    assert!(app.world().resource::<ClientState>().world.tick > tick_at_command);
+
+    // 4. Restarting with a preset (1v1) also begins immediately in real-time flow
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.restart_with_preset(1);
+        assert_eq!(client.phase, AppPhase::Playing);
+        assert!(!client.rts_paused);
+        assert_eq!(client.world.enemies.len(), 1);
+    }
+}
+
+#[test]
+fn manual_pause_select_target_banners_and_empty_commands_are_safe() {
+    use game_core::timeline::DecisionPoint;
+
+    let mut client = ClientState::from_world(SimulationWorld::default_1v3_scenario());
+    assert!(!client.rts_paused);
+
+    // Space toggles manual pause on and off cleanly
+    client.toggle_manual_pause();
+    assert!(client.rts_paused);
+    assert!(client.last_interrupt.is_none());
+    assert!(client.format_interrupt_banner().contains("수동 일시정지"));
+
+    client.locale = UiLocale::En;
+    assert!(client.format_interrupt_banner().contains("MANUAL PAUSE"));
+
+    // SelectTarget while paused stays paused for immediate follow-up command choice
+    client.execute_command(PlayerCommand::SelectTarget { target_id: 1 });
+    assert!(client.rts_paused);
+
+    // Space resumes real-time flow
+    client.toggle_manual_pause();
+    assert!(!client.rts_paused);
+    assert!(client.format_interrupt_banner().contains("LIVE"));
+
+    // All interrupt reasons render clear banners in both locales
+    for (dp, ko_key, en_key) in [
+        (DecisionPoint::InFovThreatStarted { enemy_id: 1 }, "공격 반경", "melee range"),
+        (DecisionPoint::BlindSpotAudioCue { enemy_id: 2 }, "사각지대", "Blind-spot"),
+        (DecisionPoint::ThirdPartyIntercept { intruder_id: 3 }, "제3자 난입", "third-party"),
+        (DecisionPoint::PlayerActionComplete, "동작 완료", "Action complete"),
+    ] {
+        client.rts_paused = true;
+        client.last_interrupt = Some(dp);
+        client.locale = UiLocale::Ko;
+        assert!(client.format_interrupt_banner().contains(ko_key));
+        client.locale = UiLocale::En;
+        assert!(client.format_interrupt_banner().contains(en_key));
+    }
+
+    // Empty command list and out-of-bounds selected_idx never panic
+    client.world.player.hp = 0;
+    client.selected_idx = 99;
+    assert!(client.world.available_commands().is_empty());
+    client.execute_selected_command();
+}

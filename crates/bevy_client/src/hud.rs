@@ -82,6 +82,7 @@ pub enum HudBoxSlot {
     BlindRight,
     ReplayPanel,
     TitlePanel,
+    CommandPanel,
     Crosshair,
     EdgeWarnLeft,
     EdgeWarnRight,
@@ -358,6 +359,7 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
             // Scrollable Command List Container
             left.spawn((
                 CommandScrollContainer,
+                HudBoxSlot::CommandPanel,
                 Node {
                     flex_grow: 1.0,
                     min_height: Val::Px(180.0),
@@ -1036,15 +1038,6 @@ pub fn handle_keyboard_and_scroll_input(
         client.snap_visuals = true;
     }
 
-    if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyL) {
-        let can_ko = ui_font.as_ref().map(|f| f.supports_korean).unwrap_or(false);
-        if can_ko {
-            client.locale = client.locale.toggle();
-        } else {
-            client.locale = UiLocale::En;
-        }
-    }
-
     // Mouse-wheel scrolling on the command list
     let mut wheel_delta_px = 0.0_f32;
     for ev in mouse_wheel.read() {
@@ -1086,21 +1079,18 @@ pub fn handle_keyboard_and_scroll_input(
         return;
     }
 
-    // Live combat controls: ↑ / ↓ command selection, Enter / Space / Digit1..9 execution
+    // Live combat controls: Space manual pause/resume, ↑ / ↓ selection, Enter / Digit1..9 execution
+    if keys.just_pressed(KeyCode::Space) {
+        client.toggle_manual_pause();
+        return;
+    }
+
     let cmds = client.world.available_commands();
     if cmds.is_empty() {
         return;
     }
 
     let mut selection_changed = false;
-    if keys.just_pressed(KeyCode::Space) {
-        client.rts_paused = !client.rts_paused;
-        if !client.rts_paused {
-            client.last_interrupt = None;
-            client.rts_tick_accum_s = 0.0;
-        }
-        return;
-    }
 
     if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyK) {
         client.selected_idx = client.selected_idx.saturating_sub(1);
@@ -1309,6 +1299,20 @@ pub fn sync_command_menu_buttons(
                     UiLocale::En => {
                         "Combat Ended — Use 3D Replay Controls\n(<-/-> Step, Space Auto-Play, C Cam, R Restart)"
                     }
+                };
+                list.spawn((
+                    Text::new(msg),
+                    TextFont {
+                        font: ui_font.font.clone(),
+                        font_size: 13.0,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.68, 0.86, 0.98)),
+                ));
+            } else if available.is_empty() {
+                let msg = match client.locale {
+                    UiLocale::Ko => "현재 입력 가능한 명령 없음 — 실시간 진행 중...",
+                    UiLocale::En => "No commands available — advancing in real time...",
                 };
                 list.spawn((
                     Text::new(msg),
@@ -1530,6 +1534,18 @@ pub fn sync_hud_panels(
                     Visibility::Hidden
                 };
             }
+            HudBoxSlot::CommandPanel => {
+                if in_replay {
+                    *bg = BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.86));
+                    *border = BorderColor(Color::srgba(0.24, 0.38, 0.54, 0.75));
+                } else if client.rts_paused {
+                    *bg = BackgroundColor(Color::srgba(0.08, 0.06, 0.03, 0.90));
+                    *border = BorderColor(Color::srgb(0.98, 0.78, 0.24));
+                } else {
+                    *bg = BackgroundColor(Color::srgba(0.03, 0.06, 0.07, 0.86));
+                    *border = BorderColor(Color::srgba(0.24, 0.72, 0.50, 0.85));
+                }
+            }
             HudBoxSlot::Crosshair => {
                 *vis = if !in_title && !in_replay && client.live_camera == LiveCameraMode::FirstPerson
                 {
@@ -1571,6 +1587,7 @@ pub fn sync_hud_panels(
                         UiLocale::Ko => "전투 종료 · 3D 리플레이 모드".to_string(),
                         UiLocale::En => "Post-Combat · 3D Replay Mode".to_string(),
                     };
+                    *color = TextColor(Color::srgb(0.92, 0.96, 1.0));
                 } else {
                     **text = client.format_interrupt_banner();
                     *color = TextColor(if client.rts_paused {
@@ -1654,11 +1671,11 @@ pub fn sync_hud_panels(
             HudTextSlot::FooterLegend => {
                 **text = match locale {
                     UiLocale::Ko => {
-                        "↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | F1-F3: 인원 | C: 카메라 | R: 재시작 | Tab: 한/영"
+                        "Space: 일시정지/재개 | ↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | F1-F3: 인원 | C: 카메라 | R: 재시작 | Tab: 한/영"
                             .to_string()
                     }
                     UiLocale::En => {
-                        "Up/Down/Wheel: Select | Enter/Click/1-9: Run | F1-F3: 1v1-3 | C: Cam | R: Reset | Tab: KO/EN"
+                        "Space: Pause/Resume | Up/Down/Wheel: Select | Enter/Click/1-9: Run | F1-F3: 1v1-3 | C: Cam | R: Reset | Tab: KO/EN"
                             .to_string()
                     }
                 };
