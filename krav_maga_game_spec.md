@@ -34,7 +34,7 @@
 ## 3. 플레이어 상태 머신 (HFSM)
 
 - **`OBSERVE` (대기 / 관찰 — 기본 허브)**
-  - `WAIT`: 제자리 전방 주시 (짧은 틱 단위 대기)
+  - 연속 실시간 진행: 공격 가능 반경(`MELEE_RANGE_M = 1.5m`) 밖에 적이 있을 때는 별도 `WAIT` 턴 넘기기 없이 틱이 연속으로 흐르며, 적이 공격 가능 반경에 진입하거나 위협을 시작할 때 자동 일시정지된다.
   - `TURN_HEAD(dir)`: 좌/우/후방 시선 회전으로 사각 확인 *(회전 중 전방 방어 공백 발생)*
 - **`TARGET_SELECT` (타겟 지정 / 전환)**
   - 시야 내(`IN_FOV`) 적 중 주 타겟(`target_id`) 지정 및 전환
@@ -80,12 +80,12 @@
 
 ## 6. 타임라인 & 리플레이 시스템
 
-- **Active-Pause Tick Loop:** 1틱 단위로 시뮬레이션 진행 (예: `10 ticks = 1.0초`).
-- **Decision Point (자동 일시정지 트리거 4종):**
-  1. 플레이어의 현재 액션 프레임 완료
-  2. `IN_FOV` 내 적이 `TELEGRAPH` 또는 `ADVANCE` 위협 시작
-  3. `OUT_OF_FOV`에서 청각 단서(`TELEGRAPH` 기합, 급접근 발소리) 포착
-  4. 제3자의 `INTERCEPT` 발생
+- **Continuous Real-Time Active-Pause Tick Loop:** 1틱 단위로 시뮬레이션이 연속 실시간 진행되며(예: `10 ticks = 1.0초`), 공격 가능 반경(`MELEE_RANGE_M = 1.5m`) 밖의 원거리 이동(`ADVANCE`/`STALK`/`FLANKER`)이나 비근접 액션 완료에서는 끊기지 않고 계속 진행한다.
+- **Decision Point (자동 일시정지 트리거):**
+  1. 적이 공격 가능 반경(`MELEE_RANGE_M = 1.5m`) 안으로 새로 진입하거나, 플레이어가 액션을 마치고 `OBSERVE`로 복귀했을 때 활성 적이 이미 `MELEE_RANGE_M` 안에 있는 경우 (`IN_FOV`이면 `InFovThreatStarted`, `OUT_OF_FOV`이면 `BlindSpotAudioCue`)
+  2. 근접 범위(`<= MELEE_RANGE_M`) 내 적이 공격 예고(`TELEGRAPH` 또는 `GRAPPLE`)를 시작
+  3. `OUT_OF_FOV` 사각지대에서 근접 위협/청각 경보(`BlindSpotAudioCue`) 포착
+  4. 제3자의 `INTERCEPT` 발생 (`ThirdPartyIntercept`)
 - **Replay Buffer:** 매 틱마다 `(tick, player_pos, look_angle, player_state, enemies_snapshot[])`를 벡터에 기록. 전투 종료(승/패) 후 콘솔 탑다운 뷰(Phase 1) 또는 3인칭 시네마틱(Phase 2)으로 연속 재생.
 
 ---
