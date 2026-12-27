@@ -21,13 +21,14 @@ use crate::coords::{
 };
 use crate::model::{
     apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
-    collapse_pose_for_progress, player_pose_for_state_label, player_state_color_from_label,
-    pose_and_style_for_enemy_state, pose_and_style_for_state_label, pose_for_action_phase,
-    spawn_enemy_humanoid, spawn_player_humanoid, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint,
+    collapse_pose_for_progress, getup_pose_for_progress, player_pose_for_state_label,
+    player_state_color_from_label, pose_and_style_for_enemy_state,
+    pose_and_style_for_state_label, pose_for_action_phase, spawn_enemy_humanoid,
+    spawn_player_humanoid, EnemyAnkleJoint, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint,
     EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint,
-    EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerArmJoint, PlayerElbowJoint,
-    PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint,
-    PlayerVisualRoot,
+    EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerAnkleJoint, PlayerArmJoint,
+    PlayerElbowJoint, PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot,
+    PlayerTorsoJoint, PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
 
@@ -398,6 +399,7 @@ pub fn sync_3d_world_visuals(
                 Option<&EnemyElbowJoint>,
                 Option<&EnemyHipJoint>,
                 Option<&EnemyKneeJoint>,
+                Option<&EnemyAnkleJoint>,
             ),
             (
                 Without<MainSceneCamera>,
@@ -416,6 +418,7 @@ pub fn sync_3d_world_visuals(
                 Option<&PlayerElbowJoint>,
                 Option<&PlayerHipJoint>,
                 Option<&PlayerKneeJoint>,
+                Option<&PlayerAnkleJoint>,
             ),
             (
                 Without<MainSceneCamera>,
@@ -794,11 +797,10 @@ pub fn sync_3d_world_visuals(
                     );
                     root.current_pose = if target.spec.state_code == "KNOCKDOWN" {
                         if let Some(phase_t) = target.action_phase {
-                            if phase_t >= 0.80 {
+                            if phase_t >= 0.76 {
                                 let recover_pose = pose_and_style_for_state_label("RECOVER").pose;
-                                let u = ((phase_t - 0.80) / 0.20).clamp(0.0, 1.0);
-                                let smooth = u * u * (3.0 - 2.0 * u);
-                                collapsed.lerp(recover_pose, smooth)
+                                let u = ((phase_t - 0.76) / 0.24).clamp(0.0, 1.0);
+                                getup_pose_for_progress(collapsed, recover_pose, u)
                             } else {
                                 collapsed
                             }
@@ -887,7 +889,7 @@ pub fn sync_3d_world_visuals(
         }
     }
 
-    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints.p0() {
+    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee, ankle) in &mut joints.p0() {
         if let Some(pivot) = pivot {
             if let Some(pose) = interpolated_poses.get(&pivot.enemy_id) {
                 j_tf.translation = pose.pivot_translation();
@@ -933,11 +935,19 @@ pub fn sync_3d_world_visuals(
                     pose.right_knee_rotation()
                 };
             }
+        } else if let Some(ankle) = ankle {
+            if let Some(pose) = interpolated_poses.get(&ankle.enemy_id) {
+                j_tf.rotation = if ankle.is_left {
+                    pose.left_ankle_rotation()
+                } else {
+                    pose.right_ankle_rotation()
+                };
+            }
         }
     }
 
     if let Some(pose) = active_player_pose {
-        for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints.p1() {
+        for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee, ankle) in &mut joints.p1() {
             if pivot.is_some() {
                 j_tf.translation = pose.pivot_translation();
                 j_tf.rotation = pose.pivot_rotation();
@@ -968,6 +978,12 @@ pub fn sync_3d_world_visuals(
                     pose.left_knee_rotation()
                 } else {
                     pose.right_knee_rotation()
+                };
+            } else if let Some(ankle) = ankle {
+                j_tf.rotation = if ankle.is_left {
+                    pose.left_ankle_rotation()
+                } else {
+                    pose.right_ankle_rotation()
                 };
             }
         }

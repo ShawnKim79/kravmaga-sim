@@ -770,16 +770,16 @@ impl ClientState {
         };
         let (rem, total) = match state {
             EnemyState::Advance { remaining_ticks } => (*remaining_ticks, 4),
-            EnemyState::Guard { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(4)),
+            EnemyState::Guard { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(8)),
             EnemyState::Telegraph { remaining_ticks } => (*remaining_ticks, 5),
-            EnemyState::Strike { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(2)),
+            EnemyState::Strike { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(3)),
             EnemyState::Grapple { remaining_ticks } => (*remaining_ticks, 4),
             EnemyState::Recover { remaining_ticks } => {
                 (*remaining_ticks, (*remaining_ticks).max(6))
             }
             EnemyState::Stagger {
                 remaining_ticks, ..
-            } => (*remaining_ticks, (*remaining_ticks).max(16)),
+            } => (*remaining_ticks, (*remaining_ticks).max(24)),
             EnemyState::Knockdown { remaining_ticks } => (
                 *remaining_ticks,
                 (*remaining_ticks).max(game_core::combat::KNOCKDOWN_DURATION_TICKS),

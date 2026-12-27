@@ -653,12 +653,13 @@ fn apply_test_pose_override(
         Option<&EnemyElbowJoint>,
         Option<&EnemyHipJoint>,
         Option<&EnemyKneeJoint>,
+        Option<&crate::model::EnemyAnkleJoint>,
     )>,
 ) {
     let Some(pose) = override_pose.0 else {
         return;
     };
-    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee) in &mut joints {
+    for (mut j_tf, pivot, torso, head, arm, elbow, hip, knee, ankle) in &mut joints {
         if pivot.is_some() {
             j_tf.translation = pose.pivot_translation();
             j_tf.rotation = pose.pivot_rotation();
@@ -689,6 +690,12 @@ fn apply_test_pose_override(
                 pose.left_knee_rotation()
             } else {
                 pose.right_knee_rotation()
+            };
+        } else if let Some(ankle) = ankle {
+            j_tf.rotation = if ankle.is_left {
+                pose.left_ankle_rotation()
+            } else {
+                pose.right_ankle_rotation()
             };
         }
     }
@@ -2561,8 +2568,11 @@ fn playtest_groin_kick_low_strike_crouch_and_close_uppercut_combo_pass_biomechan
     validate_pose_biomechanics("STRIKE_UPPERCUT", &uppercut, false)
         .expect("STRIKE_UPPERCUT must pass ROM biomechanics");
     assert!(
-        uppercut.right_arm_euler[0] >= 2.0 && uppercut.right_elbow_pitch_rad >= 1.2,
-        "Uppercut must drive bent right arm upward toward chin"
+        (1.10..=1.55).contains(&uppercut.right_arm_euler[0])
+            && uppercut.right_elbow_pitch_rad >= 1.25,
+        "Uppercut must keep upper arm angled forward-below-shoulder and elbow bent ~90 deg so forearm drives UP & FORWARD to chin, got arm_pitch={:.2}, elbow={:.2}",
+        uppercut.right_arm_euler[0],
+        uppercut.right_elbow_pitch_rad
     );
 
     let mut app = App::new();
@@ -2634,5 +2644,221 @@ fn playtest_groin_kick_low_strike_crouch_and_close_uppercut_combo_pass_biomechan
             )
             .unwrap_or_else(|e| panic!("FK failed for {label}@{phase_t:.2}: {e}"));
         }
+    }
+}
+
+#[test]
+fn fixed_biomechanics_grounding_uppercut_elbow_clutch_and_getup_pass_physics_audit() {
+    use crate::model::{
+        apply_action_reaction_physics, apply_locomotion_gait, collapse_pose_for_progress,
+        getup_pose_for_progress, player_pose_for_state_label, pose_and_style_for_state_label,
+        EnemyAnkleJoint,
+    };
+
+    // 1. apply_action_reaction_physics must never lift STAGGER_GROIN_CLUTCH pelvis upward
+    let groin_clutch = pose_and_style_for_state_label("STAGGER_GROIN_CLUTCH").pose;
+    let reacted = apply_action_reaction_physics(groin_clutch, 0.35, -1.0, 0.0, 0.0);
+    assert!(
+        reacted.hip_offset_y <= groin_clutch.hip_offset_y + 1e-4,
+        "Low-impact reaction must not pop crouched hip upward: base={:.3}, reacted={:.3}",
+        groin_clutch.hip_offset_y,
+        reacted.hip_offset_y
+    );
+
+    // 2. apply_locomotion_gait must not overlay walking legs onto committed strikes, grapples, staggers, or knockdowns
+    for label in [
+        "STRIKE",
+        "STRIKE_ELBOW",
+        "STRIKE_PALM_HEEL",
+        "GRAPPLE",
+        "STAGGER_SNAP_BACK",
+        "KNOCKDOWN",
+        "PARRY_SLIP_LEFT",
+    ] {
+        let base = player_pose_for_state_label(label);
+        let after = apply_locomotion_gait(base, label, 1.2, 1.0, 0.4);
+        assert_eq!(
+            after, base,
+            "Locomotion gait must be suppressed during committed combat state {label}"
+        );
+    }
+
+    // 3. live_enemy_action_phase must progress monotonically across EnemyState::Strike 3 -> 2 -> 1
+    let mut client = ClientState::from_world(SimulationWorld::preset_scenario(1));
+    client.rts_paused = true;
+    let p3 = client
+        .live_enemy_action_phase(&EnemyState::Strike { remaining_ticks: 3 })
+        .unwrap();
+    let p2 = client
+        .live_enemy_action_phase(&EnemyState::Strike { remaining_ticks: 2 })
+        .unwrap();
+    let p1 = client
+        .live_enemy_action_phase(&EnemyState::Strike { remaining_ticks: 1 })
+        .unwrap();
+    assert!(
+        p3 < p2 && p2 < p1,
+        "Enemy Strike action phase must advance monotonically without stalling: p3={p3:.2}, p2={p2:.2}, p1={p1:.2}"
+    );
+
+    // 4. Headless FK verification of fixed poses, ankle joints, collapse, and 2-stage get-up
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "AuditRig", SimVec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<TestPoseOverride>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            apply_test_pose_override.after(ClientSystemSet::SyncScene),
+        );
+    app.update();
+
+    // Verify ankle joints exist (2 per enemy)
+    let ankle_count = app
+        .world_mut()
+        .query::<&EnemyAnkleJoint>()
+        .iter(app.world())
+        .count();
+    assert_eq!(ankle_count, 2, "Each enemy rig must have 2 EnemyAnkleJoints");
+
+    let eval_rig = |app: &mut App, name: &str, pose: EnemyPoseSpec, check_grounding: bool| {
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(pose);
+        app.update();
+        let w = app.world_mut();
+        let torso_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+            .single(w);
+        let head_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+            .single(w);
+        let (mut l_el, mut r_el) = (None, None);
+        for (el, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+            if el.is_left {
+                l_el = Some(*gtf);
+            } else {
+                r_el = Some(*gtf);
+            }
+        }
+        let (mut l_kn, mut r_kn) = (None, None);
+        for (kn, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+            if kn.is_left {
+                l_kn = Some(*gtf);
+            } else {
+                r_kn = Some(*gtf);
+            }
+        }
+        let m = validate_rig_global_transforms(
+            name,
+            &torso_gtf,
+            &head_gtf,
+            &l_el.unwrap(),
+            &r_el.unwrap(),
+            &l_kn.unwrap(),
+            &r_kn.unwrap(),
+            check_grounding,
+        )
+        .unwrap_or_else(|e| panic!("FK validation failed for {name}: {e}"));
+        (m, r_el.unwrap().translation())
+    };
+
+    // Uppercut: right fist drives UP and FORWARD (enemy at x=+1.2 facing -X, so forward = smaller X)
+    let (uc_m, uc_rel) = eval_rig(
+        &mut app,
+        "AUDIT_UPPERCUT",
+        player_pose_for_state_label("STRIKE_UPPERCUT"),
+        true,
+    );
+    assert!(
+        uc_m.right_fist_world.y > uc_rel.y + 0.20,
+        "Uppercut fist must rise clearly above elbow: fist_y={:.2}, elbow_y={:.2}",
+        uc_m.right_fist_world.y,
+        uc_rel.y
+    );
+    assert!(
+        uc_m.right_fist_world.x < uc_rel.x,
+        "Uppercut fist must drive forward toward opponent (-X), not backward toward own face: fist_x={:.2}, elbow_x={:.2}",
+        uc_m.right_fist_world.x,
+        uc_rel.x
+    );
+
+    // Elbow strike: elbow leads forward in front of fist (smaller X when facing -X)
+    let (el_m, el_rel) = eval_rig(
+        &mut app,
+        "AUDIT_ELBOW",
+        pose_and_style_for_state_label("STRIKE_ELBOW").pose,
+        true,
+    );
+    assert!(
+        el_rel.x <= el_m.right_fist_world.x + 0.02,
+        "Horizontal elbow point must lead forward toward target: elbow_x={:.2}, fist_x={:.2}",
+        el_rel.x,
+        el_m.right_fist_world.x
+    );
+
+    // DoubleOver & GroinClutch: hands drawn inward clutching body (fist separation < 0.35m)
+    for clutch_label in ["STAGGER_DOUBLE_OVER", "STAGGER_GROIN_CLUTCH"] {
+        let (cm, _) = eval_rig(
+            &mut app,
+            clutch_label,
+            pose_and_style_for_state_label(clutch_label).pose,
+            true,
+        );
+        let sep = (cm.left_fist_world - cm.right_fist_world).length();
+        assert!(
+            sep <= 0.35 && sep >= 0.08,
+            "{clutch_label} fists must clutch inward without colliding or spreading wide, got sep={sep:.3}m"
+        );
+    }
+
+    // ParrySlip left/right: zero fist collision (sep >= 0.15m)
+    for parry_label in ["PARRY_SLIP_LEFT", "PARRY_SLIP_RIGHT"] {
+        let (pm, _) = eval_rig(
+            &mut app,
+            parry_label,
+            player_pose_for_state_label(parry_label),
+            true,
+        );
+        let sep = (pm.left_fist_world - pm.right_fist_world).length();
+        assert!(
+            sep >= 0.15,
+            "{parry_label} fists must stay separated, got sep={sep:.3}m"
+        );
+    }
+
+    // Collapse and 2-stage tactical get-up: boots must never stab deeply underground (> -0.08m)
+    let kb = pose_and_style_for_state_label("STAGGER_KNOCKBACK").pose;
+    let kd = pose_and_style_for_state_label("KNOCKDOWN").pose;
+    let neut = pose_and_style_for_state_label("NEUTRALIZED").pose;
+    let rec = pose_and_style_for_state_label("RECOVER").pose;
+    for &p in &[0.0_f32, 0.25, 0.48, 0.75, 1.0] {
+        let (cm, _) = eval_rig(
+            &mut app,
+            &format!("AUDIT_COLLAPSE@{p:.2}"),
+            collapse_pose_for_progress(kb, neut, p),
+            false,
+        );
+        assert!(
+            cm.lowest_foot_y >= -0.08,
+            "Collapse@{p:.2} foot stabbed underground: lowest_foot_y={:.3}m",
+            cm.lowest_foot_y
+        );
+
+        let (gm, _) = eval_rig(
+            &mut app,
+            &format!("AUDIT_GETUP@{p:.2}"),
+            getup_pose_for_progress(kd, rec, p),
+            false,
+        );
+        assert!(
+            gm.lowest_foot_y >= -0.08,
+            "GetUp@{p:.2} foot stabbed underground: lowest_foot_y={:.3}m",
+            gm.lowest_foot_y
+        );
     }
 }
