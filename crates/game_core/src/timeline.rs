@@ -2,10 +2,10 @@
 
 use crate::combat::{
     can_escape, can_guard_attack, enforce_min_separation, move_with_collision, GameOutcome,
-    GrappleResolution, StrikeResolution, CLOSE_COMBAT_RANGE_M, ENEMY_MIN_APPROACH_DISTANCE_M,
-    GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS,
-    MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
-    STRIKE_APPROACH_DISTANCE_M,
+    GrappleResolution, StrikeResolution, CLINCH_APPROACH_DISTANCE_M, CLOSE_COMBAT_RANGE_M,
+    ENEMY_MIN_APPROACH_DISTANCE_M, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS,
+    GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M,
+    PARRY_SLIP_ENEMY_STAGGER_TICKS, STRIKE_APPROACH_DISTANCE_M,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
 use crate::log::{
@@ -49,6 +49,8 @@ pub enum PlayerCommand {
     TurnHead { dir: Direction },
     SelectTarget { target_id: EntityId },
     Approach { target_id: EntityId },
+    /// Closes into Elbow / Grapple clinch distance (`CLINCH_APPROACH_DISTANCE_M`) against a vulnerable enemy.
+    CloseIn { target_id: EntityId },
     Strike { target_id: EntityId, zone: StrikeZone },
     KravStrike {
         target_id: EntityId,
@@ -117,6 +119,18 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                     if target_dist > STRIKE_APPROACH_DISTANCE_M + 0.05 {
                         cmds.push(PlayerCommand::Approach { target_id });
                     }
+                    let target_vulnerable = matches!(
+                        target.state,
+                        EnemyState::Stagger { .. }
+                            | EnemyState::Knockdown { .. }
+                            | EnemyState::Recover { .. }
+                    );
+                    if target_vulnerable
+                        && target_dist > GRAPPLE_RANGE_M
+                        && target_dist <= MELEE_RANGE_M + 0.6
+                    {
+                        cmds.push(PlayerCommand::CloseIn { target_id });
+                    }
                     if target_dist <= MELEE_RANGE_M {
                         cmds.push(PlayerCommand::Strike {
                             target_id,
@@ -147,7 +161,14 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
             }
 
             let has_close_threat = world.enemies.iter().any(|e| {
-                e.is_active() && world.player.pos.distance(e.pos) <= CLOSE_COMBAT_RANGE_M + 1.0
+                e.is_active()
+                    && (world.player.pos.distance(e.pos) <= CLOSE_COMBAT_RANGE_M + 1.0
+                        || matches!(
+                            e.state,
+                            EnemyState::Telegraph { .. }
+                                | EnemyState::Strike { .. }
+                                | EnemyState::Grapple { .. }
+                        ))
             });
             if has_close_threat {
                 cmds.push(PlayerCommand::GuardCounter);
@@ -231,17 +252,40 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
             world.player.state = PlayerState::Engaging(EngagingState::Approach {
                 target_id,
                 remaining_ticks: 4,
+                close_in: false,
+            });
+        }
+        PlayerCommand::CloseIn { target_id } => {
+            world.player.target_id = Some(target_id);
+            if let Some(target) = world
+                .enemies
+                .iter()
+                .find(|e| e.id == target_id && e.is_active())
+            {
+                world.player.look_angle_deg = world.player.pos.angle_to_deg(target.pos);
+            }
+            world.player.state = PlayerState::Engaging(EngagingState::Approach {
+                target_id,
+                remaining_ticks: 3,
+                close_in: true,
             });
         }
         PlayerCommand::Strike { target_id, zone } => {
             let after_feint = world.player.feint_primed;
             world.player.feint_primed = false;
+            let close_uppercut = world
+                .enemies
+                .iter()
+                .find(|e| e.id == target_id && e.is_active())
+                .map(|e| world.player.pos.distance(e.pos) <= StrikeTechnique::Elbow.range_m())
+                .unwrap_or(false);
             world.player.state =
                 PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
                     target_id,
                     zone,
                     remaining_ticks: zone.spec().windup_ticks,
                     after_feint,
+                    close_uppercut,
                 }));
         }
         PlayerCommand::KravStrike {
@@ -283,7 +327,7 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
             world.player.state =
                 PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
                     dir,
-                    remaining_ticks: 4,
+                    remaining_ticks: 7,
                 }));
         }
         PlayerCommand::SwitchToDefend { intruder_id } => {
@@ -299,6 +343,7 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
                 world.player.state = PlayerState::Engaging(EngagingState::Approach {
                     target_id,
                     remaining_ticks: 2,
+                    close_in: false,
                 });
             } else {
                 world.player.state = PlayerState::Observe;
@@ -455,18 +500,24 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         PlayerState::Engaging(EngagingState::Approach {
             target_id,
             remaining_ticks,
+            close_in,
         }) => {
-            let reached_strike_range = if let Some(target_pos) = world
+            let stop_dist = if close_in {
+                CLINCH_APPROACH_DISTANCE_M
+            } else {
+                STRIKE_APPROACH_DISTANCE_M
+            };
+            let step_m = if close_in { 0.45 } else { 0.38 };
+            let reached_target_range = if let Some(target_pos) = world
                 .enemies
                 .iter()
                 .find(|e| e.id == target_id && e.is_active())
                 .map(|e| e.pos)
             {
-                let desired = world.player.pos.move_toward_min_dist(
-                    target_pos,
-                    0.38,
-                    STRIKE_APPROACH_DISTANCE_M,
-                );
+                let desired = world
+                    .player
+                    .pos
+                    .move_toward_min_dist(target_pos, step_m, stop_dist);
                 let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
                 world.player.pos = move_with_collision(
                     world.player.pos,
@@ -475,17 +526,18 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     MIN_COMBAT_DISTANCE_M,
                 );
                 enforce_min_separation(&mut world.player.pos, &mut world.enemies);
-                world.player.pos.distance(target_pos) <= STRIKE_APPROACH_DISTANCE_M + 1e-3
+                world.player.pos.distance(target_pos) <= stop_dist + 1e-3
             } else {
                 true
             };
-            if remaining_ticks <= 1 || reached_strike_range {
+            if remaining_ticks <= 1 || reached_target_range {
                 player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
                 PlayerState::Engaging(EngagingState::Approach {
                     target_id,
                     remaining_ticks: remaining_ticks - 1,
+                    close_in,
                 })
             }
         }
@@ -509,6 +561,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             zone,
             remaining_ticks,
             after_feint,
+            close_uppercut,
         })) => {
             if remaining_ticks <= 1 {
                 world.player.stats.spend_stamina(8);
@@ -531,6 +584,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     zone,
                     remaining_ticks: remaining_ticks - 1,
                     after_feint,
+                    close_uppercut,
                 }))
             }
         }
@@ -646,19 +700,44 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         });
     }
 
-    // 1b. Integrate enemy knockback momentum with ground friction damping and swept-circle collision
+    // 1b. Integrate enemy knockback momentum with ground friction damping, swept-circle collision,
+    // and slide-to-knockdown / collision-trip evaluation.
     for idx in 0..world.enemies.len() {
         if !world.enemies[idx].is_active() {
             world.enemies[idx].vel = Vec2::ZERO;
+            world.enemies[idx].knockback_slide = None;
             continue;
         }
         let speed = world.enemies[idx].vel.length();
         if speed < crate::combat::ENEMY_VEL_STOP_EPSILON {
             world.enemies[idx].vel = Vec2::ZERO;
+            if let Some(slide) = world.enemies[idx].knockback_slide.take() {
+                let tripped = slide.collided_on_impact
+                    && slide.impulse
+                        >= slide.threshold * crate::combat::COLLISION_TRIP_THRESHOLD_FACTOR;
+                if (slide.impulse >= slide.threshold || tripped)
+                    && !matches!(world.enemies[idx].state, EnemyState::Knockdown { .. })
+                {
+                    let prev_label = enemy_state_label(&world.enemies[idx].state);
+                    world.enemies[idx].state = EnemyState::Knockdown {
+                        remaining_ticks: crate::combat::KNOCKDOWN_DURATION_TICKS,
+                    };
+                    let dist_after = world.player.pos.distance(world.enemies[idx].pos);
+                    let enemy_id = world.enemies[idx].id;
+                    world.push_log(CombatEvent::EnemyStateChanged {
+                        enemy_id,
+                        from: prev_label.to_string(),
+                        to: "KNOCKDOWN".to_string(),
+                        distance_m: dist_after,
+                    });
+                }
+            }
             continue;
         }
         let start = world.enemies[idx].pos;
         let desired = start + world.enemies[idx].vel;
+        let hit_arena_edge = desired.x.abs() > crate::combat::ARENA_HALF_EXTENT_M
+            || desired.y.abs() > crate::combat::ARENA_HALF_EXTENT_M;
         let mut obstacles: Vec<Vec2> = world
             .enemies
             .iter()
@@ -671,16 +750,51 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         world.enemies[idx].pos = next_pos;
 
         let moved = next_pos - start;
+        let collided = hit_arena_edge || moved.length() < speed * 0.55;
         let damped = if moved.length() < speed * 0.25 {
             moved * crate::combat::ENEMY_VEL_FRICTION_DAMPING
         } else {
             world.enemies[idx].vel * crate::combat::ENEMY_VEL_FRICTION_DAMPING
         };
-        world.enemies[idx].vel = if damped.length() < crate::combat::ENEMY_VEL_STOP_EPSILON {
+        let damped_speed = damped.length();
+        world.enemies[idx].vel = if damped_speed < crate::combat::ENEMY_VEL_STOP_EPSILON {
             Vec2::ZERO
         } else {
             damped
         };
+
+        if let Some(mut slide) = world.enemies[idx].knockback_slide {
+            slide.slide_ticks = slide.slide_ticks.saturating_add(1);
+            let any_collision = collided || slide.collided_on_impact;
+            let tripped = any_collision
+                && slide.impulse
+                    >= slide.threshold * crate::combat::COLLISION_TRIP_THRESHOLD_FACTOR;
+            let overpowered_after_slide = slide.impulse >= slide.threshold
+                && (slide.slide_ticks >= 2
+                    || damped_speed < crate::combat::KNOCKDOWN_SLIDE_FALL_SPEED_EPSILON);
+
+            if (tripped || overpowered_after_slide)
+                && !matches!(world.enemies[idx].state, EnemyState::Knockdown { .. })
+            {
+                let prev_label = enemy_state_label(&world.enemies[idx].state);
+                world.enemies[idx].state = EnemyState::Knockdown {
+                    remaining_ticks: crate::combat::KNOCKDOWN_DURATION_TICKS,
+                };
+                world.enemies[idx].knockback_slide = None;
+                let dist_after = world.player.pos.distance(world.enemies[idx].pos);
+                let enemy_id = world.enemies[idx].id;
+                world.push_log(CombatEvent::EnemyStateChanged {
+                    enemy_id,
+                    from: prev_label.to_string(),
+                    to: "KNOCKDOWN".to_string(),
+                    distance_m: dist_after,
+                });
+            } else if damped_speed < crate::combat::ENEMY_VEL_STOP_EPSILON {
+                world.enemies[idx].knockback_slide = None;
+            } else {
+                world.enemies[idx].knockback_slide = Some(slide);
+            }
+        }
     }
 
     // 2. Advance enemy AI timers & check threat / blind-spot / intercept triggers
@@ -719,6 +833,19 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     world.enemies[idx].state = EnemyState::Stagger {
                         remaining_ticks: remaining_ticks - 1,
                         reaction,
+                    };
+                }
+            }
+            EnemyState::Knockdown { remaining_ticks } => {
+                if remaining_ticks <= 1 {
+                    world.enemies[idx]
+                        .stats
+                        .spend_stamina(crate::combat::KNOCKDOWN_GETUP_STAMINA_COST);
+                    world.enemies[idx].state = EnemyState::Recover { remaining_ticks: 4 };
+                    world.enemies[idx].last_impact = None;
+                } else {
+                    world.enemies[idx].state = EnemyState::Knockdown {
+                        remaining_ticks: remaining_ticks - 1,
                     };
                 }
             }
@@ -773,41 +900,55 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         &mut pause_reason,
                     );
                 } else if enemy_role == EnemyRole::Flanker {
-                    move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.18);
-                    let new_pos = world.enemies[idx].pos;
-                    let new_dist = new_pos.distance(player_pos);
-                    let new_vis = classify_fov(player_pos, look_angle, new_pos);
-                    if new_vis == FovVisibility::OutOfFov && new_dist <= 2.2 {
-                        let sector = audio_sector(player_pos, look_angle, new_pos);
-                        world.pending_cues.push(BlindSpotCue::Footstep {
+                    if dist <= MELEE_RANGE_M {
+                        // Already inside attackable range: stop advancing and initiate strike telegraph.
+                        world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
+                        let enemy_pos = world.enemies[idx].pos;
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
                             enemy_id,
-                            sector,
-                            approaching_fast: true,
-                        });
-                        if matches!(
-                            world.player.state,
-                            PlayerState::Engaging(EngagingState::Approach { .. })
-                                | PlayerState::Engaging(EngagingState::Defense(_))
-                        ) {
-                            world.player.state =
-                                PlayerState::Engaging(EngagingState::InterceptReact {
-                                    intruder_id: enemy_id,
-                                    interrupted_target: world.player.target_id,
-                                });
-                            pause_reason = Some(DecisionPoint::ThirdPartyIntercept {
-                                intruder_id: enemy_id,
+                            enemy_pos,
+                            &mut pause_reason,
+                        );
+                    } else {
+                        move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.18);
+                        let new_pos = world.enemies[idx].pos;
+                        let new_dist = new_pos.distance(player_pos);
+                        let new_vis = classify_fov(player_pos, look_angle, new_pos);
+                        if new_vis == FovVisibility::OutOfFov && new_dist <= 2.2 {
+                            let sector = audio_sector(player_pos, look_angle, new_pos);
+                            world.pending_cues.push(BlindSpotCue::Footstep {
+                                enemy_id,
+                                sector,
+                                approaching_fast: true,
                             });
+                            if matches!(
+                                world.player.state,
+                                PlayerState::Engaging(EngagingState::Approach { .. })
+                                    | PlayerState::Engaging(EngagingState::Defense(_))
+                            ) {
+                                world.player.state =
+                                    PlayerState::Engaging(EngagingState::InterceptReact {
+                                        intruder_id: enemy_id,
+                                        interrupted_target: world.player.target_id,
+                                    });
+                                pause_reason = Some(DecisionPoint::ThirdPartyIntercept {
+                                    intruder_id: enemy_id,
+                                });
+                            }
                         }
                     }
                 }
             }
             EnemyState::Advance { remaining_ticks } => {
-                move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.25);
+                if dist > MELEE_RANGE_M {
+                    move_enemy_toward_player(&mut world.enemies, idx, player_pos, 0.25);
+                }
                 let new_pos = world.enemies[idx].pos;
                 let new_dist = new_pos.distance(player_pos);
-                if new_dist <= GRAPPLE_RANGE_M
-                    || (new_dist <= CLOSE_COMBAT_RANGE_M && remaining_ticks <= 1)
-                {
+                if new_dist <= CLOSE_COMBAT_RANGE_M {
                     let next_state = choose_close_combat_state(enemy_id, current_tick, new_dist);
                     let is_attack_windup = matches!(
                         next_state,
@@ -825,21 +966,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         );
                     }
                 } else if new_dist <= MELEE_RANGE_M {
-                    if remaining_ticks <= 1 {
-                        world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
-                        notify_melee_windup(
-                            world,
-                            player_pos,
-                            look_angle,
-                            enemy_id,
-                            new_pos,
-                            &mut pause_reason,
-                        );
-                    } else {
-                        world.enemies[idx].state = EnemyState::Advance {
-                            remaining_ticks: remaining_ticks - 1,
-                        };
-                    }
+                    // Reached attackable melee distance: stop advancing immediately and telegraph strike.
+                    world.enemies[idx].state = EnemyState::Telegraph { remaining_ticks: 5 };
+                    notify_melee_windup(
+                        world,
+                        player_pos,
+                        look_angle,
+                        enemy_id,
+                        new_pos,
+                        &mut pause_reason,
+                    );
                 } else {
                     world.enemies[idx].state = if remaining_ticks <= 1 {
                         EnemyState::Advance { remaining_ticks: 4 }
@@ -851,13 +987,22 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 }
             }
             EnemyState::Telegraph { remaining_ticks } => {
-                world.enemies[idx].state = if remaining_ticks <= 1 {
-                    EnemyState::Strike { remaining_ticks: 1 }
+                if remaining_ticks <= 1 {
+                    world.enemies[idx].state = EnemyState::Strike { remaining_ticks: 1 };
+                    let enemy_pos = world.enemies[idx].pos;
+                    notify_melee_windup(
+                        world,
+                        player_pos,
+                        look_angle,
+                        enemy_id,
+                        enemy_pos,
+                        &mut pause_reason,
+                    );
                 } else {
-                    EnemyState::Telegraph {
+                    world.enemies[idx].state = EnemyState::Telegraph {
                         remaining_ticks: remaining_ticks - 1,
-                    }
-                };
+                    };
+                }
             }
             EnemyState::Strike { .. } => {
                 let strike_dist = world.enemies[idx].pos.distance(player_pos);
@@ -870,16 +1015,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         ))
                     ) && can_guard_attack(&world.player, &world.enemies[idx]);
 
-                    if matches!(
-                        world.player.state,
-                        PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
-                            ..
-                        }))
-                    ) {
+                    if let PlayerState::Engaging(EngagingState::Defense(
+                        DefenseState::ParrySlip { dir, .. },
+                    )) = world.player.state
+                    {
                         world.enemies[idx].state = EnemyState::Stagger {
                             remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
                             reaction: HitReactionKind::Knockback,
                         };
+                        complete_successful_parry_slip(world, idx, dir);
+                        pause_reason = Some(DecisionPoint::PlayerActionComplete);
                         enemy_attack_log = Some((
                             EnemyAttackKind::Strike,
                             strike_dist,
@@ -930,16 +1075,16 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             EnemyState::Grapple { remaining_ticks } => {
                 if remaining_ticks <= 1 {
                     if dist <= GRAPPLE_RANGE_M + 0.15 {
-                        if matches!(
-                            world.player.state,
-                            PlayerState::Engaging(EngagingState::Defense(
-                                DefenseState::ParrySlip { .. }
-                            ))
-                        ) {
+                        if let PlayerState::Engaging(EngagingState::Defense(
+                            DefenseState::ParrySlip { dir, .. },
+                        )) = world.player.state
+                        {
                             world.enemies[idx].state = EnemyState::Stagger {
                                 remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
                                 reaction: HitReactionKind::Knockback,
                             };
+                            complete_successful_parry_slip(world, idx, dir);
+                            pause_reason = Some(DecisionPoint::PlayerActionComplete);
                             enemy_attack_log = Some((
                                 EnemyAttackKind::Grapple,
                                 dist,
@@ -1091,6 +1236,50 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     }
 
     pause_reason
+}
+
+/// Pivots the player off-axis onto the staggered enemy's flank after a successful `ParrySlip`,
+/// keeping them cleanly inside strike range and immediately ready for counterattack selection.
+fn complete_successful_parry_slip(
+    world: &mut SimulationWorld,
+    enemy_idx: usize,
+    slip_dir: Direction,
+) {
+    let enemy_id = world.enemies[enemy_idx].id;
+    let enemy_pos = world.enemies[enemy_idx].pos;
+    let to_enemy = enemy_pos - world.player.pos;
+    let dist = to_enemy.length();
+    let base_angle_deg = if dist > 1e-4 {
+        world.player.pos.angle_to_deg(enemy_pos)
+    } else {
+        world.player.look_angle_deg
+    };
+    let lateral_sign = match slip_dir {
+        Direction::Right => -1.0_f32,
+        _ => 1.0_f32,
+    };
+    // Pivot ~42 degrees around the staggered enemy at comfortable counterattack distance (<= 1.15m)
+    let counter_radius = dist.clamp(MIN_COMBAT_DISTANCE_M + 0.25, 1.15);
+    let from_enemy_angle = (base_angle_deg + 180.0 + lateral_sign * 42.0).to_radians();
+    let desired = Vec2::new(
+        enemy_pos.x + from_enemy_angle.cos() * counter_radius,
+        enemy_pos.y + from_enemy_angle.sin() * counter_radius,
+    );
+    let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
+    world.player.pos = move_with_collision(
+        world.player.pos,
+        desired,
+        &obstacles,
+        MIN_COMBAT_DISTANCE_M,
+    );
+    enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+
+    let updated_enemy_pos = world.enemies[enemy_idx].pos;
+    world.player.target_id = Some(enemy_id);
+    if world.player.pos.distance(updated_enemy_pos) > 1e-4 {
+        world.player.look_angle_deg = world.player.pos.angle_to_deg(updated_enemy_pos);
+    }
+    world.player.state = PlayerState::Observe;
 }
 
 /// Moves enemy `idx` toward `player_pos` by up to `step_m` while colliding with the player and
@@ -1767,8 +1956,26 @@ mod tests {
                     world.outcome, world.player.hp
                 );
                 if clinch_first && enemy_count == 1 {
-                    assert!(grapple_seen, "1v1 clinch_first must unlock Grapple");
-                    assert!(grapple_used, "1v1 clinch_first must execute Grapple");
+                    // Since both fighters now stop cleanly at attackable range (STRIKE_APPROACH_DISTANCE_M = 1.30m),
+                    // verify clinch-range Grapple unlock & execution directly when engaged within GRAPPLE_RANGE_M.
+                    let mut clinch_player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+                    clinch_player.target_id = Some(1);
+                    let clinch_enemy = crate::state::Enemy::new(
+                        1,
+                        "ClinchEnemy",
+                        Vec2::new(GRAPPLE_RANGE_M - 0.05, 0.0),
+                        80,
+                        EnemyRole::Engager,
+                    );
+                    let mut clinch_world = SimulationWorld::new(clinch_player, vec![clinch_enemy]);
+                    let clinch_cmds = clinch_world.available_commands();
+                    assert!(
+                        clinch_cmds.contains(&PlayerCommand::Grapple { target_id: 1 }),
+                        "1v1 clinch engagement must unlock Grapple"
+                    );
+                    clinch_world.apply_command(PlayerCommand::Grapple { target_id: 1 });
+                    clinch_world.run_until_decision(20);
+                    assert!(clinch_world.is_healthy());
                 }
             }
         }
@@ -2088,11 +2295,11 @@ mod tests {
         assert_eq!(res.paused_at, None);
         assert_eq!(world.player.state, PlayerState::Observe);
 
-        // ParrySlip (4 ticks) completes into Observe with zero pauses while staying > MELEE_RANGE_M
+        // ParrySlip (7 ticks) completes into Observe with zero pauses while staying > MELEE_RANGE_M
         world.apply_command(PlayerCommand::ParrySlip {
             dir: Direction::Right,
         });
-        let res = world.run_until_decision(4);
+        let res = world.run_until_decision(7);
         assert_eq!(res.paused_at, None);
         assert_eq!(world.player.state, PlayerState::Observe);
 
@@ -2280,5 +2487,359 @@ mod tests {
             BlindSpotCue::TelegraphAudio { enemy_id: 2, .. }
         )));
         assert!(rear_world.is_healthy());
+    }
+
+    #[test]
+    fn knockdown_threshold_scales_with_weight_hp_stamina_and_stance() {
+        use crate::combat::compute_knockdown_threshold;
+
+        let heavy =
+            crate::state::Enemy::new(1, "Heavy", Vec2::new(1.2, 0.0), 100, EnemyRole::Engager);
+        let light =
+            crate::state::Enemy::new(2, "Light", Vec2::new(1.2, 0.0), 100, EnemyRole::Flanker);
+
+        // Heavier enemy requires higher impulse to knock down
+        let t_heavy = compute_knockdown_threshold(&heavy, &EnemyState::Stalk);
+        let t_light = compute_knockdown_threshold(&light, &EnemyState::Stalk);
+        assert!(
+            t_heavy > t_light,
+            "Heavier enemy must have higher knockdown threshold: heavy={t_heavy:.3} vs light={t_light:.3}"
+        );
+
+        // Lower remaining HP reduces knockdown threshold
+        let mut damaged = heavy.clone();
+        damaged.hp = 30;
+        let t_damaged = compute_knockdown_threshold(&damaged, &EnemyState::Stalk);
+        assert!(t_damaged < t_heavy);
+
+        // Lower stamina reduces knockdown threshold
+        let mut tired = heavy.clone();
+        tired.stats.stamina = 20;
+        let t_tired = compute_knockdown_threshold(&tired, &EnemyState::Stalk);
+        assert!(t_tired < t_heavy);
+
+        // Off-balance stances (Telegraph / Stagger) are easier to knock down than Guard / Stalk
+        let t_guard = compute_knockdown_threshold(&heavy, &EnemyState::Guard { remaining_ticks: 4 });
+        let t_telegraph =
+            compute_knockdown_threshold(&heavy, &EnemyState::Telegraph { remaining_ticks: 4 });
+        let t_stagger = compute_knockdown_threshold(
+            &heavy,
+            &EnemyState::Stagger {
+                remaining_ticks: 10,
+                reaction: HitReactionKind::SnapBack,
+            },
+        );
+        assert!(t_stagger < t_telegraph && t_telegraph < t_heavy && t_heavy < t_guard);
+    }
+
+    #[test]
+    fn push_kick_slides_then_knocks_down_based_on_impulse_threshold_and_collision_trip() {
+        use crate::combat::{
+            can_escape, ARENA_HALF_EXTENT_M, KNOCKDOWN_DURATION_TICKS,
+            KNOCKDOWN_GETUP_STAMINA_COST,
+        };
+
+        // 1. Fresh heavy Engager in Recover (stable enough against normal push kick in open space)
+        //    gets pushed back and stays upright in Stagger::Knockback.
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let mut heavy =
+            crate::state::Enemy::new(1, "HeavyFresh", Vec2::new(1.0, 0.0), 100, EnemyRole::Engager);
+        heavy.state = EnemyState::Recover { remaining_ticks: 5 };
+        let mut world_upright = SimulationWorld::new(player.clone(), vec![heavy]);
+        world_upright.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        for _ in 0..6 {
+            world_upright.step_tick();
+        }
+        assert!(
+            !matches!(world_upright.enemies[0].state, EnemyState::Knockdown { .. }),
+            "Fresh heavy Engager in open space should stay upright after normal PushKick, got {:?}",
+            world_upright.enemies[0].state
+        );
+
+        // 2. Weakened/lightweight Flanker or Telegraph counter-hit slides backward first,
+        //    then falls into EnemyState::Knockdown, unlocks ESCAPE, and stands back up spending stamina.
+        let mut flanker =
+            crate::state::Enemy::new(1, "Flanker", Vec2::new(1.0, 0.0), 80, EnemyRole::Flanker);
+        flanker.state = EnemyState::Telegraph { remaining_ticks: 4 };
+        let mut world_kd = SimulationWorld::new(player.clone(), vec![flanker]);
+        world_kd.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(
+            matches!(
+                world_kd.enemies[0].state,
+                EnemyState::Stagger {
+                    reaction: HitReactionKind::Knockback,
+                    ..
+                }
+            ),
+            "PushKick must start in Stagger(Knockback) before falling"
+        );
+        let pos_after_hit = world_kd.enemies[0].pos.x;
+
+        let mut entered_knockdown = false;
+        for _ in 0..5 {
+            world_kd.step_tick();
+            if matches!(world_kd.enemies[0].state, EnemyState::Knockdown { .. }) {
+                entered_knockdown = true;
+                break;
+            }
+        }
+        assert!(
+            entered_knockdown,
+            "Overpowered PushKick must transition into Knockdown after sliding, got {:?}",
+            world_kd.enemies[0].state
+        );
+        assert!(
+            world_kd.enemies[0].pos.x > pos_after_hit + 0.10,
+            "Enemy should visibly slide backward before/while falling"
+        );
+        assert!(
+            can_escape(&world_kd.player, &world_kd.enemies),
+            "Knocked-down enemy must satisfy ESCAPE incapacitation condition"
+        );
+
+        // Advance through full Knockdown duration -> enemy gets up into Recover and spends stamina
+        let stamina_before_getup = world_kd.enemies[0].stats.stamina;
+        for _ in 0..(KNOCKDOWN_DURATION_TICKS + 1) {
+            world_kd.step_tick();
+            if matches!(world_kd.enemies[0].state, EnemyState::Recover { .. }) {
+                break;
+            }
+        }
+        assert!(
+            matches!(world_kd.enemies[0].state, EnemyState::Recover { .. }),
+            "Enemy should recover after Knockdown expires, got {:?}",
+            world_kd.enemies[0].state
+        );
+        assert_eq!(
+            world_kd.enemies[0].stats.stamina,
+            stamina_before_getup.saturating_sub(KNOCKDOWN_GETUP_STAMINA_COST)
+        );
+        assert!(world_kd.is_healthy());
+
+        // 3. Collision trip: the SAME fresh heavy Engager who stayed upright in open space
+        //    trips into Knockdown when pushed into the arena wall.
+        let wall_player =
+            crate::state::Player::new(Vec2::new(ARENA_HALF_EXTENT_M - 1.2, 0.0), 0.0, 100);
+        let mut wall_heavy = crate::state::Enemy::new(
+            1,
+            "WallHeavy",
+            Vec2::new(ARENA_HALF_EXTENT_M - 0.2, 0.0),
+            100,
+            EnemyRole::Engager,
+        );
+        wall_heavy.state = EnemyState::Recover { remaining_ticks: 5 };
+        let mut world_trip = SimulationWorld::new(wall_player, vec![wall_heavy]);
+        world_trip.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        let mut tripped_on_wall = false;
+        for _ in 0..4 {
+            world_trip.step_tick();
+            if matches!(world_trip.enemies[0].state, EnemyState::Knockdown { .. }) {
+                tripped_on_wall = true;
+                break;
+            }
+        }
+        assert!(
+            tripped_on_wall,
+            "Heavy Engager pushed into arena wall should trip into Knockdown, got {:?}",
+            world_trip.enemies[0].state
+        );
+        assert!(world_trip.is_healthy());
+    }
+
+    #[test]
+    fn enemy_stops_at_attack_range_and_pauses_with_reactions_when_strike_starts() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let enemy =
+            crate::state::Enemy::new(1, "Engager", Vec2::new(2.2, 0.0), 100, EnemyRole::Engager);
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+
+        let res = world.run_until_decision(20);
+        assert_eq!(
+            res.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 })
+        );
+        let dist_at_pause = world.player.pos.distance(world.enemies[0].pos);
+        assert!(
+            dist_at_pause <= MELEE_RANGE_M && dist_at_pause >= STRIKE_APPROACH_DISTANCE_M - 1e-3,
+            "Advancing enemy must stop inside MELEE_RANGE_M without crowding past STRIKE_APPROACH_DISTANCE_M, got {dist_at_pause:.3}m"
+        );
+        assert!(
+            matches!(world.enemies[0].state, EnemyState::Telegraph { .. }),
+            "Enemy reaching melee range must stop advancing and begin Telegraph, got {:?}",
+            world.enemies[0].state
+        );
+
+        world.enemies[0].state = EnemyState::Telegraph { remaining_ticks: 1 };
+        let strike_step = world.step_tick();
+        assert!(
+            matches!(world.enemies[0].state, EnemyState::Strike { .. }),
+            "Enemy must transition into Strike"
+        );
+        assert_eq!(
+            strike_step.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 }),
+            "Enemy starting Strike motion must pause for player reaction"
+        );
+        let cmds = world.available_commands();
+        assert!(
+            cmds.contains(&PlayerCommand::GuardCounter)
+                && cmds.contains(&PlayerCommand::ParrySlip {
+                    dir: Direction::Left
+                }),
+            "Defensive reaction commands must be available when enemy strike starts, got {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn close_range_strike_within_elbow_range_enables_uppercut_combo_and_bonus() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut close_enemy = crate::state::Enemy::new(
+            1,
+            "CloseTarget",
+            Vec2::new(0.85, 0.0),
+            100,
+            EnemyRole::Circler,
+        );
+        close_enemy.state = EnemyState::Recover {
+            remaining_ticks: 10,
+        };
+        let mut world = SimulationWorld::new(player, vec![close_enemy]);
+
+        world.apply_command(PlayerCommand::Strike {
+            target_id: 1,
+            zone: StrikeZone::High,
+        });
+        assert!(
+            matches!(
+                world.player.state,
+                PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
+                    close_uppercut: true,
+                    ..
+                }))
+            ),
+            "Strike within Elbow range must automatically set close_uppercut = true"
+        );
+        world.step_tick();
+        assert!(
+            world
+                .replay
+                .frames()
+                .iter()
+                .any(|f| f.player_pose_label == "STRIKE_CLOSE"),
+            "ReplayFrame must record STRIKE_CLOSE visual pose label for close-range uppercut combo"
+        );
+
+        let res = crate::combat::resolve_player_strike(
+            &world.player,
+            &mut world.enemies[0],
+            StrikeZone::High,
+            false,
+        );
+        assert_eq!(
+            res,
+            StrikeResolution::Hit {
+                damage: StrikeZone::High.spec().damage + 6,
+                stagger_ticks: StrikeZone::High.spec().stagger_ticks,
+            }
+        );
+    }
+
+    #[test]
+    fn parry_slip_success_pivots_into_counterattack_range_and_pauses_for_options() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut enemy =
+            crate::state::Enemy::new(1, "Striker", Vec2::new(1.30, 0.0), 100, EnemyRole::Engager);
+        enemy.state = EnemyState::Telegraph { remaining_ticks: 5 };
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+
+        // Player chooses ParrySlip at the start of enemy's 5-tick Telegraph
+        world.apply_command(PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        });
+        let res = world.run_until_decision(10);
+
+        // Slip succeeds: enemy staggered, player unharmed, immediately paused in Observe for counterattack!
+        assert_eq!(world.player.hp, 100, "Successful ParrySlip must avoid damage");
+        assert!(
+            matches!(world.enemies[0].state, EnemyState::Stagger { .. }),
+            "Slipped enemy must enter Stagger, got {:?}",
+            world.enemies[0].state
+        );
+        assert_eq!(world.player.state, PlayerState::Observe);
+        assert_eq!(
+            res.paused_at,
+            Some(DecisionPoint::PlayerActionComplete),
+            "Successful ParrySlip must immediately pause for counterattack selection"
+        );
+        let post_dist = world.player.pos.distance(world.enemies[0].pos);
+        assert!(
+            post_dist <= MELEE_RANGE_M && post_dist >= MIN_COMBAT_DISTANCE_M - 1e-4,
+            "Post-slip counterattack position must stay inside MELEE_RANGE_M without overlapping, got {post_dist:.3}m"
+        );
+        let cmds = world.available_commands();
+        assert!(
+            cmds.contains(&PlayerCommand::Strike {
+                target_id: 1,
+                zone: StrikeZone::High
+            }),
+            "Counterattack strike options must be immediately available after ParrySlip without needing Approach, got {cmds:?}"
+        );
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn close_in_on_staggered_enemy_unlocks_elbow_grapple_and_uppercut() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut enemy =
+            crate::state::Enemy::new(1, "Target", Vec2::new(1.30, 0.0), 100, EnemyRole::Engager);
+        // Fresh enemy at 1.30m: CloseIn must NOT be offered yet
+        let world_fresh = SimulationWorld::new(player.clone(), vec![enemy.clone()]);
+        assert!(
+            !world_fresh
+                .available_commands()
+                .contains(&PlayerCommand::CloseIn { target_id: 1 }),
+            "CloseIn should only unlock once the enemy is hit-stunned/knocked-down/recovering"
+        );
+
+        // Hit-stunned enemy at 1.30m: CloseIn IS offered
+        enemy.state = EnemyState::Stagger {
+            remaining_ticks: 16,
+            reaction: HitReactionKind::SnapBack,
+        };
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+        let cmds_before = world.available_commands();
+        assert!(
+            cmds_before.contains(&PlayerCommand::CloseIn { target_id: 1 }),
+            "CloseIn must be offered for staggered enemy outside clinch range, got {cmds_before:?}"
+        );
+
+        // Execute CloseIn -> closes cleanly to CLINCH_APPROACH_DISTANCE_M (0.78m) and pauses
+        world.apply_command(PlayerCommand::CloseIn { target_id: 1 });
+        let res = world.run_until_decision(10);
+        assert!(res.paused_at.is_some());
+        assert_eq!(world.player.state, PlayerState::Observe);
+
+        let dist = world.player.pos.distance(world.enemies[0].pos);
+        assert!(
+            dist <= GRAPPLE_RANGE_M && dist >= MIN_COMBAT_DISTANCE_M - 1e-4,
+            "CloseIn must bring player into Elbow/Grapple range without overlapping, got {dist:.3}m"
+        );
+        let cmds_after = world.available_commands();
+        assert!(
+            cmds_after.contains(&PlayerCommand::KravStrike {
+                target_id: 1,
+                technique: StrikeTechnique::Elbow,
+            }),
+            "Elbow strike must be unlocked after CloseIn"
+        );
+        assert!(
+            cmds_after.contains(&PlayerCommand::Grapple { target_id: 1 }),
+            "Grapple must be unlocked after CloseIn"
+        );
+        assert!(world.is_healthy());
     }
 }

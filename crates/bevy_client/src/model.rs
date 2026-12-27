@@ -394,6 +394,7 @@ pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
             HitReactionKind::Knockback => "STAGGER_KNOCKBACK",
             HitReactionKind::GuardFlinch => "STAGGER_GUARD_FLINCH",
         },
+        EnemyState::Knockdown { .. } => "KNOCKDOWN",
         EnemyState::Blocked => "BLOCKED",
         EnemyState::Neutralized => "NEUTRALIZED",
     };
@@ -444,7 +445,7 @@ pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
             left_knee_pitch_rad: -0.74,
             right_knee_pitch_rad: -0.18,
         },
-        "STRIKE_MID" => EnemyPoseSpec {
+        "STRIKE_MID" | "STRIKE_MID_CLOSE" => EnemyPoseSpec {
             hip_offset_y: -0.08,
             lunge_offset_z: -0.34,
             // Mid (solar plexus) target: forward drive, right hand aimed squarely at chest/abdomen
@@ -462,23 +463,42 @@ pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
             left_knee_pitch_rad: -0.96,
             right_knee_pitch_rad: -0.22,
         },
-        "STRIKE_LOW" => EnemyPoseSpec {
-            hip_offset_y: -0.12,
-            lunge_offset_z: -0.32,
-            // Low (groin/lower-abdomen) hand strike: deep level-change crouch reaching downward to target
-            torso_pitch_rad: -0.44,
-            torso_yaw_rad: 0.42,
-            torso_roll_rad: 0.08,
-            waist_euler: [-0.18, 0.40, 0.06],
-            head_euler: [0.44, -0.70, -0.06],
-            left_arm_euler: [1.38, -0.34, 0.28],
-            right_arm_euler: [0.98, -0.16, -0.18],
-            left_elbow_pitch_rad: 1.62,
-            right_elbow_pitch_rad: 0.12,
-            left_hip_euler: [1.08, -0.16, -0.10],
-            right_hip_euler: [-0.12, 0.14, 0.08],
-            left_knee_pitch_rad: -1.06,
-            right_knee_pitch_rad: -0.42,
+        "STRIKE_LOW" | "STRIKE_LOW_CLOSE" => EnemyPoseSpec {
+            hip_offset_y: -0.18,
+            lunge_offset_z: -0.30,
+            // Low (groin/lower-abdomen) hand strike: deep knee-bent crouch lowering center of gravity
+            torso_pitch_rad: -0.32,
+            torso_yaw_rad: 0.40,
+            torso_roll_rad: 0.06,
+            waist_euler: [-0.14, 0.36, 0.05],
+            head_euler: [0.34, -0.66, -0.05],
+            left_arm_euler: [1.34, -0.34, 0.28],
+            right_arm_euler: [1.06, -0.14, -0.16],
+            left_elbow_pitch_rad: 1.64,
+            right_elbow_pitch_rad: 0.14,
+            left_hip_euler: [1.16, -0.16, -0.10],
+            right_hip_euler: [0.48, 0.14, 0.08],
+            left_knee_pitch_rad: -1.38,
+            right_knee_pitch_rad: -1.24,
+        },
+        "STRIKE_CLOSE" => player_pose_for_state_label("STRIKE"),
+        "STRIKE_UPPERCUT" => EnemyPoseSpec {
+            hip_offset_y: -0.01,
+            lunge_offset_z: -0.26,
+            // Close-range Right Uppercut: knees & hips drive upward, ~90deg bent right arm sweeping up to chin
+            torso_pitch_rad: 0.08,
+            torso_yaw_rad: 0.44,
+            torso_roll_rad: -0.10,
+            waist_euler: [0.06, 0.40, -0.08],
+            head_euler: [-0.12, -0.72, 0.08],
+            left_arm_euler: [1.44, -0.34, 0.28],
+            right_arm_euler: [2.16, -0.18, -0.16],
+            left_elbow_pitch_rad: 1.66,
+            right_elbow_pitch_rad: 1.48,
+            left_hip_euler: [0.76, -0.14, -0.08],
+            right_hip_euler: [-0.12, 0.16, 0.08],
+            left_knee_pitch_rad: -0.76,
+            right_knee_pitch_rad: -0.36,
         },
         "STRIKE_PALM_HEEL" => pose_and_style_for_state_label("STRIKE_PALM_HEEL").pose,
         "STRIKE_PUSH_KICK" => pose_and_style_for_state_label("STRIKE_PUSH_KICK").pose,
@@ -797,22 +817,23 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             base_srgb: [0.96, 0.20, 0.56],
             emissive_linear: [0.62, 0.06, 0.28],
             pose: EnemyPoseSpec {
-                hip_offset_y: 0.0,
-                lunge_offset_z: -0.12,
-                // Low upward-snapping groin kick: upright compact posture, double high shell guard, low target
-                torso_pitch_rad: 0.06,
-                torso_yaw_rad: -0.08,
-                torso_roll_rad: -0.02,
-                waist_euler: [-0.06, -0.06, 0.0],
-                head_euler: [-0.02, 0.14, 0.0],
-                left_arm_euler: [1.56, -0.32, 0.26],
-                right_arm_euler: [1.44, 0.34, -0.28],
-                left_elbow_pitch_rad: 1.58,
-                right_elbow_pitch_rad: 1.52,
-                left_hip_euler: [-0.04, -0.08, -0.06],
-                right_hip_euler: [0.78, 0.04, 0.04],
-                left_knee_pitch_rad: -0.24,
-                right_knee_pitch_rad: -0.32,
+                hip_offset_y: -0.01,
+                lunge_offset_z: -0.18,
+                // Straight upward-snapping Krav Maga groin kick (per docs/pose_and_motion_modeling.md):
+                // hip thrust forward, compact upright torso, kicking leg driving dead-center into groin height.
+                torso_pitch_rad: 0.10,
+                torso_yaw_rad: -0.10,
+                torso_roll_rad: -0.05,
+                waist_euler: [-0.04, 0.08, 0.0],
+                head_euler: [-0.14, 0.06, 0.0],
+                left_arm_euler: [1.38, -0.26, 0.22],
+                right_arm_euler: [1.32, 0.24, -0.22],
+                left_elbow_pitch_rad: 1.62,
+                right_elbow_pitch_rad: 1.56,
+                left_hip_euler: [0.12, 0.0, -0.05],
+                right_hip_euler: [1.34, -0.02, -0.02],
+                left_knee_pitch_rad: -0.22,
+                right_knee_pitch_rad: -0.14,
             },
         },
         "STRIKE_ELBOW" => EnemyVisualSpec {
@@ -1021,6 +1042,30 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_knee_pitch_rad: -0.48,
             },
         },
+        "KNOCKDOWN" => EnemyVisualSpec {
+            state_code: "KNOCKDOWN",
+            base_srgb: [0.46, 0.36, 0.72],
+            emissive_linear: [0.14, 0.10, 0.28],
+            pose: EnemyPoseSpec {
+                // Knocked backward onto the dojo mat after excessive push-kick impulse:
+                // pelvis dropped, back near floor, head slightly raised and arms braced wide.
+                hip_offset_y: -0.68,
+                lunge_offset_z: 0.72,
+                torso_pitch_rad: 1.42,
+                torso_yaw_rad: -0.10,
+                torso_roll_rad: -0.08,
+                waist_euler: [-0.08, -0.06, 0.0],
+                head_euler: [-0.28, 0.12, -0.06],
+                left_arm_euler: [0.24, -0.12, -0.78],
+                right_arm_euler: [0.28, 0.12, 0.74],
+                left_elbow_pitch_rad: 0.58,
+                right_elbow_pitch_rad: 0.62,
+                left_hip_euler: [0.44, -0.14, -0.20],
+                right_hip_euler: [0.34, 0.16, 0.22],
+                left_knee_pitch_rad: -0.82,
+                right_knee_pitch_rad: -0.72,
+            },
+        },
         "NEUTRALIZED" => EnemyVisualSpec {
             state_code: "NEUTRALIZED",
             base_srgb: [0.22, 0.23, 0.26],
@@ -1064,6 +1109,10 @@ pub fn player_state_color_from_label(label: &str) -> Color {
         "STRIKE"
         | "STRIKE_MID"
         | "STRIKE_LOW"
+        | "STRIKE_CLOSE"
+        | "STRIKE_MID_CLOSE"
+        | "STRIKE_LOW_CLOSE"
+        | "STRIKE_UPPERCUT"
         | "STRIKE_PALM_HEEL"
         | "STRIKE_PUSH_KICK"
         | "STRIKE_GROIN_KICK"
@@ -1146,23 +1195,41 @@ pub fn chamber_pose_for_action(label: &str) -> EnemyPoseSpec {
             left_knee_pitch_rad: -0.14,
             right_knee_pitch_rad: -1.82,
         },
-        "STRIKE_GROIN_KICK" | "STRIKE_LOW" => EnemyPoseSpec {
+        "STRIKE_GROIN_KICK" => EnemyPoseSpec {
             hip_offset_y: -0.01,
-            lunge_offset_z: 0.0,
-            torso_pitch_rad: 0.02,
-            torso_yaw_rad: -0.08,
-            torso_roll_rad: -0.02,
-            waist_euler: [-0.04, -0.06, 0.0],
-            head_euler: [0.0, 0.12, 0.0],
-            left_arm_euler: [1.52, -0.32, 0.26],
-            right_arm_euler: [1.42, 0.34, -0.26],
-            left_elbow_pitch_rad: 1.56,
-            right_elbow_pitch_rad: 1.52,
-            // Compact low knee chamber before quick upward groin snap
-            left_hip_euler: [-0.02, -0.08, -0.06],
-            right_hip_euler: [0.58, 0.04, 0.04],
-            left_knee_pitch_rad: -0.26,
-            right_knee_pitch_rad: -1.18,
+            lunge_offset_z: -0.02,
+            torso_pitch_rad: 0.06,
+            torso_yaw_rad: -0.10,
+            torso_roll_rad: -0.03,
+            waist_euler: [0.02, 0.06, 0.0],
+            head_euler: [-0.08, 0.08, 0.0],
+            left_arm_euler: [1.42, -0.26, 0.22],
+            right_arm_euler: [1.34, 0.24, -0.22],
+            left_elbow_pitch_rad: 1.60,
+            right_elbow_pitch_rad: 1.54,
+            // Compact low knee chamber aligned on centerline before upward groin snap
+            left_hip_euler: [0.10, 0.0, -0.05],
+            right_hip_euler: [0.85, -0.02, 0.0],
+            left_knee_pitch_rad: -0.24,
+            right_knee_pitch_rad: -1.35,
+        },
+        "STRIKE_LOW" | "STRIKE_LOW_CLOSE" => EnemyPoseSpec {
+            hip_offset_y: -0.16,
+            lunge_offset_z: -0.04,
+            torso_pitch_rad: -0.24,
+            torso_yaw_rad: -0.26,
+            torso_roll_rad: -0.04,
+            waist_euler: [-0.10, -0.20, -0.03],
+            head_euler: [0.24, 0.42, 0.03],
+            left_arm_euler: [1.32, -0.32, 0.26],
+            right_arm_euler: [0.76, 0.30, -0.24],
+            left_elbow_pitch_rad: 1.54,
+            right_elbow_pitch_rad: 1.60,
+            // Deep knee-bent crouch chamber for lowered body/groin hand strikes
+            left_hip_euler: [1.10, -0.14, -0.10],
+            right_hip_euler: [0.42, 0.12, 0.08],
+            left_knee_pitch_rad: -1.34,
+            right_knee_pitch_rad: -1.20,
         },
         _ => EnemyPoseSpec {
             // Coiled rear shoulder & loaded rear hip with high lead-hand chin protection
@@ -1223,12 +1290,26 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
                 base_pose.lerp(chamber, u * 0.55)
             }
         }
-        "STRIKE" | "STRIKE_MID" | "STRIKE_LOW" => {
-            // 3-hit Krav Maga combination aimed at High (face), Mid (solar plexus), or Low (groin)
-            let (arm_pitch, torso_pitch, hip_y, knee_l, knee_r) = match label {
-                "STRIKE_MID" => (1.46_f32, -0.34_f32, -0.08_f32, -0.96_f32, -0.22_f32),
-                "STRIKE_LOW" => (0.98_f32, -0.44_f32, -0.12_f32, -1.06_f32, -0.42_f32),
-                _ => (2.04_f32, -0.14_f32, -0.02_f32, -0.74_f32, -0.18_f32),
+        "STRIKE"
+        | "STRIKE_MID"
+        | "STRIKE_LOW"
+        | "STRIKE_CLOSE"
+        | "STRIKE_MID_CLOSE"
+        | "STRIKE_LOW_CLOSE" => {
+            // 3-hit Krav Maga combination (Jab -> Cross -> Hook), automatically extended to a
+            // 4-hit close-range combination (+ Right Uppercut) when initiated within Elbow range.
+            let include_uppercut = matches!(
+                label,
+                "STRIKE_CLOSE" | "STRIKE_MID_CLOSE" | "STRIKE_LOW_CLOSE"
+            );
+            let is_low = matches!(label, "STRIKE_LOW" | "STRIKE_LOW_CLOSE");
+            let is_mid = matches!(label, "STRIKE_MID" | "STRIKE_MID_CLOSE");
+            let (arm_pitch, torso_pitch, hip_y, l_hip_x, r_hip_x, knee_l, knee_r) = if is_mid {
+                (1.46_f32, -0.34_f32, -0.08_f32, 0.96_f32, -0.16_f32, -0.96_f32, -0.22_f32)
+            } else if is_low {
+                (1.06_f32, -0.32_f32, -0.18_f32, 1.16_f32, 0.48_f32, -1.38_f32, -1.24_f32)
+            } else {
+                (2.04_f32, -0.14_f32, -0.02_f32, 0.88_f32, -0.20_f32, -0.74_f32, -0.18_f32)
             };
             let left_jab = EnemyPoseSpec {
                 hip_offset_y: hip_y,
@@ -1242,31 +1323,59 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
                 right_arm_euler: [1.38, 0.32, -0.26],
                 left_elbow_pitch_rad: 0.10,
                 right_elbow_pitch_rad: 1.62,
-                left_hip_euler: [0.88, -0.14, -0.08],
-                right_hip_euler: [-0.20, 0.14, 0.08],
+                left_hip_euler: [l_hip_x, -0.14, -0.08],
+                right_hip_euler: [r_hip_x, 0.14, 0.08],
                 left_knee_pitch_rad: knee_l,
                 right_knee_pitch_rad: knee_r,
             };
             let left_hook = EnemyPoseSpec {
                 hip_offset_y: hip_y,
-                lunge_offset_z: -0.34,
+                lunge_offset_z: -0.32,
                 torso_pitch_rad: torso_pitch,
                 torso_yaw_rad: -0.46,
                 torso_roll_rad: -0.08,
                 waist_euler: [torso_pitch * 0.4, -0.44, -0.06],
                 head_euler: [-torso_pitch * 0.85, 0.68, 0.06],
-                left_arm_euler: [(arm_pitch - 0.18).max(0.85), 0.36, 0.82],
+                left_arm_euler: [(arm_pitch - 0.12).max(0.85), 0.36, 0.82],
                 right_arm_euler: [1.44, 0.34, -0.26],
                 left_elbow_pitch_rad: 1.32,
                 right_elbow_pitch_rad: 1.65,
-                left_hip_euler: [0.92, -0.16, -0.08],
-                right_hip_euler: [-0.18, 0.14, 0.08],
+                left_hip_euler: [l_hip_x, -0.16, -0.08],
+                right_hip_euler: [r_hip_x, 0.14, 0.08],
                 left_knee_pitch_rad: knee_l,
                 right_knee_pitch_rad: knee_r,
             };
+            let right_uppercut = player_pose_for_state_label("STRIKE_UPPERCUT");
             let chamber = chamber_pose_for_action(label);
 
-            if t < 0.12 {
+            if include_uppercut {
+                if t < 0.10 {
+                    guard.lerp(chamber, smoothstep01(t / 0.10))
+                } else if t < 0.28 {
+                    // Hit 1: Left Jab
+                    let u = ((t - 0.10) / 0.18).clamp(0.0, 1.0);
+                    let snap = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+                    chamber.lerp(left_jab, snap)
+                } else if t < 0.48 {
+                    // Hit 2: Right Cross
+                    let u = ((t - 0.28) / 0.20).clamp(0.0, 1.0);
+                    let whip = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+                    left_jab.lerp(base_pose, whip)
+                } else if t < 0.68 {
+                    // Hit 3: Left Hook
+                    let u = ((t - 0.48) / 0.20).clamp(0.0, 1.0);
+                    let whip = 1.0 - (1.0 - u) * (1.0 - u);
+                    base_pose.lerp(left_hook, whip)
+                } else if t < 0.90 {
+                    // Hit 4 (Auto Close-Range Finisher): Right Uppercut driving upward to chin
+                    let u = ((t - 0.68) / 0.22).clamp(0.0, 1.0);
+                    let drive = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+                    left_hook.lerp(right_uppercut, drive)
+                } else {
+                    let u = smoothstep01((t - 0.90) / 0.10);
+                    right_uppercut.lerp(guard, u * 0.65)
+                }
+            } else if t < 0.12 {
                 // Step-in & coil
                 guard.lerp(chamber, smoothstep01(t / 0.12))
             } else if t < 0.38 {
@@ -1290,7 +1399,7 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
                 left_hook.lerp(guard, u * 0.65)
             }
         }
-        "STRIKE_PALM_HEEL" | "STRIKE_ELBOW" => {
+        "STRIKE_PALM_HEEL" | "STRIKE_ELBOW" | "STRIKE_UPPERCUT" => {
             let chamber = chamber_pose_for_action(label);
             if t < 0.32 {
                 // Phase 1: quick coil
@@ -1338,6 +1447,22 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
             } else {
                 let settle = smoothstep01((t - 0.20) / 0.80) * 0.58;
                 base_pose.lerp(guard, settle)
+            }
+        }
+        "KNOCKDOWN" => {
+            let fall_from = pose_and_style_for_state_label("STAGGER_KNOCKBACK").pose;
+            let recover = pose_and_style_for_state_label("RECOVER").pose;
+            if t < 0.22 {
+                return collapse_pose_for_progress(
+                    fall_from,
+                    base_pose,
+                    (t / 0.22).clamp(0.0, 1.0),
+                );
+            } else if t < 0.80 {
+                return base_pose;
+            } else {
+                let u = smoothstep01((t - 0.80) / 0.20);
+                return base_pose.lerp(recover, u);
             }
         }
         "RECOVER" | "RECOVERY" => base_pose.lerp(guard, smoothstep01(t) * 0.65),
@@ -1515,7 +1640,11 @@ pub fn apply_locomotion_gait(
     if w <= 1e-3
         || matches!(
             label,
-            "NEUTRALIZED" | "STRIKE_PUSH_KICK" | "STRIKE_GROIN_KICK" | "STRIKE_LOW"
+            "NEUTRALIZED"
+                | "STRIKE_PUSH_KICK"
+                | "STRIKE_GROIN_KICK"
+                | "STRIKE_LOW"
+                | "STRIKE_LOW_CLOSE"
         )
     {
         return pose;

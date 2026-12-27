@@ -38,13 +38,18 @@ pub fn player_visual_pose_label(state: &PlayerState) -> &'static str {
             Direction::Back => "TURN_HEAD_BACK",
             Direction::Front => "TURN_HEAD",
         },
-        PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike { zone, .. })) => {
-            match zone {
-                StrikeZone::High => "STRIKE",
-                StrikeZone::Mid => "STRIKE_MID",
-                StrikeZone::Low => "STRIKE_LOW",
-            }
-        }
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike {
+            zone,
+            close_uppercut,
+            ..
+        })) => match (zone, *close_uppercut) {
+            (StrikeZone::High, true) => "STRIKE_CLOSE",
+            (StrikeZone::Mid, true) => "STRIKE_MID_CLOSE",
+            (StrikeZone::Low, true) => "STRIKE_LOW_CLOSE",
+            (StrikeZone::High, false) => "STRIKE",
+            (StrikeZone::Mid, false) => "STRIKE_MID",
+            (StrikeZone::Low, false) => "STRIKE_LOW",
+        },
         PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip { dir, .. })) => {
             match dir {
                 Direction::Right => "PARRY_SLIP_RIGHT",

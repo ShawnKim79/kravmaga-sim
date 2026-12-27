@@ -15,9 +15,9 @@ use game_core::state::{Enemy, EntityId, ImpactPhysics, Vec2 as SimVec2};
 
 use crate::coords::{
     facing_quat_from_sim, first_person_camera_transform, forward_dir_from_look_deg,
-    look_quat_from_angle_deg, replay_orbit_camera_transform, replay_topdown_camera_transform,
-    sim_to_world_3d, third_person_camera_transform, vertical_fov_from_horizontal_deg,
-    DEFAULT_ASPECT_RATIO, PLAYER_HORIZONTAL_FOV_DEG,
+    look_quat_from_angle_deg, replay_free_camera_transform, replay_orbit_camera_transform,
+    replay_topdown_camera_transform, sim_to_world_3d, third_person_camera_transform,
+    vertical_fov_from_horizontal_deg, DEFAULT_ASPECT_RATIO, PLAYER_HORIZONTAL_FOV_DEG,
 };
 use crate::model::{
     apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
@@ -434,8 +434,10 @@ pub fn sync_3d_world_visuals(
         let total = client.world.replay.frames().len();
         let delta = time.delta();
         client.replay.advance_by_delta(delta, total);
-        if client.replay.playing {
-            client.replay.orbit_angle_rad = (client.replay.orbit_angle_rad + dt * 0.28) % TAU;
+        if client.replay.playing && client.replay.camera_mode == ReplayCameraMode::ThirdPersonOrbit {
+            let speed = client.replay.playback_speed.clamp(0.05, 4.0);
+            client.replay.orbit_angle_rad =
+                (client.replay.orbit_angle_rad + dt * 0.28 * speed) % TAU;
         }
     }
 
@@ -673,6 +675,12 @@ pub fn sync_3d_world_visuals(
     }
 
     // 3. Update MainSceneCamera transform
+    let is_replay_free_cam =
+        client.is_replay_mode() && client.replay.camera_mode == ReplayCameraMode::Free;
+    if is_replay_free_cam && !client.replay.free_camera.initialized {
+        client.replay.free_camera.look_at_focus(player_pos);
+    }
+
     let desired_cam_tf = if client.is_title_phase() {
         let title_orbit = (time.elapsed_secs() * 0.22) % TAU;
         replay_orbit_camera_transform(player_pos, title_orbit)
@@ -682,6 +690,11 @@ pub fn sync_3d_world_visuals(
             ReplayCameraMode::ThirdPersonOrbit => {
                 replay_orbit_camera_transform(player_pos, client.replay.orbit_angle_rad)
             }
+            ReplayCameraMode::Free => replay_free_camera_transform(
+                client.replay.free_camera.position,
+                client.replay.free_camera.yaw_rad,
+                client.replay.free_camera.pitch_rad,
+            ),
         }
     } else {
         match client.live_camera {
@@ -695,7 +708,7 @@ pub fn sync_3d_world_visuals(
     };
 
     for mut cam_tf in &mut cam_q {
-        if snap {
+        if snap || is_replay_free_cam {
             *cam_tf = desired_cam_tf;
         } else {
             cam_tf.translation = cam_tf.translation.lerp(desired_cam_tf.translation, blend);
@@ -729,7 +742,7 @@ pub fn sync_3d_world_visuals(
     for (_, mut root, mut tf) in &mut enemy_roots {
         if let Some(target) = enemy_targets.iter().find(|t| t.id == root.enemy_id) {
             let desired_pos = sim_to_world_3d(target.pos, 0.0);
-            let is_downed = target.spec.state_code == "NEUTRALIZED";
+            let is_downed = matches!(target.spec.state_code, "NEUTRALIZED" | "KNOCKDOWN");
 
             if snap {
                 let snapped_pose = if target.spec.state_code.starts_with("STAGGER") {
@@ -774,11 +787,27 @@ pub fn sync_3d_world_visuals(
                         root.fall_start_pose = root.current_pose;
                     }
                     root.downed_progress = (root.downed_progress + dt * 2.35).clamp(0.0, 1.0);
-                    root.current_pose = collapse_pose_for_progress(
+                    let collapsed = collapse_pose_for_progress(
                         root.fall_start_pose,
                         target.spec.pose,
                         root.downed_progress,
                     );
+                    root.current_pose = if target.spec.state_code == "KNOCKDOWN" {
+                        if let Some(phase_t) = target.action_phase {
+                            if phase_t >= 0.80 {
+                                let recover_pose = pose_and_style_for_state_label("RECOVER").pose;
+                                let u = ((phase_t - 0.80) / 0.20).clamp(0.0, 1.0);
+                                let smooth = u * u * (3.0 - 2.0 * u);
+                                collapsed.lerp(recover_pose, smooth)
+                            } else {
+                                collapsed
+                            }
+                        } else {
+                            collapsed
+                        }
+                    } else {
+                        collapsed
+                    };
                     root.current_pose
                 } else {
                     root.was_downed = false;

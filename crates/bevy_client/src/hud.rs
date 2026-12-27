@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use game_core::state::EntityId;
 use game_core::timeline::PlayerCommand;
@@ -60,10 +60,18 @@ pub enum HudTextSlot {
     ReplayPrevBtnLabel,
     ReplayPlayBtnLabel,
     ReplayNextBtnLabel,
+    ReplaySpeedDownBtnLabel,
+    ReplaySpeedUpBtnLabel,
+    ReplaySetStartBtnLabel,
+    ReplaySetEndBtnLabel,
+    ReplayClearRangeBtnLabel,
+    ReplayLoopBtnLabel,
     ReplayCamBtnLabel,
+    ReplayResetCamBtnLabel,
     ReplayRestartBtnLabel,
     ReplayTitleBtnLabel,
     ReplayQuitBtnLabel,
+    ReplayControlsHint,
     TitleSubtitle,
     TitlePresetHint,
     TitleStartBtnLabel,
@@ -129,7 +137,14 @@ pub enum ReplayActionButton {
     StepPrev,
     TogglePlay,
     StepNext,
+    SpeedDown,
+    SpeedUp,
+    SetSegmentStart,
+    SetSegmentEnd,
+    ClearSegment,
+    ToggleLoop,
     ToggleCamera,
+    ResetFreeCamera,
     Restart,
     ReturnToTitle,
     QuitGame,
@@ -633,11 +648,12 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                 TextColor(Color::srgb(0.84, 0.92, 0.98)),
             ));
 
-            // Interactive Replay Control Buttons
+            // Interactive Replay Control Buttons — Row 1: Playback, Speed & Camera
             replay
                 .spawn(Node {
                     flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(8.0),
+                    column_gap: Val::Px(6.0),
+                    row_gap: Val::Px(6.0),
                     flex_wrap: FlexWrap::Wrap,
                     ..default()
                 })
@@ -666,9 +682,70 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                     spawn_replay_button(
                         btns,
                         &font,
+                        ReplayActionButton::SpeedDown,
+                        "Slow (-)",
+                        Some(HudTextSlot::ReplaySpeedDownBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::SpeedUp,
+                        "Fast (+)",
+                        Some(HudTextSlot::ReplaySpeedUpBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
                         ReplayActionButton::ToggleCamera,
                         "3D Cam (C)",
                         Some(HudTextSlot::ReplayCamBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::ResetFreeCamera,
+                        "Cam Reset (V)",
+                        Some(HudTextSlot::ReplayResetCamBtnLabel),
+                    );
+                });
+
+            // Interactive Replay Control Buttons — Row 2: Segment A-B Range & Session Actions
+            replay
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    row_gap: Val::Px(6.0),
+                    flex_wrap: FlexWrap::Wrap,
+                    ..default()
+                })
+                .with_children(|btns| {
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::SetSegmentStart,
+                        "Set A ([)",
+                        Some(HudTextSlot::ReplaySetStartBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::SetSegmentEnd,
+                        "Set B (])",
+                        Some(HudTextSlot::ReplaySetEndBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::ClearSegment,
+                        "Clear (\\)",
+                        Some(HudTextSlot::ReplayClearRangeBtnLabel),
+                    );
+                    spawn_replay_button(
+                        btns,
+                        &font,
+                        ReplayActionButton::ToggleLoop,
+                        "Loop (B)",
+                        Some(HudTextSlot::ReplayLoopBtnLabel),
                     );
                     spawn_replay_button(
                         btns,
@@ -692,6 +769,17 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                         Some(HudTextSlot::ReplayQuitBtnLabel),
                     );
                 });
+
+            replay.spawn((
+                HudTextSlot::ReplayControlsHint,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 11.2,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.64, 0.78, 0.90)),
+            ));
         });
 
     // Centered Title Screen Overlay (visible when AppPhase::Title)
@@ -935,15 +1023,19 @@ fn spawn_replay_button(
         });
 }
 
-/// Handles keyboard shortcuts & mouse-wheel scrolling for Title, Live Combat, and 3D Replay modes.
+/// Handles keyboard shortcuts, mouse-wheel scrolling, and 3D replay free-camera controls.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_keyboard_and_scroll_input(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut mouse_motion: EventReader<MouseMotion>,
     mut mouse_wheel: EventReader<MouseWheel>,
     mut client: ResMut<ClientState>,
     ui_font: Option<Res<UiFontHandle>>,
     mut app_exit: EventWriter<AppExit>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
+    cam_q: Query<&Transform, With<MainSceneCamera>>,
 ) {
     if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyL) {
         let can_ko = ui_font.as_ref().map(|f| f.supports_korean).unwrap_or(false);
@@ -1031,22 +1123,40 @@ pub fn handle_keyboard_and_scroll_input(
 
     if keys.just_pressed(KeyCode::KeyC) {
         if client.is_replay_mode() {
-            client.replay.camera_mode = client.replay.camera_mode.toggle();
+            let next_mode = client.replay.camera_mode.toggle();
+            if next_mode == ReplayCameraMode::Free {
+                if let Ok(cam_tf) = cam_q.get_single() {
+                    client.replay.free_camera.set_from_transform(*cam_tf);
+                }
+            }
+            client.replay.camera_mode = next_mode;
         } else {
             client.live_camera = client.live_camera.toggle();
         }
         client.snap_visuals = true;
     }
 
-    // Mouse-wheel scrolling on the command list
+    // Collect mouse wheel & motion deltas once per frame
     let mut wheel_delta_px = 0.0_f32;
+    let mut wheel_lines = 0.0_f32;
     for ev in mouse_wheel.read() {
-        wheel_delta_px += match ev.unit {
-            MouseScrollUnit::Line => ev.y * COMMAND_ROW_STRIDE_PX,
-            MouseScrollUnit::Pixel => ev.y,
-        };
+        match ev.unit {
+            MouseScrollUnit::Line => {
+                wheel_delta_px += ev.y * COMMAND_ROW_STRIDE_PX;
+                wheel_lines += ev.y;
+            }
+            MouseScrollUnit::Pixel => {
+                wheel_delta_px += ev.y;
+                wheel_lines += ev.y / COMMAND_ROW_STRIDE_PX;
+            }
+        }
     }
-    if wheel_delta_px.abs() > f32::EPSILON {
+    let mut mouse_delta = Vec2::ZERO;
+    for ev in mouse_motion.read() {
+        mouse_delta += ev.delta;
+    }
+
+    if !client.is_replay_mode() && wheel_delta_px.abs() > f32::EPSILON {
         if let Ok(mut sp) = scroll_q.get_single_mut() {
             let max_scroll = ((client.world.available_commands().len() as f32)
                 * COMMAND_ROW_STRIDE_PX
@@ -1070,6 +1180,116 @@ pub fn handle_keyboard_and_scroll_input(
         if keys.just_pressed(KeyCode::Space) {
             client.replay.toggle_autoplay(total);
         }
+
+        // Slow-motion / playback speed controls (- / , slower, = / . faster)
+        if keys.just_pressed(KeyCode::Minus)
+            || keys.just_pressed(KeyCode::NumpadSubtract)
+            || keys.just_pressed(KeyCode::Comma)
+        {
+            client.replay.decrease_speed();
+        }
+        if keys.just_pressed(KeyCode::Equal)
+            || keys.just_pressed(KeyCode::NumpadAdd)
+            || keys.just_pressed(KeyCode::Period)
+        {
+            client.replay.increase_speed();
+        }
+
+        // Replay A-B segment controls ([ / I: start, ] / O: end, \ / 0: clear, B: loop)
+        if keys.just_pressed(KeyCode::BracketLeft) || keys.just_pressed(KeyCode::KeyI) {
+            client.replay.set_segment_start(total);
+        }
+        if keys.just_pressed(KeyCode::BracketRight) || keys.just_pressed(KeyCode::KeyO) {
+            client.replay.set_segment_end(total);
+        }
+        if keys.just_pressed(KeyCode::Backslash) || keys.just_pressed(KeyCode::Digit0) {
+            client.replay.clear_segment();
+        }
+        if keys.just_pressed(KeyCode::KeyB) {
+            client.replay.toggle_loop();
+        }
+
+        // Free camera reset (V / Home)
+        if keys.just_pressed(KeyCode::KeyV) || keys.just_pressed(KeyCode::Home) {
+            let focus = client
+                .active_replay_frame()
+                .map(|f| f.player_pos)
+                .unwrap_or(client.world.player.pos);
+            client.replay.free_camera.look_at_focus(focus);
+            client.replay.camera_mode = ReplayCameraMode::Free;
+        }
+
+        // Free camera WASD + E/F (or PageUp/PageDown) movement, right/middle drag, wheel zoom
+        let mut move_fwd = 0.0_f32;
+        let mut move_right = 0.0_f32;
+        let mut move_up = 0.0_f32;
+        if keys.pressed(KeyCode::KeyW) {
+            move_fwd += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyS) {
+            move_fwd -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyD) {
+            move_right += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyA) {
+            move_right -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyE) || keys.pressed(KeyCode::PageUp) {
+            move_up += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyF) || keys.pressed(KeyCode::PageDown) {
+            move_up -= 1.0;
+        }
+
+        let has_key_move =
+            move_fwd.abs() > 0.0 || move_right.abs() > 0.0 || move_up.abs() > 0.0;
+        let right_drag =
+            mouse_buttons.pressed(MouseButton::Right) && mouse_delta.length_squared() > 0.0;
+        let middle_drag =
+            mouse_buttons.pressed(MouseButton::Middle) && mouse_delta.length_squared() > 0.0;
+        let has_wheel_zoom = wheel_lines.abs() > f32::EPSILON;
+
+        if has_key_move || right_drag || middle_drag || has_wheel_zoom {
+            if client.replay.camera_mode != ReplayCameraMode::Free {
+                if let Ok(cam_tf) = cam_q.get_single() {
+                    client.replay.free_camera.set_from_transform(*cam_tf);
+                }
+                client.replay.camera_mode = ReplayCameraMode::Free;
+            }
+
+            if has_key_move {
+                let dt = time.delta_secs().clamp(1.0 / 240.0, 0.1);
+                let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)
+                {
+                    2.2
+                } else {
+                    1.0
+                };
+                let step = 5.0 * boost * dt;
+                client
+                    .replay
+                    .free_camera
+                    .move_local(move_fwd * step, move_right * step, move_up * step);
+            }
+            if right_drag {
+                client
+                    .replay
+                    .free_camera
+                    .rotate(-mouse_delta.x * 0.005, -mouse_delta.y * 0.005);
+            }
+            if middle_drag {
+                client.replay.free_camera.move_local(
+                    0.0,
+                    -mouse_delta.x * 0.015,
+                    mouse_delta.y * 0.015,
+                );
+            }
+            if has_wheel_zoom {
+                client.replay.free_camera.dolly(wheel_lines * 0.65);
+            }
+        }
+
         if keys.just_pressed(KeyCode::KeyT) {
             client.return_to_title();
         }
@@ -1155,6 +1375,7 @@ pub fn handle_hud_button_interactions(
     preset_buttons: Query<(&Interaction, &PresetButtonItem), Changed<Interaction>>,
     replay_buttons: Query<(&Interaction, &ReplayActionButton), Changed<Interaction>>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
+    cam_q: Query<&Transform, With<MainSceneCamera>>,
 ) {
     for (interaction, preset) in &title_presets {
         if *interaction == Interaction::Pressed {
@@ -1239,8 +1460,41 @@ pub fn handle_hud_button_interactions(
                     client.replay.step_next(total);
                     client.snap_visuals = true;
                 }
+                ReplayActionButton::SpeedDown => {
+                    client.replay.decrease_speed();
+                }
+                ReplayActionButton::SpeedUp => {
+                    client.replay.increase_speed();
+                }
+                ReplayActionButton::SetSegmentStart => {
+                    client.replay.set_segment_start(total);
+                }
+                ReplayActionButton::SetSegmentEnd => {
+                    client.replay.set_segment_end(total);
+                }
+                ReplayActionButton::ClearSegment => {
+                    client.replay.clear_segment();
+                }
+                ReplayActionButton::ToggleLoop => {
+                    client.replay.toggle_loop();
+                }
                 ReplayActionButton::ToggleCamera => {
-                    client.replay.camera_mode = client.replay.camera_mode.toggle();
+                    let next_mode = client.replay.camera_mode.toggle();
+                    if next_mode == ReplayCameraMode::Free {
+                        if let Ok(cam_tf) = cam_q.get_single() {
+                            client.replay.free_camera.set_from_transform(*cam_tf);
+                        }
+                    }
+                    client.replay.camera_mode = next_mode;
+                    client.snap_visuals = true;
+                }
+                ReplayActionButton::ResetFreeCamera => {
+                    let focus = client
+                        .active_replay_frame()
+                        .map(|f| f.player_pos)
+                        .unwrap_or(client.world.player.pos);
+                    client.replay.free_camera.look_at_focus(focus);
+                    client.replay.camera_mode = ReplayCameraMode::Free;
                     client.snap_visuals = true;
                 }
                 ReplayActionButton::Restart => {
@@ -1602,8 +1856,10 @@ pub fn sync_hud_panels(
                     match (locale, client.replay.camera_mode) {
                         (UiLocale::Ko, ReplayCameraMode::ThirdPersonOrbit) => "3D 오빗 카메라",
                         (UiLocale::Ko, ReplayCameraMode::TopDown) => "3D 탑다운 카메라",
+                        (UiLocale::Ko, ReplayCameraMode::Free) => "3D 자유 카메라",
                         (UiLocale::En, ReplayCameraMode::ThirdPersonOrbit) => "3D Orbit Cam",
                         (UiLocale::En, ReplayCameraMode::TopDown) => "3D Top-Down Cam",
+                        (UiLocale::En, ReplayCameraMode::Free) => "3D Free Cam",
                     }
                 } else {
                     match (locale, client.live_camera) {
@@ -1816,23 +2072,82 @@ pub fn sync_hud_panels(
                 } else {
                     client.replay.cursor.min(total - 1) + 1
                 };
+                let (eff_start, eff_end) = client.replay.effective_range(total);
+                let speed = client.replay.playback_speed;
+                let range_tag = if total == 0 {
+                    String::new()
+                } else if client.replay.has_custom_segment() {
+                    match locale {
+                        UiLocale::Ko => format!("구간 F{}~F{}", eff_start + 1, eff_end + 1),
+                        UiLocale::En => format!("Range F{}..F{}", eff_start + 1, eff_end + 1),
+                    }
+                } else {
+                    match locale {
+                        UiLocale::Ko => "전체 구간".to_string(),
+                        UiLocale::En => "Full Range".to_string(),
+                    }
+                };
+                let loop_tag = if client.replay.loop_playback {
+                    match locale {
+                        UiLocale::Ko => " (반복)",
+                        UiLocale::En => " (Loop)",
+                    }
+                } else {
+                    ""
+                };
                 let play_tag = match (locale, client.replay.playing) {
-                    (UiLocale::Ko, true) => "▶ 자동 재생 중",
-                    (UiLocale::Ko, false) => "⏸ 일시정지 (스텝 모드)",
-                    (UiLocale::En, true) => "▶ AUTO-PLAYING",
+                    (UiLocale::Ko, true) => "▶ 재생 중",
+                    (UiLocale::Ko, false) => "⏸ 일시정지",
+                    (UiLocale::En, true) => "▶ PLAYING",
                     (UiLocale::En, false) => "⏸ PAUSED",
                 };
                 **text = format!(
-                    "{}   |   Frame {cur}/{total}   |   {play_tag}",
+                    "{}   |   Frame {cur}/{total}   |   {speed:.2}x   |   {range_tag}{loop_tag}   |   {play_tag}",
                     format_outcome(client.world.outcome, locale)
                 );
             }
             HudTextSlot::ReplayFrameBody => {
+                let total = client.world.replay.frames().len();
                 if let Some(frame) = client.active_replay_frame() {
-                    let mut lines = vec![format!(
-                        "[Tick {:04}] Player pos=({:.2}, {:.2})m  yaw={:+.0}°  state={}",
-                        frame.tick, frame.player_pos.x, frame.player_pos.y, frame.look_angle_deg, frame.player_state_label
-                    )];
+                    let mut lines = Vec::new();
+                    if total > 0 {
+                        let bar_len: usize = 36;
+                        let (eff_start, eff_end) = client.replay.effective_range(total);
+                        let denom = total.saturating_sub(1).max(1);
+                        let cur_slot = (client.replay.cursor.min(denom) * (bar_len - 1)) / denom;
+                        let start_slot = (eff_start * (bar_len - 1)) / denom;
+                        let end_slot = (eff_end * (bar_len - 1)) / denom;
+                        let mut bar = String::with_capacity(bar_len + 2);
+                        bar.push('[');
+                        for i in 0..bar_len {
+                            if i == cur_slot {
+                                bar.push('●');
+                            } else if client.replay.has_custom_segment()
+                                && i >= start_slot
+                                && i <= end_slot
+                            {
+                                bar.push('═');
+                            } else {
+                                bar.push('─');
+                            }
+                        }
+                        bar.push(']');
+                        lines.push(bar);
+                    }
+                    let cam_info = if client.replay.camera_mode == ReplayCameraMode::Free {
+                        let p = client.replay.free_camera.position;
+                        format!("  |  FreeCam=({:.1},{:.1},{:.1})", p.x, p.y, p.z)
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "[Tick {:04}] Player pos=({:.2}, {:.2})m  yaw={:+.0}°  state={}{cam_info}",
+                        frame.tick,
+                        frame.player_pos.x,
+                        frame.player_pos.y,
+                        frame.look_angle_deg,
+                        frame.player_state_label
+                    ));
                     let enemy_summary: Vec<String> = frame
                         .enemies
                         .iter()
@@ -1858,9 +2173,9 @@ pub fn sync_hud_panels(
             HudTextSlot::ReplayPlayBtnLabel => {
                 **text = match (locale, client.replay.playing) {
                     (UiLocale::Ko, true) => "⏸ 일시정지 (Space)".to_string(),
-                    (UiLocale::Ko, false) => "▶ 자동 재생 (Space)".to_string(),
+                    (UiLocale::Ko, false) => "▶ 재생 (Space)".to_string(),
                     (UiLocale::En, true) => "Pause (Space)".to_string(),
-                    (UiLocale::En, false) => "Auto-Play (Space)".to_string(),
+                    (UiLocale::En, false) => "Play (Space)".to_string(),
                 };
             }
             HudTextSlot::ReplayNextBtnLabel => {
@@ -1869,10 +2184,68 @@ pub fn sync_hud_panels(
                     UiLocale::En => "Next ->".to_string(),
                 };
             }
-            HudTextSlot::ReplayCamBtnLabel => {
+            HudTextSlot::ReplaySpeedDownBtnLabel => {
                 **text = match locale {
-                    UiLocale::Ko => "시점 전환 (C)".to_string(),
-                    UiLocale::En => "3D Cam (C)".to_string(),
+                    UiLocale::Ko => format!("- 느리게 ({:.2}x)", client.replay.playback_speed),
+                    UiLocale::En => format!("- Slower ({:.2}x)", client.replay.playback_speed),
+                };
+            }
+            HudTextSlot::ReplaySpeedUpBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "+ 빠르게 (=)".to_string(),
+                    UiLocale::En => "+ Faster (=)".to_string(),
+                };
+            }
+            HudTextSlot::ReplaySetStartBtnLabel => {
+                let tag = client
+                    .replay
+                    .segment_start
+                    .map(|s| format!("F{}", s + 1))
+                    .unwrap_or_else(|| "-".to_string());
+                **text = match locale {
+                    UiLocale::Ko => format!("시작 A:{tag} ([)"),
+                    UiLocale::En => format!("Start A:{tag} ([)"),
+                };
+            }
+            HudTextSlot::ReplaySetEndBtnLabel => {
+                let tag = client
+                    .replay
+                    .segment_end
+                    .map(|e| format!("F{}", e + 1))
+                    .unwrap_or_else(|| "-".to_string());
+                **text = match locale {
+                    UiLocale::Ko => format!("종료 B:{tag} (])"),
+                    UiLocale::En => format!("End B:{tag} (])"),
+                };
+            }
+            HudTextSlot::ReplayClearRangeBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "구간 해제 (\\)".to_string(),
+                    UiLocale::En => "Clear (\\)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayLoopBtnLabel => {
+                **text = match (locale, client.replay.loop_playback) {
+                    (UiLocale::Ko, true) => "반복: ON (B)".to_string(),
+                    (UiLocale::Ko, false) => "반복: OFF (B)".to_string(),
+                    (UiLocale::En, true) => "Loop: ON (B)".to_string(),
+                    (UiLocale::En, false) => "Loop: OFF (B)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayCamBtnLabel => {
+                **text = match (locale, client.replay.camera_mode) {
+                    (UiLocale::Ko, ReplayCameraMode::ThirdPersonOrbit) => "시점: 오빗 (C)".to_string(),
+                    (UiLocale::Ko, ReplayCameraMode::TopDown) => "시점: 탑다운 (C)".to_string(),
+                    (UiLocale::Ko, ReplayCameraMode::Free) => "시점: 자유 (C)".to_string(),
+                    (UiLocale::En, ReplayCameraMode::ThirdPersonOrbit) => "Cam: Orbit (C)".to_string(),
+                    (UiLocale::En, ReplayCameraMode::TopDown) => "Cam: TopDown (C)".to_string(),
+                    (UiLocale::En, ReplayCameraMode::Free) => "Cam: Free (C)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayResetCamBtnLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "카메라 리셋 (V)".to_string(),
+                    UiLocale::En => "Reset Cam (V)".to_string(),
                 };
             }
             HudTextSlot::ReplayRestartBtnLabel => {
@@ -1891,6 +2264,18 @@ pub fn sync_hud_panels(
                 **text = match locale {
                     UiLocale::Ko => "종료 (Q)".to_string(),
                     UiLocale::En => "Quit (Q)".to_string(),
+                };
+            }
+            HudTextSlot::ReplayControlsHint => {
+                **text = match locale {
+                    UiLocale::Ko => {
+                        "자유 카메라: WASD 이동 · E/F 상하 · Shift 가속 · 우클릭 드래그 회전 · 중클릭 패닝 · 휠 줌  |  속도: - / =  |  구간: [ / ] / \\"
+                            .to_string()
+                    }
+                    UiLocale::En => {
+                        "Free Cam: WASD Move · E/F Up/Down · Shift Boost · Right-Drag Look · Mid-Drag Pan · Wheel Zoom  |  Speed: - / =  |  Range: [ / ] / \\"
+                            .to_string()
+                    }
                 };
             }
             HudTextSlot::TitleSubtitle => {

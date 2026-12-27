@@ -523,6 +523,7 @@ pub fn enemy_state_label(state: &EnemyState) -> &'static str {
         EnemyState::Grapple { .. } => "GRAPPLE",
         EnemyState::Recover { .. } => "RECOVER",
         EnemyState::Stagger { .. } => "STAGGER",
+        EnemyState::Knockdown { .. } => "KNOCKDOWN",
         EnemyState::Blocked => "BLOCKED",
         EnemyState::Neutralized => "NEUTRALIZED",
     }
@@ -791,7 +792,7 @@ mod tests {
             }
         )));
 
-        // 2) Execute High Strike (deals 30 dmg -> enemy HP 0, Neutralized, VictoryAllNeutralized).
+        // 2) Execute High Strike at 0.80m (Elbow range: 30 base + 6 close uppercut bonus -> enemy HP 0).
         world.apply_command(PlayerCommand::Strike {
             target_id: 1,
             zone: StrikeZone::High,
@@ -813,7 +814,7 @@ mod tests {
             CombatEvent::PlayerStrikeResolved {
                 target_id: 1,
                 zone: StrikeZone::High,
-                resolution: StrikeResolution::Hit { damage: 30, .. },
+                resolution: StrikeResolution::Hit { damage: 36, .. },
                 enemy_hp_before: Some(25),
                 enemy_hp_after: Some(0),
                 ..

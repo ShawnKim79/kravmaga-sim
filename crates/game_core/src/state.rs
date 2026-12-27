@@ -141,6 +141,19 @@ pub struct ImpactPhysics {
     pub dir_world: Vec2,
 }
 
+/// Tracks an active push-kick knockback slide that may culminate in a knockdown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnockbackSlide {
+    /// Physical impulse magnitude delivered by the push kick.
+    pub impulse: f32,
+    /// Stability threshold required for the defender to stay on their feet.
+    pub threshold: f32,
+    /// Simulation ticks elapsed while sliding backward under knockback momentum.
+    pub slide_ticks: u8,
+    /// True if the initial impact push was already halted by a wall or another fighter.
+    pub collided_on_impact: bool,
+}
+
 /// Relative direction for head turns, slips, and audio sectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -237,6 +250,8 @@ pub enum EngagingState {
     Approach {
         target_id: EntityId,
         remaining_ticks: u64,
+        /// When `true`, closes all the way into Elbow/Grapple clinch range (`CLINCH_APPROACH_DISTANCE_M`).
+        close_in: bool,
     },
     Offense(OffenseState),
     Defense(DefenseState),
@@ -254,6 +269,8 @@ pub enum OffenseState {
         zone: StrikeZone,
         remaining_ticks: u64,
         after_feint: bool,
+        /// Automatically appends a finishing Uppercut when initiated within Elbow range.
+        close_uppercut: bool,
     },
     KravStrike {
         target_id: EntityId,
@@ -291,6 +308,8 @@ pub struct FighterStats {
     pub strength: u8,
     /// Reflexes, balance, and technique execution (`1..=100`); impacts strikes, counters, and slips.
     pub physical: u8,
+    /// Body mass in kilograms; determines knockback velocity resistance and knockdown threshold.
+    pub weight_kg: u16,
     /// Current stamina (`0..=max_stamina`). Low stamina degrades technique success probability.
     pub stamina: u8,
     pub max_stamina: u8,
@@ -301,6 +320,7 @@ impl FighterStats {
         Self {
             strength: 62,
             physical: 68,
+            weight_kg: 75,
             stamina: 100,
             max_stamina: 100,
         }
@@ -308,17 +328,19 @@ impl FighterStats {
 
     pub const fn for_enemy_role(role: EnemyRole) -> Self {
         match role {
-            // Frontal brawler: stronger than player in raw strength, slightly slower reflexes
+            // Frontal brawler: heavier & stronger than player in raw strength, slightly slower reflexes
             EnemyRole::Engager => Self {
                 strength: 74,
                 physical: 60,
+                weight_kg: 88,
                 stamina: 100,
                 max_stamina: 100,
             },
-            // Agile flanker: lighter strength, higher physicality
+            // Agile flanker: lighter build, higher physicality
             EnemyRole::Flanker => Self {
                 strength: 58,
                 physical: 74,
+                weight_kg: 68,
                 stamina: 100,
                 max_stamina: 100,
             },
@@ -326,6 +348,7 @@ impl FighterStats {
             EnemyRole::Circler => Self {
                 strength: 64,
                 physical: 64,
+                weight_kg: 76,
                 stamina: 100,
                 max_stamina: 100,
             },
@@ -407,6 +430,8 @@ pub enum EnemyState {
         remaining_ticks: u64,
         reaction: HitReactionKind,
     },
+    /// Knocked off feet onto the dojo mat after excessive knockback impulse; gets back up after `remaining_ticks`.
+    Knockdown { remaining_ticks: u64 },
     /// Occluded behind another enemy (Body Block rule).
     Blocked,
     /// Permanently neutralized (`HP <= 0`).
@@ -423,6 +448,8 @@ pub struct Enemy {
     pub vel: Vec2,
     /// Most recent physical impact received for momentum & 3D action-reaction hit modulation.
     pub last_impact: Option<ImpactPhysics>,
+    /// Active push-kick slide state evaluated over subsequent ticks for knockdown or collision trip.
+    pub knockback_slide: Option<KnockbackSlide>,
     pub hp: i32,
     pub max_hp: i32,
     pub stats: FighterStats,
@@ -446,6 +473,7 @@ impl Enemy {
             pos,
             vel: Vec2::ZERO,
             last_impact: None,
+            knockback_slide: None,
             hp: max_hp,
             max_hp,
             stats: FighterStats::for_enemy_role(role),
@@ -457,6 +485,13 @@ impl Enemy {
 
     pub fn is_active(&self) -> bool {
         self.hp > 0 && !matches!(self.state, EnemyState::Neutralized)
+    }
+
+    pub fn is_downed(&self) -> bool {
+        matches!(
+            self.state,
+            EnemyState::Knockdown { .. } | EnemyState::Neutralized
+        )
     }
 
     pub fn stagger_remaining(&self) -> u64 {

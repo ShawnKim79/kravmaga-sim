@@ -100,6 +100,7 @@ pub struct LocaleStrings {
     pub enemy_grapple: String,
     pub enemy_recover: String,
     pub enemy_stagger: String,
+    pub enemy_knockdown: String,
     pub enemy_blocked: String,
     pub enemy_neutralized: String,
     pub player_observe: String,
@@ -169,6 +170,7 @@ pub struct LocaleStrings {
     pub state_code_intercept_react: String,
     pub state_code_recovery: String,
     pub state_code_stagger: String,
+    pub state_code_knockdown: String,
     pub state_code_advance: String,
     pub state_code_guard: String,
     pub state_code_telegraph: String,
@@ -266,6 +268,10 @@ impl I18n {
             PlayerCommand::Approach { target_id } => {
                 s.cmd_approach.replace("{id}", &target_id.to_string())
             }
+            PlayerCommand::CloseIn { target_id } => match self.locale {
+                Locale::Ko => format!("밀착 진입 (팔꿈치·잡기) -> 적 #{target_id}"),
+                Locale::En => format!("Close In (Elbow/Grapple) -> Enemy #{target_id}"),
+            },
             PlayerCommand::Strike { target_id, zone } => s
                 .cmd_strike
                 .replace("{id}", &target_id.to_string())
@@ -323,6 +329,9 @@ impl I18n {
             } => s
                 .enemy_stagger
                 .replace("{ticks}", &remaining_ticks.to_string()),
+            EnemyState::Knockdown { remaining_ticks } => s
+                .enemy_knockdown
+                .replace("{ticks}", &remaining_ticks.to_string()),
             EnemyState::Blocked => s.enemy_blocked.clone(),
             EnemyState::Neutralized => s.enemy_neutralized.clone(),
         }
@@ -343,6 +352,7 @@ impl I18n {
             PlayerState::Engaging(EngagingState::Approach {
                 target_id,
                 remaining_ticks,
+                ..
             }) => s
                 .player_approach
                 .replace("{id}", &target_id.to_string())
@@ -422,6 +432,7 @@ impl I18n {
             "INTERCEPT_REACT" => &s.state_code_intercept_react,
             "RECOVERY" => &s.state_code_recovery,
             "STAGGER" => &s.state_code_stagger,
+            "KNOCKDOWN" => &s.state_code_knockdown,
             "STALK" => &s.enemy_stalk,
             "ADVANCE" => &s.state_code_advance,
             "GUARD" => &s.state_code_guard,

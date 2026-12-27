@@ -32,20 +32,97 @@ impl LiveCameraMode {
     }
 }
 
-/// Active camera perspective during post-combat 3D replay (`C` toggles Orbit <-> TopDown).
+/// Active camera perspective during post-combat 3D replay (`C` cycles Orbit -> TopDown -> Free).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplayCameraMode {
     #[default]
     ThirdPersonOrbit,
     TopDown,
+    Free,
 }
 
 impl ReplayCameraMode {
     pub fn toggle(self) -> Self {
         match self {
             Self::ThirdPersonOrbit => Self::TopDown,
-            Self::TopDown => Self::ThirdPersonOrbit,
+            Self::TopDown => Self::Free,
+            Self::Free => Self::ThirdPersonOrbit,
         }
+    }
+}
+
+/// Supported replay playback speed multipliers (slow-motion `0.1x` up to `2.0x`).
+pub const REPLAY_SPEED_PRESETS: [f32; 6] = [0.1, 0.25, 0.5, 0.75, 1.0, 2.0];
+
+/// User-controlled free 3D camera state during post-combat replay.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayFreeCamera {
+    pub position: Vec3,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub initialized: bool,
+}
+
+impl Default for ReplayFreeCamera {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(4.2, 3.2, 4.2),
+            yaw_rad: 0.78,
+            pitch_rad: -0.45,
+            initialized: false,
+        }
+    }
+}
+
+impl ReplayFreeCamera {
+    pub fn set_from_transform(&mut self, tf: Transform) {
+        let (yaw, pitch) = crate::coords::extract_yaw_pitch_from_transform(&tf);
+        self.position = Self::clamp_position(tf.translation);
+        self.yaw_rad = yaw;
+        self.pitch_rad = pitch;
+        self.initialized = true;
+    }
+
+    pub fn look_at_focus(&mut self, focus_pos: SimVec2) {
+        let center = crate::coords::sim_to_world_3d(focus_pos, 0.9);
+        let cam_pos = center + Vec3::new(3.6, 2.3, 3.6);
+        let tf = Transform::from_translation(cam_pos).looking_at(center, Vec3::Y);
+        self.set_from_transform(tf);
+    }
+
+    pub fn move_local(&mut self, forward: f32, right: f32, up: f32) {
+        let yaw_rot = Quat::from_rotation_y(self.yaw_rad);
+        let fwd_vec = yaw_rot * Vec3::NEG_Z;
+        let right_vec = yaw_rot * Vec3::X;
+        let delta = fwd_vec * forward + right_vec * right + Vec3::Y * up;
+        self.position = Self::clamp_position(self.position + delta);
+        self.initialized = true;
+    }
+
+    pub fn dolly(&mut self, amount: f32) {
+        let tf = crate::coords::replay_free_camera_transform(
+            self.position,
+            self.yaw_rad,
+            self.pitch_rad,
+        );
+        let view_fwd = tf.rotation * Vec3::NEG_Z;
+        self.position = Self::clamp_position(self.position + view_fwd * amount);
+        self.initialized = true;
+    }
+
+    pub fn rotate(&mut self, delta_yaw: f32, delta_pitch: f32) {
+        self.yaw_rad = (self.yaw_rad + delta_yaw).rem_euclid(std::f32::consts::TAU);
+        self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-1.45, 1.45);
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn clamp_position(pos: Vec3) -> Vec3 {
+        Vec3::new(
+            pos.x.clamp(-22.0, 22.0),
+            pos.y.clamp(0.25, 24.0),
+            pos.z.clamp(-22.0, 22.0),
+        )
     }
 }
 
@@ -74,6 +151,11 @@ pub struct ReplayController {
     pub step_timer: Timer,
     pub camera_mode: ReplayCameraMode,
     pub orbit_angle_rad: f32,
+    pub free_camera: ReplayFreeCamera,
+    pub playback_speed: f32,
+    pub segment_start: Option<usize>,
+    pub segment_end: Option<usize>,
+    pub loop_playback: bool,
 }
 
 impl Default for ReplayController {
@@ -87,6 +169,11 @@ impl Default for ReplayController {
             ),
             camera_mode: ReplayCameraMode::ThirdPersonOrbit,
             orbit_angle_rad: 0.65,
+            free_camera: ReplayFreeCamera::default(),
+            playback_speed: 1.0,
+            segment_start: None,
+            segment_end: None,
+            loop_playback: false,
         }
     }
 }
@@ -96,14 +183,125 @@ impl ReplayController {
         self.cursor = 0;
         self.playing = false;
         self.step_timer.reset();
+        self.playback_speed = 1.0;
+        self.segment_start = None;
+        self.segment_end = None;
+        self.loop_playback = false;
+        self.free_camera = ReplayFreeCamera::default();
+    }
+
+    pub fn effective_range(&self, total_frames: usize) -> (usize, usize) {
+        if total_frames == 0 {
+            return (0, 0);
+        }
+        let last = total_frames - 1;
+        let start = self.segment_start.unwrap_or(0).min(last);
+        let end = self.segment_end.unwrap_or(last).min(last).max(start);
+        (start, end)
+    }
+
+    pub fn has_custom_segment(&self) -> bool {
+        self.segment_start.is_some() || self.segment_end.is_some()
+    }
+
+    pub fn set_segment_start(&mut self, total_frames: usize) {
+        if total_frames == 0 {
+            return;
+        }
+        let cur = self.cursor.min(total_frames - 1);
+        self.segment_start = Some(cur);
+        if let Some(end) = self.segment_end {
+            if end < cur {
+                self.segment_end = Some(cur);
+            }
+        }
+        self.loop_playback = true;
+    }
+
+    pub fn set_segment_end(&mut self, total_frames: usize) {
+        if total_frames == 0 {
+            return;
+        }
+        let cur = self.cursor.min(total_frames - 1);
+        self.segment_end = Some(cur);
+        if let Some(start) = self.segment_start {
+            if start > cur {
+                self.segment_start = Some(cur);
+            }
+        }
+        self.loop_playback = true;
+    }
+
+    pub fn clear_segment(&mut self) {
+        self.segment_start = None;
+        self.segment_end = None;
+        self.loop_playback = false;
+    }
+
+    pub fn toggle_loop(&mut self) {
+        self.loop_playback = !self.loop_playback;
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.playback_speed = speed.clamp(REPLAY_SPEED_PRESETS[0], REPLAY_SPEED_PRESETS[REPLAY_SPEED_PRESETS.len() - 1]);
+    }
+
+    pub fn decrease_speed(&mut self) {
+        if let Some(&prev) = REPLAY_SPEED_PRESETS
+            .iter()
+            .rev()
+            .find(|&&s| s < self.playback_speed - 1e-4)
+        {
+            self.playback_speed = prev;
+        } else {
+            self.playback_speed = REPLAY_SPEED_PRESETS[0];
+        }
+    }
+
+    pub fn increase_speed(&mut self) {
+        if let Some(&next) = REPLAY_SPEED_PRESETS
+            .iter()
+            .find(|&&s| s > self.playback_speed + 1e-4)
+        {
+            self.playback_speed = next;
+        } else {
+            self.playback_speed = REPLAY_SPEED_PRESETS[REPLAY_SPEED_PRESETS.len() - 1];
+        }
+    }
+
+    pub fn cycle_speed(&mut self) {
+        if let Some(&next) = REPLAY_SPEED_PRESETS
+            .iter()
+            .find(|&&s| s > self.playback_speed + 1e-4)
+        {
+            self.playback_speed = next;
+        } else {
+            self.playback_speed = REPLAY_SPEED_PRESETS[0];
+        }
     }
 
     pub fn clamp_to_len(&mut self, total_frames: usize) {
         if total_frames == 0 {
             self.cursor = 0;
             self.playing = false;
-        } else if self.cursor >= total_frames {
-            self.cursor = total_frames - 1;
+            self.segment_start = None;
+            self.segment_end = None;
+        } else {
+            let last = total_frames - 1;
+            if self.cursor > last {
+                self.cursor = last;
+            }
+            if let Some(ref mut start) = self.segment_start {
+                *start = (*start).min(last);
+            }
+            if let Some(ref mut end) = self.segment_end {
+                *end = (*end).min(last);
+            }
+            if let (Some(start), Some(end)) = (self.segment_start, self.segment_end) {
+                if end < start {
+                    self.segment_end = Some(start);
+                }
+            }
         }
     }
 
@@ -125,9 +323,10 @@ impl ReplayController {
             self.playing = false;
             return;
         }
-        if !self.playing && self.cursor + 1 >= total_frames {
-            // Restart from frame 0 when pressing Space at the end of replay.
-            self.cursor = 0;
+        let (start, end) = self.effective_range(total_frames);
+        if !self.playing && (self.cursor < start || self.cursor >= end) {
+            // Restart from effective range start when pressing Space at/outside the end.
+            self.cursor = start;
         }
         self.playing = !self.playing;
         self.step_timer.reset();
@@ -140,15 +339,35 @@ impl ReplayController {
             return;
         }
         if self.playing {
-            self.step_timer.tick(delta);
+            let (start, end) = self.effective_range(total_frames);
+            if self.cursor < start || self.cursor > end {
+                self.cursor = start;
+            }
+            let scaled = delta.mul_f32(self.playback_speed.clamp(0.05, 4.0));
+            self.step_timer.tick(scaled);
             let steps = self.step_timer.times_finished_this_tick() as usize;
             if steps > 0 {
-                let next = self.cursor + steps;
-                if next >= total_frames - 1 {
-                    self.cursor = total_frames - 1;
-                    self.playing = false;
+                if start == end {
+                    self.cursor = start;
+                    if !self.loop_playback {
+                        self.playing = false;
+                    }
                 } else {
-                    self.cursor = next;
+                    let next = self.cursor + steps;
+                    if next > end {
+                        if self.loop_playback {
+                            let span = end - start + 1;
+                            self.cursor = start + ((next - start) % span);
+                        } else {
+                            self.cursor = end;
+                            self.playing = false;
+                        }
+                    } else if next == end && !self.loop_playback {
+                        self.cursor = end;
+                        self.playing = false;
+                    } else {
+                        self.cursor = next;
+                    }
                 }
             }
         }
@@ -414,7 +633,11 @@ impl ClientState {
             return 0.0;
         }
         let total = self.world.replay.frames().len();
-        if total == 0 || self.replay.cursor + 1 >= total {
+        if total == 0 {
+            return 0.0;
+        }
+        let (_start, end) = self.replay.effective_range(total);
+        if self.replay.cursor >= end {
             0.0
         } else {
             self.replay.step_timer.fraction().clamp(0.0, 1.0)
@@ -524,7 +747,7 @@ impl ClientState {
             PlayerState::Engaging(EngagingState::Defense(DefenseState::ParrySlip {
                 remaining_ticks,
                 ..
-            })) => (*remaining_ticks, 4),
+            })) => (*remaining_ticks, 7),
             PlayerState::Recovery { remaining_ticks } => {
                 (*remaining_ticks, (*remaining_ticks).max(5))
             }
@@ -557,6 +780,10 @@ impl ClientState {
             EnemyState::Stagger {
                 remaining_ticks, ..
             } => (*remaining_ticks, (*remaining_ticks).max(16)),
+            EnemyState::Knockdown { remaining_ticks } => (
+                *remaining_ticks,
+                (*remaining_ticks).max(game_core::combat::KNOCKDOWN_DURATION_TICKS),
+            ),
             _ => return None,
         };
         let total_f = (total.max(1)) as f32;
@@ -784,6 +1011,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         (UiLocale::Ko, PlayerCommand::Approach { target_id }) => {
             format!("거리 좁히기 (접근): 적 #{target_id}")
         }
+        (UiLocale::Ko, PlayerCommand::CloseIn { target_id }) => {
+            format!("밀착 진입 (팔꿈치·잡기 거리) -> 적 #{target_id}")
+        }
         (UiLocale::Ko, PlayerCommand::Strike { target_id, zone }) => {
             format!("타격 [{}] -> 적 #{target_id}", format_zone(*zone, locale))
         }
@@ -825,6 +1055,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         }
         (UiLocale::En, PlayerCommand::Approach { target_id }) => {
             format!("Approach: Enemy #{target_id}")
+        }
+        (UiLocale::En, PlayerCommand::CloseIn { target_id }) => {
+            format!("Close In (Elbow/Grapple) -> Enemy #{target_id}")
         }
         (UiLocale::En, PlayerCommand::Strike { target_id, zone }) => {
             format!("Strike [{}] -> Enemy #{target_id}", format_zone(*zone, locale))
@@ -882,6 +1115,7 @@ pub fn format_player_state(state: &PlayerState, locale: UiLocale) -> String {
         (UiLocale::Ko, "STAGGER_GROIN_CLUTCH") => "피격 경직-급소! (STAGGER)".to_string(),
         (UiLocale::Ko, "STAGGER_KNOCKBACK") => "피격 밀림! (KNOCKBACK)".to_string(),
         (UiLocale::Ko, "STAGGER_GUARD_FLINCH") => "가드 흔들림! (FLINCH)".to_string(),
+        (UiLocale::Ko, "KNOCKDOWN") => "다운/쓰러짐! (KNOCKDOWN)".to_string(),
         (_, other) => other.to_string(),
     }
 }
@@ -923,6 +1157,9 @@ pub fn format_enemy_state(state: &EnemyState, locale: UiLocale) -> String {
             };
             format!("{tag}({remaining_ticks}t)")
         }
+        (UiLocale::Ko, EnemyState::Knockdown { remaining_ticks }) => {
+            format!("다운!({remaining_ticks}t)")
+        }
         (UiLocale::Ko, EnemyState::Blocked) => "가림(BLOCKED)".to_string(),
         (UiLocale::Ko, EnemyState::Neutralized) => "제압됨(DOWN)".to_string(),
 
@@ -960,6 +1197,9 @@ pub fn format_enemy_state(state: &EnemyState, locale: UiLocale) -> String {
                 game_core::state::HitReactionKind::GuardFlinch => "GUARD-FLINCH",
             };
             format!("{tag}({remaining_ticks}t)")
+        }
+        (UiLocale::En, EnemyState::Knockdown { remaining_ticks }) => {
+            format!("KNOCKDOWN({remaining_ticks}t)")
         }
         (UiLocale::En, EnemyState::Blocked) => "BLOCKED".to_string(),
         (UiLocale::En, EnemyState::Neutralized) => "NEUTRALIZED".to_string(),

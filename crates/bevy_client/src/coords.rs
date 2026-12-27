@@ -125,3 +125,21 @@ pub fn replay_orbit_camera_transform(focus_pos: SimVec2, orbit_angle_rad: f32) -
     );
     Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
 }
+
+/// Builds a user-controlled free 3D replay camera transform from world `position`,
+/// horizontal `yaw_rad`, and vertical `pitch_rad`.
+pub fn replay_free_camera_transform(position: Vec3, yaw_rad: f32, pitch_rad: f32) -> Transform {
+    let clamped_pitch = pitch_rad.clamp(-1.45, 1.45);
+    let rotation = Quat::from_rotation_y(yaw_rad) * Quat::from_rotation_x(clamped_pitch);
+    Transform {
+        translation: position,
+        rotation,
+        scale: Vec3::ONE,
+    }
+}
+
+/// Extracts `(yaw_rad, pitch_rad)` in `YXZ` Euler order from a camera `Transform`.
+pub fn extract_yaw_pitch_from_transform(tf: &Transform) -> (f32, f32) {
+    let (yaw, pitch, _roll) = tf.rotation.to_euler(bevy::math::EulerRot::YXZ);
+    (yaw, pitch.clamp(-1.45, 1.45))
+}

@@ -2,8 +2,8 @@
 
 use crate::fov::{classify_fov, FovVisibility};
 use crate::state::{
-    Enemy, EnemyState, HitReactionKind, ImpactPhysics, Player, PlayerState, StrikeTechnique,
-    StrikeZone, Vec2,
+    Enemy, EnemyState, HitReactionKind, ImpactPhysics, KnockbackSlide, Player, PlayerState,
+    StrikeTechnique, StrikeZone, Vec2,
 };
 
 /// Minimum physical separation (meters) so entities never overlap (3D humanoid shoulder/torso clearance).
@@ -18,6 +18,25 @@ pub const ENEMY_VEL_FRICTION_DAMPING: f32 = 0.60;
 /// Speed threshold (meters/tick) below which damped enemy velocity snaps cleanly to zero.
 pub const ENEMY_VEL_STOP_EPSILON: f32 = 0.01;
 
+/// Reference human body mass (kg) used to normalize knockback velocity and knockdown stability.
+pub const REFERENCE_WEIGHT_KG: f32 = 75.0;
+
+/// Base physical impulse threshold required to knock down a fresh 75kg fighter in neutral stance.
+pub const BASE_KNOCKDOWN_THRESHOLD: f32 = 0.36;
+
+/// Fraction of the normal knockdown threshold needed when a sliding enemy trips against
+/// a wall or another fighter during knockback.
+pub const COLLISION_TRIP_THRESHOLD_FACTOR: f32 = 0.65;
+
+/// Slide speed (meters/tick) below which an overpowered knockback transitions into `Knockdown`.
+pub const KNOCKDOWN_SLIDE_FALL_SPEED_EPSILON: f32 = 0.14;
+
+/// Default duration (ticks) an enemy stays knocked down on the mat before standing back up.
+pub const KNOCKDOWN_DURATION_TICKS: u64 = 24;
+
+/// Stamina spent by an enemy when pushing themselves back up from `Knockdown`.
+pub const KNOCKDOWN_GETUP_STAMINA_COST: u8 = 15;
+
 /// Half-extent (meters) of the playable dojo floor clamping movement and knockback displacement.
 pub const ARENA_HALF_EXTENT_M: f32 = 6.5;
 
@@ -27,14 +46,20 @@ pub const CLOSE_COMBAT_RANGE_M: f32 = 1.0;
 /// Grapple / clinch threshold (meters): within `0.85m`, grappling is available alongside strike/guard.
 pub const GRAPPLE_RANGE_M: f32 = 0.85;
 
-/// Minimum voluntary enemy approach distance (meters) so advancing enemies enter clinch range
-/// without crowding all the way down to the `0.60m` body-collision floor.
-pub const ENEMY_MIN_APPROACH_DISTANCE_M: f32 = 0.82;
+/// Minimum voluntary enemy approach distance (meters): enemies stop advancing once comfortably
+/// inside attackable melee range (`STRIKE_APPROACH_DISTANCE_M = 1.30m`) so neither fighter
+/// crowds past collision clearance.
+pub const ENEMY_MIN_APPROACH_DISTANCE_M: f32 = STRIKE_APPROACH_DISTANCE_M;
 
 /// Target stand-off distance (meters) for `PlayerCommand::Approach`: closes only into comfortable
 /// strike range (`<= 1.4m..1.5m` for High/Mid/Low strikes, PalmHeel, PushKick, and GroinKick)
 /// rather than walking chest-to-chest into `MIN_COMBAT_DISTANCE_M`.
 pub const STRIKE_APPROACH_DISTANCE_M: f32 = 1.30;
+
+/// Target clinch/elbow distance (meters) for `PlayerCommand::CloseIn` against a hit-stunned,
+/// knocked-down, or recovering enemy: brings the player inside both `GRAPPLE_RANGE_M` (`0.85m`)
+/// and `StrikeTechnique::Elbow` (`0.90m`) while staying safely above `MIN_COMBAT_DISTANCE_M` (`0.60m`).
+pub const CLINCH_APPROACH_DISTANCE_M: f32 = 0.78;
 
 /// Maximum melee strike distance in meters.
 pub const MELEE_RANGE_M: f32 = 1.5;
@@ -208,6 +233,7 @@ pub fn strike_success_chance_pct(
     };
 
     let state_bonus = match enemy.state {
+        EnemyState::Knockdown { .. } => 30.0,
         EnemyState::Stagger { .. } => 25.0,
         EnemyState::Telegraph { .. } | EnemyState::Recover { .. } => 15.0,
         EnemyState::Guard { .. } => {
@@ -242,6 +268,7 @@ pub fn grapple_success_chance_pct(
     let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
 
     let state_bonus = match enemy.state {
+        EnemyState::Knockdown { .. } => 30.0,
         EnemyState::Stagger { .. } => 28.0,
         EnemyState::Recover { .. } => 14.0,
         _ => 0.0,
@@ -296,12 +323,59 @@ pub fn compute_impact_physics(
     }
 }
 
+/// Computes the impulse threshold required to knock `enemy` off their feet based on
+/// body weight, remaining HP ratio, remaining stamina ratio, and pre-hit stance stability.
+pub fn compute_knockdown_threshold(enemy: &Enemy, pre_hit_state: &EnemyState) -> f32 {
+    let weight_factor = (f32::from(enemy.stats.weight_kg.max(40)) / REFERENCE_WEIGHT_KG)
+        .clamp(0.60, 1.60);
+    let hp_ratio = (enemy.hp.max(0) as f32 / enemy.max_hp.max(1) as f32).clamp(0.0, 1.0);
+    let hp_factor = 0.45 + 0.55 * hp_ratio;
+    let stamina_ratio = enemy.stats.stamina_ratio().clamp(0.0, 1.0);
+    let stamina_factor = 0.70 + 0.30 * stamina_ratio;
+    let stance_factor = match pre_hit_state {
+        EnemyState::Stagger { .. } => 0.65,
+        EnemyState::Advance { .. }
+        | EnemyState::Telegraph { .. }
+        | EnemyState::Strike { .. }
+        | EnemyState::Grapple { .. } => 0.72,
+        EnemyState::Recover { .. } => 0.85,
+        EnemyState::Guard { .. } => 1.20,
+        EnemyState::Stalk | EnemyState::Blocked => 1.00,
+        EnemyState::Knockdown { .. } | EnemyState::Neutralized => 0.50,
+    };
+    BASE_KNOCKDOWN_THRESHOLD * weight_factor * hp_factor * stamina_factor * stance_factor
+}
+
 fn apply_enemy_impact(enemy: &mut Enemy, impact: ImpactPhysics) {
     enemy.last_impact = Some(impact);
     if enemy.is_active() {
-        enemy.vel += impact.dir_world * impact.impulse;
+        let mass_factor = (REFERENCE_WEIGHT_KG / f32::from(enemy.stats.weight_kg.max(40)))
+            .clamp(0.65, 1.45);
+        enemy.vel += impact.dir_world * (impact.impulse * mass_factor);
     } else {
         enemy.vel = Vec2::ZERO;
+    }
+}
+
+fn register_push_kick_slide(
+    enemy: &mut Enemy,
+    impact: ImpactPhysics,
+    pre_hit_state: &EnemyState,
+    knockback_m: f32,
+    hit_reaction: HitReactionKind,
+) {
+    if enemy.is_active()
+        && knockback_m > 0.0
+        && hit_reaction == HitReactionKind::Knockback
+        && !matches!(enemy.state, EnemyState::Knockdown { .. })
+    {
+        let threshold = compute_knockdown_threshold(enemy, pre_hit_state);
+        enemy.knockback_slide = Some(KnockbackSlide {
+            impulse: impact.impulse,
+            threshold,
+            slide_ticks: 0,
+            collided_on_impact: false,
+        });
     }
 }
 
@@ -331,12 +405,17 @@ pub fn resolve_player_strike(
     zone: StrikeZone,
     after_feint: bool,
 ) -> StrikeResolution {
-    let spec = zone.spec();
+    let close_uppercut = player.pos.distance(enemy.pos) <= StrikeTechnique::Elbow.range_m();
+    let mut spec = zone.spec();
+    if close_uppercut {
+        // Close-range Elbow-distance combination automatically appends a finishing Right Uppercut.
+        spec.damage += 6;
+    }
     let (hit_reaction, base_impulse, height_factor, intrinsic_torque) = match zone {
-        // 3-hit Krav Maga combination finishes with a left hook imparting signed lateral torque
-        StrikeZone::High => (HitReactionKind::SnapBack, 0.18, 1.0, -0.45),
-        StrikeZone::Mid => (HitReactionKind::DoubleOver, 0.16, 0.0, -0.38),
-        StrikeZone::Low => (HitReactionKind::GroinClutch, 0.14, -1.0, -0.25),
+        // 3-hit Krav Maga combination (or 4-hit + Uppercut at Elbow range)
+        StrikeZone::High => (HitReactionKind::SnapBack, if close_uppercut { 0.22 } else { 0.18 }, 1.0, -0.45),
+        StrikeZone::Mid => (HitReactionKind::DoubleOver, if close_uppercut { 0.20 } else { 0.16 }, 0.0, -0.38),
+        StrikeZone::Low => (HitReactionKind::GroinClutch, if close_uppercut { 0.18 } else { 0.14 }, -1.0, -0.25),
     };
     resolve_strike_with_spec(
         player,
@@ -404,8 +483,12 @@ fn resolve_strike_with_spec(
         return StrikeResolution::OutOfRange;
     }
 
+    let pre_hit_state = enemy.state.clone();
+
     match enemy.state {
-        EnemyState::Recover { .. } | EnemyState::Stagger { .. } => {
+        EnemyState::Recover { .. }
+        | EnemyState::Stagger { .. }
+        | EnemyState::Knockdown { .. } => {
             let mult = if after_feint { 1.25 } else { 1.0 };
             let impact = compute_impact_physics(
                 player,
@@ -418,6 +501,7 @@ fn resolve_strike_with_spec(
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
+            register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -436,6 +520,7 @@ fn resolve_strike_with_spec(
             apply_damage_and_stagger(enemy, spec.damage, counter_stagger, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
+            register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::CounterHit {
                 damage: spec.damage,
                 stagger_ticks: counter_stagger,
@@ -457,6 +542,7 @@ fn resolve_strike_with_spec(
                 apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
                 apply_knockback(player.pos, enemy, knockback_m);
                 apply_enemy_impact(enemy, impact);
+                register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
                 StrikeResolution::Hit {
                     damage: spec.damage,
                     stagger_ticks: spec.stagger_ticks,
@@ -497,6 +583,7 @@ fn resolve_strike_with_spec(
             apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
+            register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::Hit {
                 damage: spec.damage,
                 stagger_ticks: spec.stagger_ticks,
@@ -544,7 +631,12 @@ fn apply_damage_and_stagger(
     enemy.hp -= damage;
     if enemy.hp <= 0 {
         enemy.hp = 0;
+        enemy.knockback_slide = None;
         enemy.state = EnemyState::Neutralized;
+    } else if let EnemyState::Knockdown { remaining_ticks } = enemy.state {
+        enemy.state = EnemyState::Knockdown {
+            remaining_ticks: remaining_ticks.max(stagger_ticks.min(KNOCKDOWN_DURATION_TICKS)),
+        };
     } else {
         let existing = enemy.stagger_remaining();
         enemy.state = EnemyState::Stagger {
@@ -749,9 +841,10 @@ pub fn can_escape(player: &Player, enemies: &[Enemy]) -> bool {
 
     active.iter().all(|enemy| {
         let staggered_long = enemy.stagger_remaining() >= ESCAPE_TICKS;
+        let knocked_down = matches!(enemy.state, EnemyState::Knockdown { .. });
         let blocked = matches!(enemy.state, EnemyState::Blocked);
         let far_enough = player.pos.distance(enemy.pos) >= ESCAPE_DISTANCE_M;
-        staggered_long || blocked || far_enough
+        staggered_long || knocked_down || blocked || far_enough
     })
 }
 

@@ -145,6 +145,9 @@ fn all_ten_enemy_states_have_distinct_colors_and_coherent_3d_poses() {
             remaining_ticks: 12,
             reaction: HitReactionKind::SnapBack,
         },
+        EnemyState::Knockdown {
+            remaining_ticks: 24,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -704,6 +707,8 @@ fn combat_transition_sequences() -> Vec<(&'static str, &'static str, bool)> {
         ("STALK", "STAGGER_DOUBLE_OVER", true),
         ("STALK", "STAGGER_GROIN_CLUTCH", true),
         ("STALK", "STAGGER_KNOCKBACK", true),
+        ("STAGGER_KNOCKBACK", "KNOCKDOWN", false),
+        ("KNOCKDOWN", "RECOVER", false),
         ("GUARD", "STAGGER_GUARD_FLINCH", true),
         ("STAGGER", "NEUTRALIZED", false),
         // Advance -> Grapple -> Recover
@@ -726,6 +731,9 @@ fn all_poses_and_combat_transitions_pass_biomechanical_rom_limits() {
             remaining_ticks: 12,
             reaction: HitReactionKind::SnapBack,
         },
+        EnemyState::Knockdown {
+            remaining_ticks: 24,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -733,7 +741,10 @@ fn all_poses_and_combat_transitions_pass_biomechanical_rom_limits() {
     for state in &all_states {
         let label = enemy_state_label(state);
         let pose = pose_and_style_for_enemy_state(state).pose;
-        let is_downed = matches!(state, EnemyState::Neutralized);
+        let is_downed = matches!(
+            state,
+            EnemyState::Knockdown { .. } | EnemyState::Neutralized
+        );
         validate_pose_biomechanics(label, &pose, is_downed)
             .unwrap_or_else(|e| panic!("ROM check failed: {e}"));
     }
@@ -838,6 +849,9 @@ fn headless_rig_global_transform_validates_grounding_clipping_and_silhouette() {
             remaining_ticks: 12,
             reaction: HitReactionKind::SnapBack,
         },
+        EnemyState::Knockdown {
+            remaining_ticks: 24,
+        },
         EnemyState::Blocked,
         EnemyState::Neutralized,
     ];
@@ -848,7 +862,10 @@ fn headless_rig_global_transform_validates_grounding_clipping_and_silhouette() {
 
     for state in &all_states {
         let label = enemy_state_label(state);
-        let is_downed = matches!(state, EnemyState::Neutralized);
+        let is_downed = matches!(
+            state,
+            EnemyState::Knockdown { .. } | EnemyState::Neutralized
+        );
         {
             app.world_mut().resource_mut::<TestPoseOverride>().0 = None;
             let mut client = app.world_mut().resource_mut::<ClientState>();
@@ -1915,7 +1932,7 @@ fn replay_buffer_preserves_distinct_player_combat_pose_labels_without_dropping_t
             f.player_state_label, "ENGAGING",
             "ReplayFrame must record concrete HFSM label instead of generic ENGAGING"
         );
-        if f.player_pose_label == "STRIKE_LOW" {
+        if f.player_pose_label == "STRIKE_LOW" || f.player_pose_label == "STRIKE_LOW_CLOSE" {
             saw_low_strike = true;
             assert_eq!(f.player_state_label, "STRIKE");
             assert_eq!(f.player_target_id, Some(1));
@@ -2344,4 +2361,278 @@ fn manual_pause_select_target_banners_and_empty_commands_are_safe() {
     client.selected_idx = 99;
     assert!(client.world.available_commands().is_empty());
     client.execute_selected_command();
+}
+
+#[test]
+fn replay_segment_range_looping_and_slow_motion_speed_control() {
+    use crate::state::{ReplayController, REPLAY_SPEED_PRESETS};
+
+    let total_frames = 20usize;
+    let mut ctrl = ReplayController::default();
+    assert!((ctrl.playback_speed - 1.0).abs() < 1e-5);
+    assert_eq!(ctrl.effective_range(total_frames), (0, 19));
+    assert!(!ctrl.has_custom_segment());
+    assert!(!ctrl.loop_playback);
+
+    // Slow down through presets down to minimum (0.1x)
+    ctrl.decrease_speed();
+    assert!((ctrl.playback_speed - 0.75).abs() < 1e-5);
+    ctrl.decrease_speed();
+    assert!((ctrl.playback_speed - 0.5).abs() < 1e-5);
+    ctrl.decrease_speed();
+    assert!((ctrl.playback_speed - 0.25).abs() < 1e-5);
+    ctrl.decrease_speed();
+    assert!((ctrl.playback_speed - REPLAY_SPEED_PRESETS[0]).abs() < 1e-5);
+    ctrl.decrease_speed();
+    assert!((ctrl.playback_speed - REPLAY_SPEED_PRESETS[0]).abs() < 1e-5);
+
+    // Speed up to 0.25x and verify slow-motion timer takes 4x longer per tick (400ms/tick)
+    ctrl.increase_speed();
+    assert!((ctrl.playback_speed - 0.25).abs() < 1e-5);
+    ctrl.playing = true;
+    ctrl.cursor = 0;
+    ctrl.advance_by_delta(Duration::from_millis(250), total_frames);
+    assert_eq!(
+        ctrl.cursor, 0,
+        "250ms at 0.25x (=62.5ms scaled) must not advance a 100ms tick yet"
+    );
+    ctrl.advance_by_delta(Duration::from_millis(200), total_frames);
+    assert_eq!(
+        ctrl.cursor, 1,
+        "450ms total at 0.25x (=112.5ms scaled) must advance exactly 1 tick"
+    );
+
+    // Set A-B segment [5..=8] and verify automatic looping inside range
+    ctrl.set_speed(1.0);
+    ctrl.playing = false;
+    ctrl.cursor = 5;
+    ctrl.set_segment_start(total_frames);
+    ctrl.cursor = 8;
+    ctrl.set_segment_end(total_frames);
+    assert!(ctrl.has_custom_segment());
+    assert!(ctrl.loop_playback);
+    assert_eq!(ctrl.effective_range(total_frames), (5, 8));
+
+    // Pressing Space at/outside end jumps to segment start and plays
+    ctrl.toggle_autoplay(total_frames);
+    assert!(ctrl.playing);
+    assert_eq!(ctrl.cursor, 5);
+
+    // Advance 3 ticks (5 -> 8): stays playing at 8 because loop_playback is true
+    ctrl.advance_by_delta(Duration::from_millis(310), total_frames);
+    assert_eq!(ctrl.cursor, 8);
+    assert!(ctrl.playing);
+
+    // Advance 1 more tick (8 -> wraps to 5)
+    ctrl.advance_by_delta(Duration::from_millis(100), total_frames);
+    assert_eq!(ctrl.cursor, 5);
+    assert!(ctrl.playing);
+
+    // Clearing segment restores full range and disables loop
+    ctrl.clear_segment();
+    assert!(!ctrl.has_custom_segment());
+    assert!(!ctrl.loop_playback);
+    assert_eq!(ctrl.effective_range(total_frames), (0, 19));
+}
+
+#[test]
+fn replay_free_camera_mode_allows_arbitrary_user_position_and_orientation() {
+    use crate::coords::replay_free_camera_transform;
+
+    // Verify 3-way camera mode cycling: Orbit -> TopDown -> Free -> Orbit
+    assert_eq!(
+        ReplayCameraMode::ThirdPersonOrbit.toggle(),
+        ReplayCameraMode::TopDown
+    );
+    assert_eq!(ReplayCameraMode::TopDown.toggle(), ReplayCameraMode::Free);
+    assert_eq!(
+        ReplayCameraMode::Free.toggle(),
+        ReplayCameraMode::ThirdPersonOrbit
+    );
+
+    let mut world = SimulationWorld::preset_scenario(1);
+    world.outcome = GameOutcome::VictoryEscape;
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        TransformPlugin,
+        HierarchyPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<StandardMaterial>()
+    .insert_resource(ClientState::from_world(world))
+    .add_plugins(CoreScenePlugin);
+    app.update();
+
+    let custom_pos = Vec3::new(-3.25, 2.40, 4.10);
+    let custom_yaw = 1.15_f32;
+    let custom_pitch = -0.32_f32;
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.replay.camera_mode = ReplayCameraMode::Free;
+        client.replay.free_camera.position = custom_pos;
+        client.replay.free_camera.yaw_rad = custom_yaw;
+        client.replay.free_camera.pitch_rad = custom_pitch;
+        client.replay.free_camera.initialized = true;
+        // Move locally and rotate slightly, then verify floor clamping
+        client.replay.free_camera.move_local(0.5, -0.25, 0.2);
+        client.replay.free_camera.rotate(0.1, -0.05);
+    }
+    app.update();
+
+    let (expected_tf, actual_tf) = {
+        let client = app.world().resource::<ClientState>();
+        let fc = client.replay.free_camera;
+        let expected = replay_free_camera_transform(fc.position, fc.yaw_rad, fc.pitch_rad);
+        let actual = *app
+            .world_mut()
+            .query_filtered::<&Transform, With<MainSceneCamera>>()
+            .single(app.world());
+        (expected, actual)
+    };
+    assert!(
+        (actual_tf.translation - expected_tf.translation).length() < 1e-4,
+        "MainSceneCamera translation must match ReplayFreeCamera position: actual={:?} expected={:?}",
+        actual_tf.translation,
+        expected_tf.translation
+    );
+    let dot_err = (1.0 - actual_tf.rotation.dot(expected_tf.rotation).abs()).abs();
+    let rot_err = actual_tf.rotation.angle_between(expected_tf.rotation);
+    assert!(
+        dot_err < 1e-5 && rot_err < 2e-3,
+        "MainSceneCamera rotation must match ReplayFreeCamera yaw/pitch: actual={:?} expected={:?} dot_err={dot_err} err={rot_err}",
+        actual_tf.rotation,
+        expected_tf.rotation
+    );
+
+    // Verify floor height clamping (cannot sink below y = 0.25m)
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.replay.free_camera.move_local(0.0, 0.0, -100.0);
+        assert!(
+            client.replay.free_camera.position.y >= 0.25 - 1e-5,
+            "Free camera must clamp above floor, got y={}",
+            client.replay.free_camera.position.y
+        );
+    }
+}
+
+#[test]
+fn playtest_groin_kick_low_strike_crouch_and_close_uppercut_combo_pass_biomechanics_and_fk() {
+    use crate::model::{
+        player_pose_for_state_label, pose_for_action_phase, validate_pose_biomechanics,
+    };
+
+    // 1. Groin Kick aims squarely at opponent's groin (high hip flexion, straight snapping leg, centered)
+    let groin = pose_and_style_for_state_label("STRIKE_GROIN_KICK").pose;
+    assert!(
+        groin.right_hip_euler[0] >= 1.25,
+        "GroinKick right hip flexion must drive upward to groin height, got {:.2}",
+        groin.right_hip_euler[0]
+    );
+    assert!(
+        groin.right_knee_pitch_rad >= -0.20,
+        "GroinKick knee must extend cleanly at impact, got {:.2}",
+        groin.right_knee_pitch_rad
+    );
+    assert!(
+        groin.right_hip_euler[1].abs() <= 0.05 && groin.right_hip_euler[2].abs() <= 0.05,
+        "GroinKick must stay aligned on centerline toward groin"
+    );
+
+    // 2. Low Strike uses a deep knee-bent lowered crouch stance
+    let low = player_pose_for_state_label("STRIKE_LOW");
+    assert!(
+        low.hip_offset_y <= -0.16,
+        "STRIKE_LOW must lower hips into crouch, got hip_offset_y={:.2}",
+        low.hip_offset_y
+    );
+    assert!(
+        low.left_knee_pitch_rad <= -1.25 && low.right_knee_pitch_rad <= -1.10,
+        "STRIKE_LOW must bend both knees deeply, got L={:.2}, R={:.2}",
+        low.left_knee_pitch_rad,
+        low.right_knee_pitch_rad
+    );
+
+    // 3. Close-range strike combos automatically include Right Uppercut finisher and pass ROM + FK
+    let uppercut = player_pose_for_state_label("STRIKE_UPPERCUT");
+    validate_pose_biomechanics("STRIKE_UPPERCUT", &uppercut, false)
+        .expect("STRIKE_UPPERCUT must pass ROM biomechanics");
+    assert!(
+        uppercut.right_arm_euler[0] >= 2.0 && uppercut.right_elbow_pitch_rad >= 1.2,
+        "Uppercut must drive bent right arm upward toward chin"
+    );
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        TransformPlugin,
+        HierarchyPlugin,
+    ))
+    .init_asset::<Mesh>()
+    .init_asset::<StandardMaterial>()
+    .insert_resource(ClientState::from_world(SimulationWorld::preset_scenario(1)))
+    .init_resource::<TestPoseOverride>()
+    .add_plugins(CoreScenePlugin)
+    .add_systems(
+        Update,
+        apply_test_pose_override.after(crate::ClientSystemSet::SyncScene),
+    );
+
+    for label in [
+        "STRIKE_GROIN_KICK",
+        "STRIKE_LOW",
+        "STRIKE_UPPERCUT",
+        "STRIKE_CLOSE",
+        "STRIKE_MID_CLOSE",
+        "STRIKE_LOW_CLOSE",
+    ] {
+        let base = player_pose_for_state_label(label);
+        for &phase_t in &[0.0_f32, 0.25, 0.50, 0.78, 0.90, 1.0] {
+            let p = pose_for_action_phase(label, base, phase_t);
+            validate_pose_biomechanics(label, &p, false)
+                .unwrap_or_else(|e| panic!("ROM failed for {label}@{phase_t:.2}: {e}"));
+            app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(p);
+            app.update();
+            let w = app.world_mut();
+            let torso_gtf = *w
+                .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+                .single(w);
+            let head_gtf = *w
+                .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+                .single(w);
+            let mut left_elbow = None;
+            let mut right_elbow = None;
+            for (elbow, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+                if elbow.is_left {
+                    left_elbow = Some(*gtf);
+                } else {
+                    right_elbow = Some(*gtf);
+                }
+            }
+            let mut left_knee = None;
+            let mut right_knee = None;
+            for (knee, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+                if knee.is_left {
+                    left_knee = Some(*gtf);
+                } else {
+                    right_knee = Some(*gtf);
+                }
+            }
+            validate_rig_global_transforms(
+                label,
+                &torso_gtf,
+                &head_gtf,
+                &left_elbow.expect("left elbow"),
+                &right_elbow.expect("right elbow"),
+                &left_knee.expect("left knee"),
+                &right_knee.expect("right knee"),
+                true,
+            )
+            .unwrap_or_else(|e| panic!("FK failed for {label}@{phase_t:.2}: {e}"));
+        }
+    }
 }

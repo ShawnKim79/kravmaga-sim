@@ -296,6 +296,11 @@ impl SimulationWorld {
                 );
             }
             let knockback_m = pos_before.distance(self.enemies[idx].pos);
+            if raw_knockback_m > 0.0 && knockback_m + 1e-3 < raw_knockback_m {
+                if let Some(slide) = self.enemies[idx].knockback_slide.as_mut() {
+                    slide.collided_on_impact = true;
+                }
+            }
             let mut recoil_m = 0.0;
             if matches!(
                 res,
