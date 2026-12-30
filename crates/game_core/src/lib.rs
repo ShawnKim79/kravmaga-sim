@@ -312,6 +312,7 @@ impl SimulationWorld {
                         StrikeTechnique::Elbow => 0.65,
                         StrikeTechnique::PalmHeel => 0.55,
                         StrikeTechnique::GroinKick => 0.35,
+                        StrikeTechnique::HammerFist => 0.15,
                     };
                     let obstacles: Vec<Vec2> = self.enemies.iter().map(|e| e.pos).collect();
                     recoil_m = combat::apply_player_recoil(

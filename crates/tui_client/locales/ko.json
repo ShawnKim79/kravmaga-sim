@@ -31,6 +31,7 @@
   "tech_push_kick": "밀어차기 (Push Kick)",
   "tech_groin_kick": "급소차기 (Groin Kick)",
   "tech_elbow": "팔꿈치 (Elbow)",
+  "tech_hammer_fist": "해머펀치·뒤통수 (Hammer Fist)",
   "cmd_continue": "현재 행동 계속 진행",
   "cmd_wait": "대기 ({ticks}틱)",
   "cmd_turn_head": "시선 회전 ({dir})",

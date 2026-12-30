@@ -21,14 +21,15 @@ use crate::coords::{
 };
 use crate::model::{
     apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
-    collapse_pose_for_progress, getup_pose_for_progress, player_pose_for_state_label,
+    collapse_pose_for_progress, enemy_hand_shape_for_state_label, enemy_pose_for_action_phase,
+    getup_pose_for_progress, player_hand_shape_for_state_label, player_pose_for_state_label,
     player_state_color_from_label, pose_and_style_for_enemy_state,
     pose_and_style_for_state_label, pose_for_action_phase, spawn_enemy_humanoid,
-    spawn_player_humanoid, EnemyAnkleJoint, EnemyArmJoint, EnemyElbowJoint, EnemyHeadJoint,
-    EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint,
-    EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerAnkleJoint, PlayerArmJoint,
-    PlayerElbowJoint, PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint, PlayerPosePivot,
-    PlayerTorsoJoint, PlayerVisualRoot,
+    spawn_player_humanoid, EnemyAnkleJoint, EnemyArmJoint, EnemyElbowJoint, EnemyHandVisual,
+    EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight,
+    EnemyTorsoJoint, EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerAnkleJoint,
+    PlayerArmJoint, PlayerElbowJoint, PlayerHandVisual, PlayerHeadJoint, PlayerHipJoint,
+    PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
 
@@ -284,6 +285,17 @@ fn lerp_angle_deg(a_deg: f32, b_deg: f32, t: f32) -> f32 {
     a_deg + delta * t
 }
 
+/// Framerate-independent exponential smoothing factor (`1 - e^(-rate * dt)`) so 60Hz Windows
+/// and 120Hz MacBook ProMotion produce identical, stutter-free motion curves.
+#[inline]
+fn exp_smoothing_alpha(rate: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        1.0
+    } else {
+        (1.0 - (-rate * dt.min(0.1)).exp()).clamp(0.0, 1.0)
+    }
+}
+
 /// Computes the 3D player humanoid facing angle in degrees so active strikes, grapples, blocks,
 /// and close-range duels aim directly at the engaged opponent instead of punching empty air
 /// when `look_angle_deg` is slightly offset from the target bearing.
@@ -428,7 +440,30 @@ pub fn sync_3d_world_visuals(
             ),
         >,
     )>,
-    mut target_highlights: Query<(&EnemyTargetHighlight, &mut Visibility), Without<PlayerVisualRoot>>,
+    mut target_highlights: Query<
+        (&EnemyTargetHighlight, &mut Visibility),
+        (
+            Without<PlayerVisualRoot>,
+            Without<PlayerHandVisual>,
+            Without<EnemyHandVisual>,
+        ),
+    >,
+    mut player_hands: Query<
+        (&PlayerHandVisual, &mut Visibility),
+        (
+            Without<PlayerVisualRoot>,
+            Without<EnemyTargetHighlight>,
+            Without<EnemyHandVisual>,
+        ),
+    >,
+    mut enemy_hands: Query<
+        (&EnemyHandVisual, &mut Visibility),
+        (
+            Without<PlayerVisualRoot>,
+            Without<EnemyTargetHighlight>,
+            Without<PlayerHandVisual>,
+        ),
+    >,
 ) {
     client.sync_mode_transition();
 
@@ -449,7 +484,7 @@ pub fn sync_3d_world_visuals(
     let blend = if snap || dt <= 0.0 {
         1.0
     } else {
-        (dt * 14.0).clamp(0.05, 1.0)
+        exp_smoothing_alpha(16.0, dt)
     };
     let elapsed_s = time.elapsed_secs();
     let time_flowing = dt >= (1.0 / 240.0)
@@ -563,27 +598,58 @@ pub fn sync_3d_world_visuals(
         } else {
             client.live_player_action_phase()
         };
+        // Continuous sub-tick spatial interpolation during live RTS playback so 7.1Hz sim ticks
+        // render smoothly at 60/120/144Hz without stop-and-go sawtooth stutter.
+        let frames = client.world.replay.frames();
+        let prev_live_frame = if !snap && !client.rts_paused && frames.len() >= 2 {
+            Some(&frames[frames.len() - 2])
+        } else {
+            None
+        };
+        let live_sub_alpha = if prev_live_frame.is_some() {
+            (client.rts_tick_accum_s / crate::state::RTS_TICK_INTERVAL_S).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let interp_player_pos = match prev_live_frame {
+            Some(pf) => lerp_sim_vec2(pf.player_pos, client.world.player.pos, live_sub_alpha),
+            None => client.world.player.pos,
+        };
+        let interp_look_deg = match prev_live_frame {
+            Some(pf) => lerp_angle_deg(
+                pf.look_angle_deg,
+                client.world.player.look_angle_deg,
+                live_sub_alpha,
+            ),
+            None => client.world.player.look_angle_deg,
+        };
         let targets = client
             .world
             .enemies
             .iter()
-            .map(|e| ActiveEnemyTarget {
-                id: e.id,
-                pos: e.pos,
-                spec: pose_and_style_for_enemy_state(&e.state),
-                action_phase: if snap {
-                    None
-                } else {
-                    client.live_enemy_action_phase(&e.state)
-                },
-                last_impact: e.last_impact,
-                is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
-                template: Some(e.clone()),
+            .map(|e| {
+                let interp_e_pos = prev_live_frame
+                    .and_then(|pf| pf.enemies.iter().find(|pe| pe.id == e.id))
+                    .map(|pe| lerp_sim_vec2(pe.pos, e.pos, live_sub_alpha))
+                    .unwrap_or(e.pos);
+                ActiveEnemyTarget {
+                    id: e.id,
+                    pos: interp_e_pos,
+                    spec: pose_and_style_for_enemy_state(&e.state),
+                    action_phase: if snap {
+                        None
+                    } else {
+                        client.live_enemy_action_phase(&e.state)
+                    },
+                    last_impact: e.last_impact,
+                    is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
+                    template: Some(e.clone()),
+                }
             })
             .collect();
         (
-            client.world.player.pos,
-            client.world.player.look_angle_deg,
+            interp_player_pos,
+            interp_look_deg,
             game_core::replay::player_visual_pose_label(&client.world.player.state).to_string(),
             p_phase,
             client.world.player.target_id,
@@ -623,9 +689,9 @@ pub fn sync_3d_world_visuals(
         || player_pose_code == "GRAPPLE"
         || player_pose_code == "FEINT"
     {
-        (dt * 22.0).clamp(0.16, 1.0)
+        exp_smoothing_alpha(26.0, dt)
     } else {
-        (dt * 14.0).clamp(0.08, 1.0)
+        exp_smoothing_alpha(16.0, dt)
     };
     let mut active_player_pose = None;
     for (mut p_root, mut p_tf, mut p_vis) in &mut player_q {
@@ -642,7 +708,9 @@ pub fn sync_3d_world_visuals(
             active_player_pose = Some(base_player_pose);
         } else {
             p_tf.translation = p_tf.translation.lerp(player_ground_3d, blend);
-            p_tf.rotation = p_tf.rotation.slerp(desired_player_rot, (dt * 16.0).clamp(0.08, 1.0));
+            p_tf.rotation = p_tf
+                .rotation
+                .slerp(desired_player_rot, exp_smoothing_alpha(18.0, dt));
             p_root.gait.update(p_tf.translation, p_tf.rotation, dt, true);
             p_root.current_pose = p_root.current_pose.lerp(phased_player_pose, player_pose_blend);
             let with_gait = apply_locomotion_gait(
@@ -815,9 +883,11 @@ pub fn sync_3d_world_visuals(
                     root.was_downed = false;
                     root.downed_progress = 0.0;
                     let mut phased_target = match target.action_phase {
-                        Some(phase_t) => {
-                            pose_for_action_phase(target.spec.state_code, target.spec.pose, phase_t)
-                        }
+                        Some(phase_t) => enemy_pose_for_action_phase(
+                            target.spec.state_code,
+                            target.spec.pose,
+                            phase_t,
+                        ),
                         None => target.spec.pose,
                     };
                     if target.spec.state_code.starts_with("STAGGER") {
@@ -834,7 +904,7 @@ pub fn sync_3d_world_visuals(
                     let e_pose_blend = if target.spec.state_code == "STRIKE"
                         || target.spec.state_code.starts_with("STAGGER")
                     {
-                        (dt * 20.0).clamp(0.14, 1.0)
+                        exp_smoothing_alpha(24.0, dt)
                     } else {
                         blend
                     };
@@ -993,11 +1063,33 @@ pub fn sync_3d_world_visuals(
         let selected = enemy_targets
             .iter()
             .any(|t| t.id == hl.enemy_id && t.is_selected_target);
-        *vis = if selected {
+        vis.set_if_neq(if selected {
             Visibility::Visible
         } else {
             Visibility::Hidden
-        };
+        });
+    }
+
+    // 6. Toggle Open-Palm vs Clenched-Fist visuals for player (Krav Maga default open-hand) and enemies
+    let desired_player_hand = player_hand_shape_for_state_label(&player_pose_code);
+    for (hand, mut vis) in &mut player_hands {
+        vis.set_if_neq(if hand.shape == desired_player_hand {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    for (hand, mut vis) in &mut enemy_hands {
+        let desired_enemy_hand = enemy_targets
+            .iter()
+            .find(|t| t.id == hand.enemy_id)
+            .map(|t| enemy_hand_shape_for_state_label(t.spec.state_code))
+            .unwrap_or(crate::model::HandShape::Fist);
+        vis.set_if_neq(if hand.shape == desired_enemy_hand {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
     }
 }
 

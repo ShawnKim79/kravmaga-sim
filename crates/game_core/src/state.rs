@@ -185,14 +185,18 @@ pub enum StrikeTechnique {
     GroinKick,
     /// Close-range horizontal elbow slash (0.9m, heavy damage).
     Elbow,
+    /// Downward hammer-fist smash to the exposed nape/occiput of an opponent doubled over
+    /// (signature Krav Maga follow-up after a successful Groin Kick).
+    HammerFist,
 }
 
 impl StrikeTechnique {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::PalmHeel,
         Self::PushKick,
         Self::GroinKick,
         Self::Elbow,
+        Self::HammerFist,
     ];
 
     /// Canonical state/pose label shared across `log.rs`, `replay.rs`, and `bevy_client`.
@@ -202,6 +206,7 @@ impl StrikeTechnique {
             Self::PushKick => "STRIKE_PUSH_KICK",
             Self::GroinKick => "STRIKE_GROIN_KICK",
             Self::Elbow => "STRIKE_ELBOW",
+            Self::HammerFist => "STRIKE_HAMMER_FIST",
         }
     }
 }

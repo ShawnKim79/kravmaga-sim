@@ -10,7 +10,7 @@ pub mod state;
 mod tests;
 
 use bevy::prelude::*;
-use bevy::window::WindowResolution;
+use bevy::window::{PresentMode, WindowResolution};
 
 use crate::hud::{
     handle_hud_button_interactions, handle_keyboard_and_scroll_input, load_ui_font, setup_hud,
@@ -97,6 +97,7 @@ pub fn build_app() -> App {
         primary_window: Some(Window {
             title: "KravMagaSim — 1st-Person 3D Tactical Client".to_string(),
             resolution: WindowResolution::new(1360.0, 820.0),
+            present_mode: PresentMode::AutoVsync,
             ..default()
         }),
         ..default()

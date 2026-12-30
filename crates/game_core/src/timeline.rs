@@ -131,6 +131,21 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                     {
                         cmds.push(PlayerCommand::CloseIn { target_id });
                     }
+                    let target_bent_forward = matches!(
+                        target.state,
+                        EnemyState::Stagger {
+                            reaction: crate::state::HitReactionKind::GroinClutch
+                                | crate::state::HitReactionKind::DoubleOver,
+                            ..
+                        }
+                    );
+                    if target_bent_forward && target_dist <= StrikeTechnique::HammerFist.range_m() {
+                        // Prime Krav Maga follow-up: downward hammer fist to exposed nape/occiput
+                        cmds.push(PlayerCommand::KravStrike {
+                            target_id,
+                            technique: StrikeTechnique::HammerFist,
+                        });
+                    }
                     if target_dist <= MELEE_RANGE_M {
                         cmds.push(PlayerCommand::Strike {
                             target_id,
@@ -147,6 +162,9 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                         cmds.push(PlayerCommand::Feint { target_id });
                     }
                     for technique in StrikeTechnique::ALL {
+                        if technique == StrikeTechnique::HammerFist {
+                            continue;
+                        }
                         if target_dist <= technique.range_m() {
                             cmds.push(PlayerCommand::KravStrike {
                                 target_id,
@@ -1577,7 +1595,15 @@ mod tests {
                 StrikeTechnique::GroinKick,
             ],
         );
-        check(0.90, &StrikeTechnique::ALL);
+        check(
+            0.90,
+            &[
+                StrikeTechnique::PushKick,
+                StrikeTechnique::PalmHeel,
+                StrikeTechnique::GroinKick,
+                StrikeTechnique::Elbow,
+            ],
+        );
     }
 
     #[test]
@@ -2839,6 +2865,91 @@ mod tests {
         assert!(
             cmds_after.contains(&PlayerCommand::Grapple { target_id: 1 }),
             "Grapple must be unlocked after CloseIn"
+        );
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn groin_kick_bends_enemy_forward_and_unlocks_hammer_fist_nape_followup() {
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let mut enemy = Enemy::new(1, "Engager", Vec2::new(1.15, 0.0), 100, EnemyRole::Engager);
+        enemy.state = EnemyState::Recover { remaining_ticks: 6 };
+        let mut world = SimulationWorld::new(player, vec![enemy]);
+
+        // Standing enemy: HammerFist to exposed nape must NOT be offered yet
+        let cmds_before = world.available_commands();
+        assert!(
+            !cmds_before.contains(&PlayerCommand::KravStrike {
+                target_id: 1,
+                technique: StrikeTechnique::HammerFist,
+            }),
+            "HammerFist must only unlock once target is doubled over forward"
+        );
+
+        // Execute GroinKick -> target bends forward into GroinClutch stagger
+        world.apply_command(PlayerCommand::KravStrike {
+            target_id: 1,
+            technique: StrikeTechnique::GroinKick,
+        });
+        let res = world.run_until_decision(20);
+        assert!(res.paused_at.is_some());
+        assert_eq!(world.player.state, PlayerState::Observe);
+        assert!(
+            matches!(
+                world.enemies[0].state,
+                EnemyState::Stagger {
+                    reaction: HitReactionKind::GroinClutch,
+                    ..
+                }
+            ),
+            "GroinKick must put enemy into GroinClutch forward-bend stagger, got {:?}",
+            world.enemies[0].state
+        );
+        let groin_impact = world.enemies[0].last_impact.expect("GroinKick impact recorded");
+        assert!(
+            groin_impact.height_factor <= -0.9,
+            "GroinKick must record low/groin impact elevation (-1.0), got {}",
+            groin_impact.height_factor
+        );
+
+        // HammerFist follow-up must now be unlocked immediately at the top of available attacks
+        let cmds_after_groin = world.available_commands();
+        assert!(
+            cmds_after_groin.contains(&PlayerCommand::KravStrike {
+                target_id: 1,
+                technique: StrikeTechnique::HammerFist,
+            }),
+            "HammerFist follow-up must unlock immediately after GroinKick bends opponent forward"
+        );
+
+        let hp_before_hammer = world.enemies[0].hp;
+        let pos_before_hammer = world.enemies[0].pos;
+        world.apply_command(PlayerCommand::KravStrike {
+            target_id: 1,
+            technique: StrikeTechnique::HammerFist,
+        });
+        let _ = world.run_until_decision(20);
+        assert!(
+            world.enemies[0].hp <= hp_before_hammer - 30,
+            "HammerFist nape smash must deal heavy follow-up damage: before={hp_before_hammer}, after={}",
+            world.enemies[0].hp
+        );
+        assert!(
+            matches!(
+                world.enemies[0].state,
+                EnemyState::Stagger {
+                    reaction: HitReactionKind::DoubleOver,
+                    ..
+                }
+            ),
+            "HammerFist must keep enemy driven forward (DoubleOver), got {:?}",
+            world.enemies[0].state
+        );
+        assert!(
+            world.enemies[0].pos.distance(pos_before_hammer) < 0.25,
+            "Downward HammerFist must not blow enemy backward horizontally (got {:.3}m)",
+            world.enemies[0].pos.distance(pos_before_hammer)
         );
         assert!(world.is_healthy());
     }

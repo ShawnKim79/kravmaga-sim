@@ -182,6 +182,16 @@ impl StrikeTechnique {
                 hit_reaction: HitReactionKind::SnapBack,
                 knockback_m: 0.0,
             },
+            StrikeTechnique::HammerFist => TechniqueSpec {
+                range_m: 1.4,
+                windup_ticks: 4,
+                recovery_ticks: 5,
+                damage: 36,
+                stagger_ticks: 26,
+                guard_stagger_penetration: 0.4,
+                hit_reaction: HitReactionKind::DoubleOver,
+                knockback_m: 0.0,
+            },
         }
     }
 
@@ -451,6 +461,7 @@ pub fn resolve_player_krav_strike(
         StrikeTechnique::PalmHeel => (0.20, 1.0, 0.15),
         StrikeTechnique::Elbow => (0.24, 0.0, 0.75),
         StrikeTechnique::GroinKick => (0.14, -1.0, 0.0),
+        StrikeTechnique::HammerFist => (0.10, -0.65, 0.15),
     };
     resolve_strike_with_spec(
         player,

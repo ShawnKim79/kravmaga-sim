@@ -74,6 +74,7 @@ pub struct LocaleStrings {
     pub tech_push_kick: String,
     pub tech_groin_kick: String,
     pub tech_elbow: String,
+    pub tech_hammer_fist: String,
     pub cmd_continue: String,
     pub cmd_wait: String,
     pub cmd_turn_head: String,
@@ -232,6 +233,7 @@ impl I18n {
             StrikeTechnique::PushKick => &s.tech_push_kick,
             StrikeTechnique::GroinKick => &s.tech_groin_kick,
             StrikeTechnique::Elbow => &s.tech_elbow,
+            StrikeTechnique::HammerFist => &s.tech_hammer_fist,
         }
     }
 

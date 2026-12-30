@@ -252,6 +252,8 @@ fn procedural_vf1_meshes_are_flat_shaded_with_outward_normals() {
         ("upper_arm", &assets.upper_arm_mesh),
         ("forearm", &assets.forearm_mesh),
         ("fist", &assets.fist_mesh),
+        ("open_palm", &assets.open_palm_mesh),
+        ("thumb", &assets.thumb_mesh),
         ("thigh", &assets.thigh_mesh),
         ("shin", &assets.shin_mesh),
         ("foot", &assets.foot_mesh),
@@ -1129,6 +1131,7 @@ fn krav_strike_poses_pass_rom_fk_grounding_and_hud_formatting() {
         "STRIKE_PUSH_KICK",
         "STRIKE_GROIN_KICK",
         "STRIKE_ELBOW",
+        "STRIKE_HAMMER_FIST",
     ];
 
     // 1. Validate ROM limits for all 4 techniques and transitions from/to STALK
@@ -2860,5 +2863,191 @@ fn fixed_biomechanics_grounding_uppercut_elbow_clutch_and_getup_pass_physics_aud
             "GetUp@{p:.2} foot stabbed underground: lowest_foot_y={:.3}m",
             gm.lowest_foot_y
         );
+    }
+
+    // 5. Player ready stance must be an authentic Krav Maga Passive/Semi-Passive ("Fence") stance,
+    //    not a bladed high-elbow boxing fighting guard.
+    let ready = player_guard_pose();
+    assert!(
+        ready.torso_yaw_rad.abs() <= 0.12 && ready.waist_euler[1].abs() <= 0.10,
+        "Krav Maga passive ready stance must keep torso nearly square (non-bladed), got torso_yaw={:.2}, waist_yaw={:.2}",
+        ready.torso_yaw_rad,
+        ready.waist_euler[1]
+    );
+    assert!(
+        ready.left_arm_euler[0] <= 0.50 && ready.right_arm_euler[0] <= 0.50,
+        "Krav Maga passive ready stance must keep elbows relaxed down by ribs (not raised boxing guard), got L={:.2}, R={:.2}",
+        ready.left_arm_euler[0],
+        ready.right_arm_euler[0]
+    );
+    let (ready_m, _) = eval_rig(&mut app, "AUDIT_KRAV_PASSIVE_READY", ready, true);
+    let ready_sep = (ready_m.left_fist_world - ready_m.right_fist_world).length();
+    assert!(
+        (1.12..=1.32).contains(&ready_m.left_fist_world.y)
+            && (1.12..=1.32).contains(&ready_m.right_fist_world.y)
+            && ready_sep >= 0.30,
+        "Krav Maga passive fence hands must sit at chest height (~1.12..1.32m) and shoulder-width apart, got L_y={:.2}, R_y={:.2}, sep={:.2}m",
+        ready_m.left_fist_world.y,
+        ready_m.right_fist_world.y,
+        ready_sep
+    );
+
+    // 6. Enemies must retain a conventional bladed fighting stance (STALK) and transition
+    //    their action phases from/to STALK rather than the player's Krav Maga passive stance.
+    let enemy_stalk = pose_and_style_for_state_label("STALK").pose;
+    assert!(
+        enemy_stalk.torso_yaw_rad >= 0.20
+            && enemy_stalk.left_arm_euler[0] >= 0.70
+            && enemy_stalk.right_arm_euler[0] >= 0.70,
+        "Enemy STALK must remain a conventional bladed fighting stance with raised guard arms"
+    );
+    let enemy_tele_start = crate::model::enemy_pose_for_action_phase(
+        "TELEGRAPH",
+        pose_and_style_for_state_label("TELEGRAPH").pose,
+        0.0,
+    );
+    assert!(
+        (enemy_tele_start.left_arm_euler[0] - enemy_stalk.left_arm_euler[0]).abs() < 0.02,
+        "Enemy TELEGRAPH@0.0 must start from enemy fighting stance (STALK), not player passive stance"
+    );
+
+    // 7. Hand shape distinction: Krav Maga player defaults to OpenPalm in ready/defense/palm-heel/grapple
+    //    and clenches Fist only on punch strikes & punch feints; enemies default to Fist.
+    use crate::model::{
+        enemy_hand_shape_for_state_label, player_hand_shape_for_state_label, EnemyHandVisual,
+        HandShape, PlayerHandVisual,
+    };
+    for open_label in [
+        "OBSERVE",
+        "TARGET_SELECT",
+        "TURN_HEAD_LEFT",
+        "GUARD_COUNTER",
+        "PARRY_SLIP_LEFT",
+        "STRIKE_PALM_HEEL",
+        "STRIKE_ELBOW",
+        "STRIKE_GROIN_KICK",
+        "GRAPPLE",
+    ] {
+        assert_eq!(
+            player_hand_shape_for_state_label(open_label),
+            HandShape::OpenPalm,
+            "Player state {open_label} must use OpenPalm hand shape"
+        );
+    }
+    for fist_label in [
+        "STRIKE",
+        "STRIKE_MID",
+        "STRIKE_LOW",
+        "STRIKE_CLOSE",
+        "STRIKE_UPPERCUT",
+        "FEINT",
+    ] {
+        assert_eq!(
+            player_hand_shape_for_state_label(fist_label),
+            HandShape::Fist,
+            "Player state {fist_label} must clench Fist"
+        );
+    }
+    assert_eq!(enemy_hand_shape_for_state_label("STALK"), HandShape::Fist);
+    assert_eq!(enemy_hand_shape_for_state_label("STRIKE"), HandShape::Fist);
+    assert_eq!(enemy_hand_shape_for_state_label("GRAPPLE"), HandShape::OpenPalm);
+
+    // Verify ECS PlayerHandVisual toggles from OpenPalm (Observe) -> Fist (Strike)
+    {
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = None;
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.world.player.state = game_core::state::PlayerState::Observe;
+        client.snap_visuals = true;
+    }
+    app.update();
+    let mut p_open_vis = 0;
+    let mut p_fist_hidden = 0;
+    for (hand, vis) in app
+        .world_mut()
+        .query::<(&PlayerHandVisual, &Visibility)>()
+        .iter(app.world())
+    {
+        match hand.shape {
+            HandShape::OpenPalm if *vis == Visibility::Inherited => p_open_vis += 1,
+            HandShape::Fist if *vis == Visibility::Hidden => p_fist_hidden += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(p_open_vis, 2, "Player Observe must show 2 OpenPalm hands");
+    assert_eq!(p_fist_hidden, 2, "Player Observe must hide 2 Fist hands");
+
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.world.player.state = game_core::state::PlayerState::Engaging(
+            game_core::state::EngagingState::Offense(game_core::state::OffenseState::Strike {
+                target_id: 1,
+                zone: game_core::state::StrikeZone::High,
+                remaining_ticks: 3,
+                after_feint: false,
+                close_uppercut: false,
+            }),
+        );
+        client.snap_visuals = true;
+    }
+    app.update();
+    let mut p_fist_vis = 0;
+    let mut p_open_hidden = 0;
+    for (hand, vis) in app
+        .world_mut()
+        .query::<(&PlayerHandVisual, &Visibility)>()
+        .iter(app.world())
+    {
+        match hand.shape {
+            HandShape::Fist if *vis == Visibility::Inherited => p_fist_vis += 1,
+            HandShape::OpenPalm if *vis == Visibility::Hidden => p_open_hidden += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(p_fist_vis, 2, "Player Strike must show 2 clenched Fist hands");
+    assert_eq!(p_open_hidden, 2, "Player Strike must hide 2 OpenPalm hands");
+
+    let enemy_hand_count = app
+        .world_mut()
+        .query::<&EnemyHandVisual>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        enemy_hand_count, 4,
+        "Each enemy must spawn 2 Fist + 2 OpenPalm hand visuals"
+    );
+
+    // 8. GroinKick forward fold + HammerFist downward nape smash biomechanics & FK verification
+    let groin_clutch = pose_and_style_for_state_label("STAGGER_GROIN_CLUTCH").pose;
+    let groin_reacted = apply_action_reaction_physics(groin_clutch, 0.22, -1.0, 0.0, 0.0);
+    assert!(
+        groin_clutch.torso_pitch_rad + groin_clutch.waist_euler[0] <= -0.90
+            && groin_reacted.torso_pitch_rad + groin_reacted.waist_euler[0] <= -0.95
+            && groin_reacted.lunge_offset_z <= 0.05,
+        "Groin-kick hit reaction must fold opponent deeply forward (not backward): base_pitch={:.2}, reacted_pitch={:.2}, lunge_z={:.3}",
+        groin_clutch.torso_pitch_rad + groin_clutch.waist_euler[0],
+        groin_reacted.torso_pitch_rad + groin_reacted.waist_euler[0],
+        groin_reacted.lunge_offset_z
+    );
+
+    assert_eq!(
+        player_hand_shape_for_state_label("STRIKE_HAMMER_FIST"),
+        HandShape::Fist,
+        "HammerFist must clench the fist for downward nape impact"
+    );
+    let hf_base = player_pose_for_state_label("STRIKE_HAMMER_FIST");
+    let hf_chamber = crate::model::chamber_pose_for_action("STRIKE_HAMMER_FIST");
+    let (hf_ch_m, _) = eval_rig(&mut app, "AUDIT_HAMMER_CHAMBER", hf_chamber, true);
+    let (hf_imp_m, _) = eval_rig(&mut app, "AUDIT_HAMMER_IMPACT", hf_base, true);
+    assert!(
+        hf_ch_m.right_fist_world.y > 1.70 && hf_imp_m.right_fist_world.y < 1.15,
+        "HammerFist must wind up high overhead (>1.70m) and chop sharply downward to nape height (<1.15m): chamber_y={:.2}m, impact_y={:.2}m",
+        hf_ch_m.right_fist_world.y,
+        hf_imp_m.right_fist_world.y
+    );
+    for &phase_t in &[0.0_f32, 0.25, 0.50, 0.75, 1.0] {
+        let p = crate::model::pose_for_action_phase("STRIKE_HAMMER_FIST", hf_base, phase_t);
+        validate_pose_biomechanics("STRIKE_HAMMER_FIST", &p, false)
+            .unwrap_or_else(|e| panic!("HammerFist ROM failed @{phase_t:.2}: {e}"));
+        let _ = eval_rig(&mut app, &format!("AUDIT_HAMMER@{phase_t:.2}"), p, true);
     }
 }

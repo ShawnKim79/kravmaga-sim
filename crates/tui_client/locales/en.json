@@ -31,6 +31,7 @@
   "tech_push_kick": "Push Kick",
   "tech_groin_kick": "Groin Kick",
   "tech_elbow": "Elbow",
+  "tech_hammer_fist": "Hammer Fist (Nape)",
   "cmd_continue": "Continue Current Action",
   "cmd_wait": "Wait ({ticks} ticks)",
   "cmd_turn_head": "Turn Head ({dir})",

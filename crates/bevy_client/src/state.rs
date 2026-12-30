@@ -974,10 +974,12 @@ pub fn format_technique(tech: StrikeTechnique, locale: UiLocale) -> &'static str
         (UiLocale::Ko, StrikeTechnique::PushKick) => "밀어차기 (Push Kick)",
         (UiLocale::Ko, StrikeTechnique::GroinKick) => "급소차기 (Groin Kick)",
         (UiLocale::Ko, StrikeTechnique::Elbow) => "팔꿈치 (Elbow)",
+        (UiLocale::Ko, StrikeTechnique::HammerFist) => "해머펀치·뒤통수 (Hammer Fist)",
         (UiLocale::En, StrikeTechnique::PalmHeel) => "PALM HEEL",
         (UiLocale::En, StrikeTechnique::PushKick) => "PUSH KICK",
         (UiLocale::En, StrikeTechnique::GroinKick) => "GROIN KICK",
         (UiLocale::En, StrikeTechnique::Elbow) => "ELBOW",
+        (UiLocale::En, StrikeTechnique::HammerFist) => "HAMMER FIST (Nape)",
     }
 }
 

@@ -12,7 +12,13 @@ version = "0.1.0"
 license = "MIT"
 
 [profile.dev]
+opt-level = 1
 debug = 0
+
+# Optimize dependencies (Bevy ECS/render/cosmic_text/wgpu/taffy) in dev builds so
+# Windows MSVC debug runs achieve full 60+ FPS parity with Apple Silicon.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.test]
 debug = 0

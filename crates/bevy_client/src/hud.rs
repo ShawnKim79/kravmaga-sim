@@ -1672,65 +1672,75 @@ pub fn sync_hud_panels(
 ) {
     let locale = client.locale;
     let snap = HudSnapshot::from_world(&client.world, locale);
-    let _cmds = client.world.available_commands();
     let in_title = client.is_title_phase();
     let in_replay = client.is_replay_mode();
 
+    let desired_panel_vis = if in_title {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
     for mut panel_vis in &mut gameplay_panels {
-        *panel_vis = if in_title {
-            Visibility::Hidden
-        } else {
-            Visibility::Visible
-        };
+        panel_vis.set_if_neq(desired_panel_vis);
     }
 
     for (preset, interaction, mut bg, mut border) in &mut title_preset_btns {
         let is_active = preset.count == client.enemy_count_preset;
-        match (*interaction, is_active) {
-            (Interaction::Pressed, _) => {
-                *bg = BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98));
-                *border = BorderColor(Color::srgb(0.85, 0.96, 1.0));
-            }
-            (_, true) => {
-                *bg = BackgroundColor(Color::srgba(0.18, 0.42, 0.70, 0.98));
-                *border = BorderColor(Color::srgb(0.98, 0.78, 0.24));
-            }
-            (Interaction::Hovered, false) => {
-                *bg = BackgroundColor(Color::srgba(0.16, 0.24, 0.36, 0.95));
-                *border = BorderColor(Color::srgb(0.54, 0.74, 0.94));
-            }
-            (Interaction::None, false) => {
-                *bg = BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95));
-                *border = BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85));
-            }
-        }
+        let (next_bg, next_border) = match (*interaction, is_active) {
+            (Interaction::Pressed, _) => (
+                BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98)),
+                BorderColor(Color::srgb(0.85, 0.96, 1.0)),
+            ),
+            (_, true) => (
+                BackgroundColor(Color::srgba(0.18, 0.42, 0.70, 0.98)),
+                BorderColor(Color::srgb(0.98, 0.78, 0.24)),
+            ),
+            (Interaction::Hovered, false) => (
+                BackgroundColor(Color::srgba(0.16, 0.24, 0.36, 0.95)),
+                BorderColor(Color::srgb(0.54, 0.74, 0.94)),
+            ),
+            (Interaction::None, false) => (
+                BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95)),
+                BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85)),
+            ),
+        };
+        bg.set_if_neq(next_bg);
+        border.set_if_neq(next_border);
     }
 
     // Highlight active opponent-count preset button
     for (preset, interaction, mut bg, mut border) in &mut preset_btns {
         let is_active = preset.count == client.enemy_count_preset;
-        match (*interaction, is_active) {
-            (Interaction::Pressed, _) => {
-                *bg = BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98));
-                *border = BorderColor(Color::srgb(0.85, 0.96, 1.0));
-            }
-            (_, true) => {
-                *bg = BackgroundColor(Color::srgba(0.20, 0.42, 0.68, 0.98));
-                *border = BorderColor(Color::srgb(0.98, 0.82, 0.24));
-            }
-            (Interaction::Hovered, false) => {
-                *bg = BackgroundColor(Color::srgba(0.15, 0.24, 0.36, 0.94));
-                *border = BorderColor(Color::srgba(0.48, 0.68, 0.90, 0.9));
-            }
-            (Interaction::None, false) => {
-                *bg = BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88));
-                *border = BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70));
-            }
-        }
+        let (next_bg, next_border) = match (*interaction, is_active) {
+            (Interaction::Pressed, _) => (
+                BackgroundColor(Color::srgba(0.28, 0.56, 0.86, 0.98)),
+                BorderColor(Color::srgb(0.85, 0.96, 1.0)),
+            ),
+            (_, true) => (
+                BackgroundColor(Color::srgba(0.20, 0.42, 0.68, 0.98)),
+                BorderColor(Color::srgb(0.98, 0.82, 0.24)),
+            ),
+            (Interaction::Hovered, false) => (
+                BackgroundColor(Color::srgba(0.15, 0.24, 0.36, 0.94)),
+                BorderColor(Color::srgba(0.48, 0.68, 0.90, 0.9)),
+            ),
+            (Interaction::None, false) => (
+                BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88)),
+                BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70)),
+            ),
+        };
+        bg.set_if_neq(next_bg);
+        border.set_if_neq(next_border);
     }
 
-    // Update styled badge containers & edge indicators
-    for (slot, mut bg, mut border, mut vis) in &mut boxes {
+    // Update styled badge containers & edge indicators (only mutate on actual change)
+    for (slot, mut bg_comp, mut border_comp, mut vis_comp) in &mut boxes {
+        let mut next_bg = *bg_comp;
+        let mut next_border = *border_comp;
+        let mut next_vis = *vis_comp;
+        let bg = &mut next_bg;
+        let border = &mut next_border;
+        let vis = &mut next_vis;
         match *slot {
             HudBoxSlot::EscapeBadge => {
                 if snap.escape_unlocked {
@@ -1754,24 +1764,24 @@ pub fn sync_hud_panels(
                 style_blind_sector_box(
                     snap.blind_spot.left_enemies,
                     snap.blind_spot.left_urgent_cue,
-                    &mut bg,
-                    &mut border,
+                    bg,
+                    border,
                 );
             }
             HudBoxSlot::BlindRear => {
                 style_blind_sector_box(
                     snap.blind_spot.rear_enemies,
                     snap.blind_spot.rear_urgent_cue,
-                    &mut bg,
-                    &mut border,
+                    bg,
+                    border,
                 );
             }
             HudBoxSlot::BlindRight => {
                 style_blind_sector_box(
                     snap.blind_spot.right_enemies,
                     snap.blind_spot.right_urgent_cue,
-                    &mut bg,
-                    &mut border,
+                    bg,
+                    border,
                 );
             }
             HudBoxSlot::TitlePanel => {
@@ -1830,10 +1840,17 @@ pub fn sync_hud_panels(
                 };
             }
         }
+        bg_comp.set_if_neq(next_bg);
+        border_comp.set_if_neq(next_border);
+        vis_comp.set_if_neq(next_vis);
     }
 
-    // Update all text slots
-    for (slot, mut text, mut color) in &mut texts {
+    // Update all text slots (only trigger Bevy Changed<Text> / cosmic_text re-shaping when content changes)
+    for (slot, mut text_comp, mut color_comp) in &mut texts {
+        let mut next_text = Text::new(text_comp.0.clone());
+        let mut next_color = *color_comp;
+        let text = &mut next_text;
+        let color = &mut next_color;
         match *slot {
             HudTextSlot::LeftTitle => {
                 if in_replay {
@@ -2327,6 +2344,12 @@ pub fn sync_hud_panels(
                 };
             }
         }
+        if text_comp.0 != next_text.0 {
+            text_comp.0 = next_text.0;
+        }
+        if color_comp.0 != next_color.0 {
+            color_comp.0 = next_color.0;
+        }
     }
 }
 
@@ -2509,17 +2532,23 @@ pub fn sync_enemy_overhead_tags(
             .map(|(r, _)| r.current_pose.torso_pitch_rad > 1.2)
             .unwrap_or(false);
 
-        **text = if is_target {
+        let desired_label = if is_target {
             format!("★ #{}", tag_text.enemy_id)
         } else {
             format!("#{}", tag_text.enemy_id)
         };
-        *text_color = if is_downed {
+        if text.0 != desired_label {
+            text.0 = desired_label;
+        }
+        let desired_color = if is_downed {
             TextColor(Color::srgb(0.62, 0.66, 0.72))
         } else if is_target {
             TextColor(Color::srgb(1.0, 0.88, 0.40))
         } else {
             TextColor(Color::srgb(0.96, 0.97, 0.99))
         };
+        if text_color.0 != desired_color.0 {
+            text_color.0 = desired_color.0;
+        }
     }
 }

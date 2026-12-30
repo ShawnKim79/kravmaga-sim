@@ -438,24 +438,27 @@ pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
     pose_and_style_for_state_label(code)
 }
 
-/// Canonical VF1 martial-arts fighting stance used for `STALK` and as the player's guard base.
+/// Authentic Krav Maga Passive / Semi-Passive Ready Stance ("The Fence"):
+/// non-aggressive upright 50:50 stance with softly unlocked knees, square shoulders,
+/// relaxed elbows by the ribs, and open hands held forward at chest height — ready for
+/// immediate 360° defense, palm heel, or groin kick without telegraphing a boxer's fighting pose.
 pub fn player_guard_pose() -> EnemyPoseSpec {
     EnemyPoseSpec {
-        hip_offset_y: -0.02,
+        hip_offset_y: 0.01,
         lunge_offset_z: 0.0,
-        torso_pitch_rad: -0.08,
-        torso_yaw_rad: 0.22,
+        torso_pitch_rad: -0.02,
+        torso_yaw_rad: 0.08,
         torso_roll_rad: 0.0,
-        waist_euler: [-0.04, 0.14, 0.0],
-        head_euler: [0.10, -0.34, 0.0],
-        left_arm_euler: [1.02, -0.24, 0.24],
-        right_arm_euler: [0.92, 0.28, -0.24],
-        left_elbow_pitch_rad: 1.48,
-        right_elbow_pitch_rad: 1.56,
-        left_hip_euler: [0.50, -0.14, -0.08],
-        right_hip_euler: [-0.26, 0.16, 0.10],
-        left_knee_pitch_rad: -0.72,
-        right_knee_pitch_rad: -0.36,
+        waist_euler: [-0.02, 0.04, 0.0],
+        head_euler: [0.02, -0.10, 0.0],
+        left_arm_euler: [0.34, -0.10, -0.04],
+        right_arm_euler: [0.30, 0.10, 0.04],
+        left_elbow_pitch_rad: 1.62,
+        right_elbow_pitch_rad: 1.58,
+        left_hip_euler: [0.18, -0.06, -0.09],
+        right_hip_euler: [-0.06, 0.08, 0.09],
+        left_knee_pitch_rad: -0.26,
+        right_knee_pitch_rad: -0.20,
     }
 }
 
@@ -542,6 +545,7 @@ pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
         "STRIKE_PUSH_KICK" => pose_and_style_for_state_label("STRIKE_PUSH_KICK").pose,
         "STRIKE_GROIN_KICK" => pose_and_style_for_state_label("STRIKE_GROIN_KICK").pose,
         "STRIKE_ELBOW" => pose_and_style_for_state_label("STRIKE_ELBOW").pose,
+        "STRIKE_HAMMER_FIST" => pose_and_style_for_state_label("STRIKE_HAMMER_FIST").pose,
         "FEINT" => EnemyPoseSpec {
             hip_offset_y: -0.03,
             lunge_offset_z: -0.10,
@@ -617,55 +621,55 @@ pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
             right_knee_pitch_rad: -0.62,
         },
         "TURN_HEAD" | "TURN_HEAD_LEFT" => EnemyPoseSpec {
-            hip_offset_y: -0.02,
+            hip_offset_y: 0.01,
             lunge_offset_z: 0.0,
-            torso_pitch_rad: -0.06,
-            torso_yaw_rad: 0.30,
+            torso_pitch_rad: -0.02,
+            torso_yaw_rad: 0.24,
             torso_roll_rad: 0.0,
-            waist_euler: [-0.03, 0.24, 0.0],
-            head_euler: [0.06, 0.62, 0.0],
-            left_arm_euler: [0.96, -0.24, 0.22],
-            right_arm_euler: [0.88, 0.28, -0.22],
-            left_elbow_pitch_rad: 1.44,
-            right_elbow_pitch_rad: 1.52,
-            left_hip_euler: [0.48, -0.12, -0.08],
-            right_hip_euler: [-0.24, 0.14, 0.10],
-            left_knee_pitch_rad: -0.70,
-            right_knee_pitch_rad: -0.36,
+            waist_euler: [-0.02, 0.22, 0.0],
+            head_euler: [0.02, 0.62, 0.0],
+            left_arm_euler: [0.34, -0.10, -0.04],
+            right_arm_euler: [0.30, 0.10, 0.04],
+            left_elbow_pitch_rad: 1.62,
+            right_elbow_pitch_rad: 1.58,
+            left_hip_euler: [0.18, -0.06, -0.09],
+            right_hip_euler: [-0.06, 0.08, 0.09],
+            left_knee_pitch_rad: -0.26,
+            right_knee_pitch_rad: -0.20,
         },
         "TURN_HEAD_RIGHT" => EnemyPoseSpec {
-            hip_offset_y: -0.02,
+            hip_offset_y: 0.01,
             lunge_offset_z: 0.0,
-            torso_pitch_rad: -0.06,
-            torso_yaw_rad: -0.24,
+            torso_pitch_rad: -0.02,
+            torso_yaw_rad: -0.20,
             torso_roll_rad: 0.0,
-            waist_euler: [-0.03, -0.20, 0.0],
-            head_euler: [0.06, -0.62, 0.0],
-            left_arm_euler: [0.96, -0.24, 0.22],
-            right_arm_euler: [0.88, 0.28, -0.22],
-            left_elbow_pitch_rad: 1.44,
-            right_elbow_pitch_rad: 1.52,
-            left_hip_euler: [0.48, -0.12, -0.08],
-            right_hip_euler: [-0.24, 0.14, 0.10],
-            left_knee_pitch_rad: -0.70,
-            right_knee_pitch_rad: -0.36,
+            waist_euler: [-0.02, -0.18, 0.0],
+            head_euler: [0.02, -0.62, 0.0],
+            left_arm_euler: [0.34, -0.10, -0.04],
+            right_arm_euler: [0.30, 0.10, 0.04],
+            left_elbow_pitch_rad: 1.62,
+            right_elbow_pitch_rad: 1.58,
+            left_hip_euler: [0.18, -0.06, -0.09],
+            right_hip_euler: [-0.06, 0.08, 0.09],
+            left_knee_pitch_rad: -0.26,
+            right_knee_pitch_rad: -0.20,
         },
         "TURN_HEAD_BACK" => EnemyPoseSpec {
-            hip_offset_y: -0.02,
+            hip_offset_y: 0.01,
             lunge_offset_z: 0.0,
-            torso_pitch_rad: -0.05,
-            torso_yaw_rad: 0.44,
+            torso_pitch_rad: -0.02,
+            torso_yaw_rad: 0.36,
             torso_roll_rad: 0.0,
-            waist_euler: [-0.03, 0.34, 0.0],
-            head_euler: [0.06, 0.78, 0.0],
-            left_arm_euler: [0.96, -0.24, 0.22],
-            right_arm_euler: [0.88, 0.28, -0.22],
-            left_elbow_pitch_rad: 1.44,
-            right_elbow_pitch_rad: 1.52,
-            left_hip_euler: [0.48, -0.12, -0.08],
-            right_hip_euler: [-0.24, 0.14, 0.10],
-            left_knee_pitch_rad: -0.70,
-            right_knee_pitch_rad: -0.36,
+            waist_euler: [-0.02, 0.30, 0.0],
+            head_euler: [0.02, 0.78, 0.0],
+            left_arm_euler: [0.34, -0.10, -0.04],
+            right_arm_euler: [0.30, 0.10, 0.04],
+            left_elbow_pitch_rad: 1.62,
+            right_elbow_pitch_rad: 1.58,
+            left_hip_euler: [0.18, -0.06, -0.09],
+            right_hip_euler: [-0.06, 0.08, 0.09],
+            left_knee_pitch_rad: -0.26,
+            right_knee_pitch_rad: -0.20,
         },
         "INTERCEPT_REACT" => EnemyPoseSpec {
             hip_offset_y: -0.06,
@@ -899,6 +903,29 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
                 right_knee_pitch_rad: -0.30,
             },
         },
+        "STRIKE_HAMMER_FIST" => EnemyVisualSpec {
+            state_code: "STRIKE_HAMMER_FIST",
+            base_srgb: [0.98, 0.18, 0.34],
+            emissive_linear: [0.76, 0.06, 0.14],
+            pose: EnemyPoseSpec {
+                hip_offset_y: -0.08,
+                lunge_offset_z: -0.32,
+                // Downward Krav Maga hammer-fist smash to the exposed nape/occiput of a doubled-over opponent
+                torso_pitch_rad: -0.32,
+                torso_yaw_rad: 0.42,
+                torso_roll_rad: 0.08,
+                waist_euler: [-0.18, 0.38, 0.08],
+                head_euler: [0.32, -0.68, -0.08],
+                left_arm_euler: [1.42, -0.34, 0.28],
+                right_arm_euler: [1.18, -0.20, -0.16],
+                left_elbow_pitch_rad: 1.66,
+                right_elbow_pitch_rad: 0.36,
+                left_hip_euler: [0.92, -0.14, -0.10],
+                right_hip_euler: [-0.16, 0.14, 0.10],
+                left_knee_pitch_rad: -0.94,
+                right_knee_pitch_rad: -0.24,
+            },
+        },
         "GRAPPLE" => EnemyVisualSpec {
             state_code: "GRAPPLE",
             base_srgb: [0.88, 0.24, 0.78],
@@ -997,21 +1024,22 @@ pub fn pose_and_style_for_state_label(label: &str) -> EnemyVisualSpec {
             emissive_linear: [0.34, 0.06, 0.32],
             pose: EnemyPoseSpec {
                 hip_offset_y: -0.13,
-                lunge_offset_z: 0.08,
-                // Low hit: knees buckled deeply, balanced over both grounded feet, hands drawn inward clutching groin
-                torso_pitch_rad: -0.30,
-                torso_yaw_rad: -0.10,
-                torso_roll_rad: 0.06,
-                waist_euler: [-0.26, -0.06, 0.05],
-                head_euler: [-0.22, 0.08, -0.05],
-                left_arm_euler: [0.68, -0.24, 0.18],
-                right_arm_euler: [0.72, 0.24, -0.18],
-                left_elbow_pitch_rad: 0.92,
-                right_elbow_pitch_rad: 0.96,
-                left_hip_euler: [0.96, -0.10, -0.08],
-                right_hip_euler: [0.78, 0.10, 0.08],
+                lunge_offset_z: 0.0,
+                // Groin-kick hit reaction: victim folds DEEPLY FORWARD (never snapping backward),
+                // clutching groin while exposing the back of the head & nape to a downward Hammer Fist
+                torso_pitch_rad: -0.48,
+                torso_yaw_rad: -0.06,
+                torso_roll_rad: 0.04,
+                waist_euler: [-0.46, -0.04, 0.03],
+                head_euler: [-0.36, 0.06, -0.04],
+                left_arm_euler: [0.64, -0.24, 0.18],
+                right_arm_euler: [0.68, 0.24, -0.18],
+                left_elbow_pitch_rad: 0.90,
+                right_elbow_pitch_rad: 0.94,
+                left_hip_euler: [1.08, -0.10, -0.08],
+                right_hip_euler: [0.92, 0.10, 0.08],
                 left_knee_pitch_rad: -1.24,
-                right_knee_pitch_rad: -1.14,
+                right_knee_pitch_rad: -1.16,
             },
         },
         "STAGGER_KNOCKBACK" => EnemyVisualSpec {
@@ -1157,6 +1185,7 @@ pub fn player_state_color_from_label(label: &str) -> Color {
         | "STRIKE_PUSH_KICK"
         | "STRIKE_GROIN_KICK"
         | "STRIKE_ELBOW"
+        | "STRIKE_HAMMER_FIST"
         | "FEINT"
         | "GRAPPLE"
         | "ENGAGING" => Color::srgb(0.24, 0.86, 0.54),
@@ -1173,6 +1202,40 @@ pub fn player_state_color_from_label(label: &str) -> Color {
 
 pub fn player_state_short_label(state: &PlayerState) -> &'static str {
     game_core::log::player_state_label(state)
+}
+
+/// Visual hand posture: Krav Maga defaults to open-palm defensive/ready hands and only
+/// clenches into a fist during punch strikes and punch feints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandShape {
+    OpenPalm,
+    Fist,
+}
+
+/// Determines whether the player's hands should be clenched fists (punching only) or open palms
+/// (Krav Maga passive ready stance, defenses, palm-heel, elbow, kicks, grapples).
+pub fn player_hand_shape_for_state_label(label: &str) -> HandShape {
+    match label {
+        "STRIKE"
+        | "STRIKE_MID"
+        | "STRIKE_LOW"
+        | "STRIKE_CLOSE"
+        | "STRIKE_MID_CLOSE"
+        | "STRIKE_LOW_CLOSE"
+        | "STRIKE_UPPERCUT"
+        | "STRIKE_HAMMER_FIST"
+        | "FEINT" => HandShape::Fist,
+        _ => HandShape::OpenPalm,
+    }
+}
+
+/// Determines enemy hand posture: conventional clenched fists in fighting states, open hands
+/// when grappling or incapacitated on the mat.
+pub fn enemy_hand_shape_for_state_label(label: &str) -> HandShape {
+    match label {
+        "GRAPPLE" | "KNOCKDOWN" | "NEUTRALIZED" => HandShape::OpenPalm,
+        _ => HandShape::Fist,
+    }
 }
 
 #[inline]
@@ -1253,6 +1316,24 @@ pub fn chamber_pose_for_action(label: &str) -> EnemyPoseSpec {
             left_knee_pitch_rad: -0.24,
             right_knee_pitch_rad: -1.35,
         },
+        "STRIKE_HAMMER_FIST" => EnemyPoseSpec {
+            hip_offset_y: -0.02,
+            lunge_offset_z: -0.06,
+            // Overhead chamber: right hammer fist cocked high above shoulder ready to chop down onto nape
+            torso_pitch_rad: 0.04,
+            torso_yaw_rad: -0.24,
+            torso_roll_rad: -0.06,
+            waist_euler: [0.04, -0.20, -0.04],
+            head_euler: [-0.04, 0.36, 0.06],
+            left_arm_euler: [1.38, -0.26, 0.24],
+            right_arm_euler: [2.68, -0.18, -0.24],
+            left_elbow_pitch_rad: 1.56,
+            right_elbow_pitch_rad: 0.72,
+            left_hip_euler: [0.44, -0.12, -0.08],
+            right_hip_euler: [-0.20, 0.14, 0.08],
+            left_knee_pitch_rad: -0.56,
+            right_knee_pitch_rad: -0.44,
+        },
         "STRIKE_LOW" | "STRIKE_LOW_CLOSE" => EnemyPoseSpec {
             hip_offset_y: -0.15,
             lunge_offset_z: -0.04,
@@ -1293,10 +1374,34 @@ pub fn chamber_pose_for_action(label: &str) -> EnemyPoseSpec {
 }
 
 /// Evaluates a biomechanically valid multi-phase pose curve across `phase_t` in `[0.0, 1.0]`
-/// for multi-tick combat actions (strikes, kicks, feints, grapples, hit-stun recoils, recovery).
+/// for multi-tick player combat actions (strikes, kicks, feints, grapples, recoils, recovery),
+/// transitioning from/to the player's Krav Maga passive ready stance (`player_guard_pose()`).
 pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32) -> EnemyPoseSpec {
+    pose_for_action_phase_with_guard(label, base_pose, player_guard_pose(), phase_t)
+}
+
+/// Evaluates a multi-phase pose curve for enemy combat actions, transitioning from/to the
+/// enemy's conventional fighting stance (`STALK`) rather than the player's Krav Maga passive stance.
+pub fn enemy_pose_for_action_phase(
+    label: &str,
+    base_pose: EnemyPoseSpec,
+    phase_t: f32,
+) -> EnemyPoseSpec {
+    pose_for_action_phase_with_guard(
+        label,
+        base_pose,
+        pose_and_style_for_state_label("STALK").pose,
+        phase_t,
+    )
+}
+
+fn pose_for_action_phase_with_guard(
+    label: &str,
+    base_pose: EnemyPoseSpec,
+    guard: EnemyPoseSpec,
+    phase_t: f32,
+) -> EnemyPoseSpec {
     let t = phase_t.clamp(0.0, 1.0);
-    let guard = player_guard_pose();
     let raw = match label {
         "STRIKE_PUSH_KICK" => {
             let chamber = chamber_pose_for_action(label);
@@ -1472,7 +1577,7 @@ pub fn pose_for_action_phase(label: &str, base_pose: EnemyPoseSpec, phase_t: f32
                 left_hook.lerp(guard, u * 0.65)
             }
         }
-        "STRIKE_PALM_HEEL" | "STRIKE_ELBOW" | "STRIKE_UPPERCUT" => {
+        "STRIKE_PALM_HEEL" | "STRIKE_ELBOW" | "STRIKE_UPPERCUT" | "STRIKE_HAMMER_FIST" => {
             let chamber = chamber_pose_for_action(label);
             if t < 0.32 {
                 // Phase 1: quick coil
@@ -1576,20 +1681,21 @@ pub fn apply_action_reaction_physics(
 
     let mut out = base_pose;
 
-    // 1. Linear momentum shift along local +Z (away from attacker)
-    out.lunge_offset_z += 0.14 * gain;
+    // 1. Linear momentum shift along local +Z (away from attacker), suppressed on low/groin hits
+    //    so a Groin Kick folds the opponent forward instead of blowing them backward
+    let low_w = (-h).max(0.0);
+    let high_w = h.max(0.0);
+    let mid_w = 1.0 - h.abs();
+
+    out.lunge_offset_z += 0.14 * gain * (1.0 - low_w * 0.95);
 
     // 2. Impact elevation mechanics:
     //    - High (+1.0): whip head & upper torso backward (+pitch)
     //    - Mid  ( 0.0): drive hips backward & fold abdomen forward (-waist pitch)
-    //    - Low  (-1.0): fold waist/torso forward (-pitch), buckle knees, and drop pelvis slightly
-    let high_w = h.max(0.0);
-    let low_w = (-h).max(0.0);
-    let mid_w = 1.0 - h.abs();
-
-    out.torso_pitch_rad += (0.14 * high_w + 0.06 * mid_w - 0.12 * low_w) * gain;
-    out.waist_euler[0] += (0.16 * high_w - 0.14 * mid_w - 0.16 * low_w) * gain;
-    out.head_euler[0] += (0.24 * high_w - 0.10 * mid_w - 0.14 * low_w) * gain;
+    //    - Low  (-1.0): fold torso/waist/head DEEPLY forward (-pitch), buckle knees, exposing nape
+    out.torso_pitch_rad += (0.14 * high_w + 0.06 * mid_w - 0.18 * low_w) * gain;
+    out.waist_euler[0] += (0.16 * high_w - 0.14 * mid_w - 0.18 * low_w) * gain;
+    out.head_euler[0] += (0.24 * high_w - 0.10 * mid_w - 0.18 * low_w) * gain;
 
     // Conservative hip drop & knee buckle on low impacts without lifting already-crouched poses
     let hip_floor = base_pose.hip_offset_y.min(-0.08);
@@ -1876,6 +1982,14 @@ pub struct EnemyAnkleJoint {
     pub is_left: bool,
 }
 
+/// Visual hand-shape toggle child of [`EnemyElbowJoint`] (`OpenPalm` vs `Fist`).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyHandVisual {
+    pub enemy_id: EntityId,
+    pub is_left: bool,
+    pub shape: HandShape,
+}
+
 /// Floor highlight ring child under an enemy that is visible when selected as `player.target_id`.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EnemyTargetHighlight {
@@ -1930,6 +2044,13 @@ pub struct PlayerKneeJoint {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct PlayerAnkleJoint {
     pub is_left: bool,
+}
+
+/// Visual hand-shape toggle child of [`PlayerElbowJoint`] (`OpenPalm` vs `Fist`).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct PlayerHandVisual {
+    pub is_left: bool,
+    pub shape: HandShape,
 }
 
 #[derive(Clone, Copy)]
@@ -2042,6 +2163,8 @@ pub struct HumanoidMeshAssets {
     pub upper_arm_mesh: Handle<Mesh>,
     pub forearm_mesh: Handle<Mesh>,
     pub fist_mesh: Handle<Mesh>,
+    pub open_palm_mesh: Handle<Mesh>,
+    pub thumb_mesh: Handle<Mesh>,
     pub thigh_mesh: Handle<Mesh>,
     pub shin_mesh: Handle<Mesh>,
     pub foot_mesh: Handle<Mesh>,
@@ -2142,7 +2265,7 @@ impl HumanoidMeshAssets {
             FRAC_PI_6,
         );
 
-        // Angular chiseled fighting glove / fist
+        // Angular chiseled fighting glove / clenched fist
         let fist_mesh = build_lofted_prism(
             6,
             &[
@@ -2151,6 +2274,29 @@ impl HumanoidMeshAssets {
                 (0.035, 0.046, 0.044, 0.0),
             ],
             FRAC_PI_6,
+        );
+
+        // Flat, wide, extended open-palm + 4-finger blade for Krav Maga ready/defense/palm-heel states
+        let open_palm_mesh = build_lofted_prism(
+            6,
+            &[
+                (-0.165, 0.040, 0.009, 0.0),
+                (-0.088, 0.056, 0.015, 0.0),
+                (-0.028, 0.052, 0.018, 0.0),
+                (0.005, 0.038, 0.020, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
+        // Distinct faceted thumb prism attached to the medial side of the open palm
+        let thumb_mesh = build_lofted_prism(
+            4,
+            &[
+                (-0.072, 0.012, 0.011, 0.0),
+                (-0.034, 0.017, 0.015, 0.0),
+                (0.004, 0.018, 0.016, 0.0),
+            ],
+            FRAC_PI_4,
         );
 
         // 6-sided tapered thigh (origin at hip y = 0.0 down to knee y = -0.40)
@@ -2201,6 +2347,8 @@ impl HumanoidMeshAssets {
             upper_arm_mesh: meshes.add(upper_arm_mesh),
             forearm_mesh: meshes.add(forearm_mesh),
             fist_mesh: meshes.add(fist_mesh),
+            open_palm_mesh: meshes.add(open_palm_mesh),
+            thumb_mesh: meshes.add(thumb_mesh),
             thigh_mesh: meshes.add(thigh_mesh),
             shin_mesh: meshes.add(shin_mesh),
             foot_mesh: meshes.add(foot_mesh),
@@ -2484,11 +2632,79 @@ fn spawn_vf1_rig_hierarchy(
                             MeshMaterial3d(assets.skin_mat.clone()),
                             Transform::IDENTITY,
                         ));
-                        elbow.spawn((
+
+                        let initial_shape = match owner {
+                            RigJointOwner::Player => HandShape::OpenPalm,
+                            RigJointOwner::Enemy(_) => HandShape::Fist,
+                        };
+
+                        // Clenched fist visual (shown during punch strikes & enemy fighting states)
+                        let mut fist_cmd = elbow.spawn((
                             Mesh3d(assets.fist_mesh.clone()),
                             MeshMaterial3d(assets.dark_trim_mat.clone()),
                             Transform::from_xyz(0.0, FIST_TIP_OFFSET_Y, 0.0),
+                            if initial_shape == HandShape::Fist {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Hidden
+                            },
                         ));
+                        match owner {
+                            RigJointOwner::Enemy(id) => {
+                                fist_cmd.insert(EnemyHandVisual {
+                                    enemy_id: id,
+                                    is_left,
+                                    shape: HandShape::Fist,
+                                });
+                            }
+                            RigJointOwner::Player => {
+                                fist_cmd.insert(PlayerHandVisual {
+                                    is_left,
+                                    shape: HandShape::Fist,
+                                });
+                            }
+                        }
+
+                        // Open-palm defensive/ready hand visual (wrist dorsiflexed so palm faces threat & fingers point up)
+                        let mut palm_cmd = elbow.spawn((
+                            Transform::from_xyz(0.0, -FOREARM_LEN_M, 0.0)
+                                .with_rotation(Quat::from_rotation_x(0.85)),
+                            if initial_shape == HandShape::OpenPalm {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Hidden
+                            },
+                        ));
+                        match owner {
+                            RigJointOwner::Enemy(id) => {
+                                palm_cmd.insert(EnemyHandVisual {
+                                    enemy_id: id,
+                                    is_left,
+                                    shape: HandShape::OpenPalm,
+                                });
+                            }
+                            RigJointOwner::Player => {
+                                palm_cmd.insert(PlayerHandVisual {
+                                    is_left,
+                                    shape: HandShape::OpenPalm,
+                                });
+                            }
+                        }
+                        palm_cmd.with_children(|palm| {
+                            palm.spawn((
+                                Mesh3d(assets.open_palm_mesh.clone()),
+                                MeshMaterial3d(assets.skin_mat.clone()),
+                                Transform::IDENTITY,
+                            ));
+                            let thumb_x = if is_left { 0.052 } else { -0.052 };
+                            let thumb_rot = Quat::from_rotation_z(if is_left { 0.62 } else { -0.62 });
+                            palm.spawn((
+                                Mesh3d(assets.thumb_mesh.clone()),
+                                MeshMaterial3d(assets.skin_mat.clone()),
+                                Transform::from_xyz(thumb_x, -0.042, -0.004)
+                                    .with_rotation(thumb_rot),
+                            ));
+                        });
                     });
                 });
             }
