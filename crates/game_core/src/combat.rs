@@ -1267,15 +1267,12 @@ pub fn move_with_terrain_collision(
     let steps = ((total_dist / MAX_SUBSTEP_M).ceil() as usize).max(1);
     let step_len = total_dist / (steps as f32);
 
-    let mut cur = start;
-    for _ in 0..steps {
-        let mut next = Vec2::new(cur.x + dir_x * step_len, cur.y + dir_y * step_len);
-
-        // Resolve overlaps against fighter bodies and static terrain obstacles (3 passes handle corners).
-        for _ in 0..3 {
+    let resolve_candidate = |mut candidate: Vec2| -> Vec2 {
+        // Resolve overlaps against fighter bodies and static terrain obstacles (4 passes handle corners).
+        for _ in 0..4 {
             for &obs in obstacles {
-                let ox = next.x - obs.x;
-                let oy = next.y - obs.y;
+                let ox = candidate.x - obs.x;
+                let oy = candidate.y - obs.y;
                 let dist = (ox * ox + oy * oy).sqrt();
                 if dist < min_sep {
                     let (nx, ny) = if dist > f32::EPSILON {
@@ -1283,25 +1280,63 @@ pub fn move_with_terrain_collision(
                     } else {
                         (-dir_x, -dir_y)
                     };
-                    next = Vec2::new(obs.x + nx * min_sep, obs.y + ny * min_sep);
+                    candidate = Vec2::new(obs.x + nx * min_sep, obs.y + ny * min_sep);
                 }
             }
-            for rect in &terrain.obstacles {
-                if rect.blocks_movement {
-                    next = rect.push_out_circle(next, ENTITY_COLLISION_RADIUS_M);
-                }
+            candidate = terrain.push_out_of_obstacles(candidate, ENTITY_COLLISION_RADIUS_M);
+        }
+        candidate
+    };
+
+    let mut cur = terrain.push_out_of_obstacles(start, ENTITY_COLLISION_RADIUS_M);
+    for _ in 0..steps {
+        let is_valid_step = |p: Vec2, cur_pos: Vec2| -> bool {
+            if !terrain.contains_bounds_with_eps(p, 1e-4)
+                || terrain.penetrates_any_movement_obstacle(p, ENTITY_COLLISION_RADIUS_M, 1e-3)
+            {
+                return false;
             }
-            next = terrain.clamp_to_bounds(next);
+            !obstacles.iter().any(|&obs| {
+                let d_next = p.distance(obs);
+                let d_cur = cur_pos.distance(obs);
+                d_next + 1e-3 < min_sep && d_next + 1e-4 < d_cur
+            })
+        };
+
+        let raw_next = Vec2::new(cur.x + dir_x * step_len, cur.y + dir_y * step_len);
+        let next = resolve_candidate(raw_next);
+        let forward_progress = (next.x - cur.x) * dir_x + (next.y - cur.y) * dir_y;
+
+        if is_valid_step(next, cur) && forward_progress > 1e-4 {
+            cur = next;
+            continue;
         }
 
-        // If blocked head-on (no forward progress along intended direction), stop moving.
-        let moved_x = next.x - cur.x;
-        let moved_y = next.y - cur.y;
-        let forward_progress = moved_x * dir_x + moved_y * dir_y;
-        if forward_progress <= 1e-4 {
+        // If full diagonal step penetrated a wall/corner or wedged against a body, try pure
+        // axis-aligned wall sliding before stopping at the last safe position `cur`.
+        let slide_candidates = [
+            Vec2::new(cur.x + dir_x * step_len, cur.y),
+            Vec2::new(cur.x, cur.y + dir_y * step_len),
+        ];
+        let mut best_slide: Option<(Vec2, f32)> = None;
+        for cand_raw in slide_candidates {
+            if cand_raw.distance(cur) <= 1e-6 {
+                continue;
+            }
+            let cand = resolve_candidate(cand_raw);
+            let prog = (cand.x - cur.x) * dir_x + (cand.y - cur.y) * dir_y;
+            if is_valid_step(cand, cur)
+                && prog > 1e-4
+                && best_slide.map(|(_, bp)| prog > bp).unwrap_or(true)
+            {
+                best_slide = Some((cand, prog));
+            }
+        }
+        if let Some((slid, _)) = best_slide {
+            cur = slid;
+        } else {
             break;
         }
-        cur = next;
     }
 
     cur
@@ -1476,14 +1511,45 @@ pub fn enemy_can_block_exit_path(enemy: &Enemy) -> bool {
         && enemy.stagger_remaining() < EXIT_BYPASS_STAGGER_TICKS
 }
 
-/// Checks whether any active, non-staggered enemy physically obstructs the player's corridor
-/// toward `exit` or guards the exit threshold directly. Returns the nearest blocking enemy's ID.
+/// Outward escape direction for an [`ExitZone`] touching a terrain boundary edge, if any.
+fn exit_escape_direction(exit: &ExitZone, terrain: &TerrainMap) -> Option<Vec2> {
+    let min = exit.min();
+    let max = exit.max();
+    const EDGE_EPS: f32 = 0.05;
+    let mut dir = Vec2::ZERO;
+    if min.x <= terrain.bounds_min.x + EDGE_EPS {
+        dir.x -= 1.0;
+    }
+    if max.x >= terrain.bounds_max.x - EDGE_EPS {
+        dir.x += 1.0;
+    }
+    if min.y <= terrain.bounds_min.y + EDGE_EPS {
+        dir.y -= 1.0;
+    }
+    if max.y >= terrain.bounds_max.y - EDGE_EPS {
+        dir.y += 1.0;
+    }
+    if dir.length() > 1e-4 {
+        Some(dir.normalize_or_x())
+    } else {
+        None
+    }
+}
+
+/// Checks whether any active, non-staggered enemy physically obstructs the player's forward path
+/// toward their nearest entry point on `exit` (or intercepts them directly ahead inside `exit`),
+/// ignoring enemies behind the player, on the far side of a wide exit, or behind solid `blocks_los`
+/// walls. Returns the nearest blocking enemy's ID.
 pub fn find_exit_blocking_enemy(
     player_pos: Vec2,
     enemies: &[Enemy],
     exit: &ExitZone,
+    terrain: &TerrainMap,
 ) -> Option<EntityId> {
-    let seg = exit.center - player_pos;
+    let entry_point = exit.closest_point(player_pos);
+    let inside_exit = exit.contains(player_pos);
+    let escape_dir = exit_escape_direction(exit, terrain);
+    let seg = entry_point - player_pos;
     let len_sq = seg.x * seg.x + seg.y * seg.y;
 
     enemies
@@ -1492,21 +1558,44 @@ pub fn find_exit_blocking_enemy(
             if !enemy_can_block_exit_path(enemy) {
                 return false;
             }
-            // Directly guarding/occupying the exit doorway itself.
-            if exit.distance_to(enemy.pos) <= EXIT_PATH_BLOCK_RADIUS_M {
+            if inside_exit {
+                // Once inside the exit zone, only an enemy directly contesting the player's
+                // position (with clear LOS and not already bypassed behind the escape direction)
+                // can block final escape.
+                if enemy.pos.distance(player_pos) > EXIT_PATH_BLOCK_RADIUS_M {
+                    return false;
+                }
+                if !terrain.has_line_of_sight(player_pos, enemy.pos) {
+                    return false;
+                }
+                if let Some(dir) = escape_dir {
+                    let rel = enemy.pos - player_pos;
+                    let forward_proj = rel.x * dir.x + rel.y * dir.y;
+                    return forward_proj >= -0.10;
+                }
                 return true;
             }
-            // Standing in the forward corridor between player and exit.
+
             if len_sq > 1e-6 {
                 let rel = enemy.pos - player_pos;
-                let t_raw = (rel.x * seg.x + rel.y * seg.y) / len_sq;
-                if t_raw > 0.05 && t_raw <= 1.05 {
-                    let t = t_raw.clamp(0.0, 1.0);
-                    let closest = player_pos + seg * t;
-                    return enemy.pos.distance(closest) <= EXIT_PATH_BLOCK_RADIUS_M;
+                let dot = rel.x * seg.x + rel.y * seg.y;
+                if dot <= 0.0 {
+                    // Enemy is behind or beside the player opposite the exit entry direction.
+                    return false;
                 }
+                let t_raw = dot / len_sq;
+                let t = t_raw.clamp(0.0, 1.0);
+                let closest = player_pos + seg * t;
+                let blocks_corridor = t_raw > 0.05
+                    && enemy.pos.distance(closest) <= EXIT_PATH_BLOCK_RADIUS_M
+                    && terrain.has_line_of_sight(enemy.pos, closest);
+                let blocks_entry = enemy.pos.distance(entry_point) <= EXIT_PATH_BLOCK_RADIUS_M
+                    && terrain.has_line_of_sight(enemy.pos, entry_point);
+                return blocks_corridor || blocks_entry;
             }
-            false
+
+            enemy.pos.distance(entry_point) <= EXIT_PATH_BLOCK_RADIUS_M
+                && terrain.has_line_of_sight(enemy.pos, entry_point)
         })
         .min_by(|a, b| {
             let da = player_pos.distance(a.pos);
@@ -1522,7 +1611,7 @@ pub fn has_reached_clear_exit(player: &Player, enemies: &[Enemy], terrain: &Terr
     terrain.exits.iter().any(|exit| {
         exit.discovered
             && exit.contains(player.pos)
-            && find_exit_blocking_enemy(player.pos, enemies, exit).is_none()
+            && find_exit_blocking_enemy(player.pos, enemies, exit, terrain).is_none()
     })
 }
 
@@ -1537,7 +1626,7 @@ pub fn can_escape_in_terrain(player: &Player, enemies: &[Enemy], terrain: &Terra
     terrain.exits.iter().any(|exit| {
         exit.discovered
             && exit.distance_to(player.pos) <= EXIT_ENTRY_TOLERANCE_M
-            && find_exit_blocking_enemy(player.pos, enemies, exit).is_none()
+            && find_exit_blocking_enemy(player.pos, enemies, exit, terrain).is_none()
     })
 }
 

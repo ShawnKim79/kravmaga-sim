@@ -173,6 +173,63 @@ impl ObstacleRect {
         }
     }
 
+    /// Resolves circle-vs-AABB overlap like [`Self::push_out_circle`], but forbids ejecting
+    /// `pos` outside `[bounds_min, bounds_max]` so perimeter walls never trap entities
+    /// between push-out and bounds clamping.
+    pub fn push_out_circle_in_bounds(
+        &self,
+        pos: Vec2,
+        radius: f32,
+        bounds_min: Vec2,
+        bounds_max: Vec2,
+    ) -> Vec2 {
+        let in_bounds = |p: Vec2| {
+            p.x >= bounds_min.x - 1e-4
+                && p.x <= bounds_max.x + 1e-4
+                && p.y >= bounds_min.y - 1e-4
+                && p.y <= bounds_max.y + 1e-4
+        };
+
+        let closest = self.closest_point(pos);
+        let dx = pos.x - closest.x;
+        let dy = pos.y - closest.y;
+        let dist_sq = dx * dx + dy * dy;
+
+        if dist_sq > 1e-10 {
+            if dist_sq < radius * radius {
+                let dist = dist_sq.sqrt();
+                let radial = Vec2::new(
+                    closest.x + (dx / dist) * radius,
+                    closest.y + (dy / dist) * radius,
+                );
+                if in_bounds(radial) {
+                    return radial;
+                }
+                // Radial push would leave terrain bounds (e.g., outer edge of a perimeter wall);
+                // fall through to select the nearest in-bounds face ejection.
+            } else {
+                return pos;
+            }
+        }
+
+        let candidates = [
+            Vec2::new(self.min.x - radius, pos.y),
+            Vec2::new(self.max.x + radius, pos.y),
+            Vec2::new(pos.x, self.min.y - radius),
+            Vec2::new(pos.x, self.max.y + radius),
+        ];
+
+        if let Some(best) = candidates
+            .into_iter()
+            .filter(|&p| in_bounds(p))
+            .min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos)))
+        {
+            return best;
+        }
+
+        self.push_out_circle(pos, radius)
+    }
+
     /// Exact 2D slab-method intersection test between line segment `a -> b` and this AABB.
     pub fn intersects_segment(&self, a: Vec2, b: Vec2) -> bool {
         self.intersects_segment_expanded(a, b, 0.0)
@@ -280,12 +337,30 @@ impl ExitZone {
         pos.x >= min.x && pos.x <= max.x && pos.y >= min.y && pos.y <= max.y
     }
 
-    /// Euclidean distance from `pos` to the nearest point of this exit zone (`0.0` if inside).
-    pub fn distance_to(&self, pos: Vec2) -> f32 {
+    /// Returns the point inside or on the boundary of this exit zone closest to `pos`.
+    pub fn closest_point(&self, pos: Vec2) -> Vec2 {
         let min = self.min();
         let max = self.max();
-        let closest = Vec2::new(pos.x.clamp(min.x, max.x), pos.y.clamp(min.y, max.y));
-        pos.distance(closest)
+        Vec2::new(pos.x.clamp(min.x, max.x), pos.y.clamp(min.y, max.y))
+    }
+
+    /// Returns a steering target slightly inside this exit zone nearest to `pos`, avoiding
+    /// floating-point boundary stalls on the outer perimeter while still steering directly
+    /// into the nearest lane of a wide exit.
+    pub fn interior_target(&self, pos: Vec2) -> Vec2 {
+        let inset_x = self.half_extents.x.min(0.25);
+        let inset_y = self.half_extents.y.min(0.25);
+        let min = self.min();
+        let max = self.max();
+        Vec2::new(
+            pos.x.clamp(min.x + inset_x, max.x - inset_x),
+            pos.y.clamp(min.y + inset_y, max.y - inset_y),
+        )
+    }
+
+    /// Euclidean distance from `pos` to the nearest point of this exit zone (`0.0` if inside).
+    pub fn distance_to(&self, pos: Vec2) -> f32 {
+        pos.distance(self.closest_point(pos))
     }
 
     /// Euclidean distance from `pos` to the exit zone's center.
@@ -403,13 +478,13 @@ impl TerrainMap {
                         true,
                         true,
                     ),
-                    // Side counter along northwest corner: provides cover without blocking central door lane.
+                    // Side counter flush against North Wall: provides cover without narrow sub-humanoid gap.
                     ObstacleRect::new(
                         12,
                         "Side Counter",
                         ObstacleKind::Furniture,
-                        Vec2::new(-2.50, 1.90),
-                        Vec2::new(-1.10, 2.85),
+                        Vec2::new(-2.50, 2.30),
+                        Vec2::new(-1.10, 3.25),
                         1.05,
                         true,
                         true,
@@ -471,24 +546,24 @@ impl TerrainMap {
                         true,
                         true,
                     ),
-                    // Concrete pillar near north side: blocks movement and LOS/LOF.
+                    // Concrete pillar flush against North Alley Wall: blocks movement and LOS/LOF without narrow gap.
                     ObstacleRect::new(
                         10,
                         "Concrete Pillar",
                         ObstacleKind::Pillar,
-                        Vec2::new(0.40, 0.95),
-                        Vec2::new(1.20, 1.75),
+                        Vec2::new(0.40, 1.15),
+                        Vec2::new(1.20, 1.95),
                         2.40,
                         true,
                         true,
                     ),
-                    // Alley dumpster near south side: hard cover blocking movement and LOS/LOF.
+                    // Alley dumpster flush against South Alley Wall: hard cover without narrow gap.
                     ObstacleRect::new(
                         11,
                         "Alley Dumpster",
                         ObstacleKind::Furniture,
-                        Vec2::new(2.40, -1.80),
-                        Vec2::new(3.80, -0.80),
+                        Vec2::new(2.40, -1.95),
+                        Vec2::new(3.80, -0.95),
                         1.15,
                         true,
                         true,
@@ -573,15 +648,34 @@ impl TerrainMap {
             .any(|obs| obs.blocks_movement && obs.intersects_segment_expanded(from, to, radius))
     }
 
-    /// Pushes `pos` outside all `blocks_movement` obstacles by `radius` meters and clamps to bounds.
+    /// Returns `true` if a body of radius `radius` centered at `pos` penetrates any
+    /// `blocks_movement` obstacle by more than `eps` meters.
+    pub fn penetrates_any_movement_obstacle(&self, pos: Vec2, radius: f32, eps: f32) -> bool {
+        self.obstacles
+            .iter()
+            .any(|obs| obs.blocks_movement && obs.penetrates_body(pos, radius, eps))
+    }
+
+    /// Pushes `pos` outside all `blocks_movement` obstacles by `radius` meters and clamps to bounds,
+    /// forbidding outward ejection across outer map boundaries.
     pub fn push_out_of_obstacles(&self, mut pos: Vec2, radius: f32) -> Vec2 {
-        for _ in 0..3 {
+        pos = self.clamp_to_bounds(pos);
+        for _ in 0..6 {
+            let before = pos;
             for obs in &self.obstacles {
                 if obs.blocks_movement {
-                    pos = obs.push_out_circle(pos, radius);
+                    pos = obs.push_out_circle_in_bounds(
+                        pos,
+                        radius,
+                        self.bounds_min,
+                        self.bounds_max,
+                    );
                 }
             }
             pos = self.clamp_to_bounds(pos);
+            if pos.distance(before) <= 1e-6 {
+                break;
+            }
         }
         pos
     }
@@ -709,5 +803,105 @@ mod tests {
         assert!(!exit.contains(Vec2::new(-3.0, 0.0)));
         assert!((exit.distance_to(Vec2::new(-4.0, 0.0))).abs() < 1e-5);
         assert!((exit.distance_to(Vec2::new(-2.5, 0.0)) - 1.0).abs() < 1e-5);
+        assert_eq!(exit.closest_point(Vec2::new(-2.5, 0.25)), Vec2::new(-3.5, 0.25));
+    }
+
+    #[test]
+    fn outer_wall_push_out_never_traps_entity_inside_wall_or_out_of_bounds() {
+        let cases = [
+            (
+                TerrainPreset::AlleyDeadEnd,
+                vec![
+                    Vec2::new(0.0, 2.15),   // past North Alley Wall midline (2.075)
+                    Vec2::new(0.0, 2.20),   // on outer North bound
+                    Vec2::new(0.0, 2.50),   // beyond outer North bound
+                    Vec2::new(0.0, -2.15),  // past South Alley Wall midline
+                    Vec2::new(-6.45, 0.0),  // past Dead-End Back Wall midline
+                    Vec2::new(-6.50, 2.20), // NW outer corner
+                    Vec2::new(0.80, 1.85),  // inside flush Concrete Pillar near North Wall
+                    Vec2::new(3.00, -1.85), // inside flush Alley Dumpster near South Wall
+                ],
+            ),
+            (
+                TerrainPreset::RoomWithDoor,
+                vec![
+                    Vec2::new(0.0, 3.45),   // past North Wall midline
+                    Vec2::new(0.0, 3.50),   // on outer North bound
+                    Vec2::new(4.45, 0.0),   // past East Wall midline
+                    Vec2::new(4.50, 3.50),  // NE outer corner
+                    Vec2::new(-4.45, 2.0),  // past West Wall North midline
+                    Vec2::new(-4.45, -2.0), // past West Wall South midline
+                    Vec2::new(-1.80, 3.10), // inside flush Side Counter near North Wall
+                ],
+            ),
+        ];
+
+        for (preset, probes) in cases {
+            let terrain = TerrainMap::from_preset(preset);
+            for probe in probes {
+                let resolved = terrain.push_out_of_obstacles(probe, ENTITY_COLLISION_RADIUS_M);
+                assert!(
+                    terrain.contains_bounds_with_eps(resolved, 1e-4),
+                    "{preset:?}: push_out({probe:?}) = {resolved:?} left bounds"
+                );
+                assert!(
+                    !terrain.penetrates_any_movement_obstacle(
+                        resolved,
+                        ENTITY_COLLISION_RADIUS_M,
+                        1e-3
+                    ),
+                    "{preset:?}: push_out({probe:?}) = {resolved:?} still penetrates a solid obstacle"
+                );
+                let second = terrain.push_out_of_obstacles(resolved, ENTITY_COLLISION_RADIUS_M);
+                assert!(
+                    second.distance(resolved) < 1e-4,
+                    "{preset:?}: push_out must stabilize cleanly (first={resolved:?}, second={second:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preset_obstacles_have_no_sub_humanoid_narrow_gaps() {
+        const MIN_NAVIGABLE_GAP_M: f32 = 0.70;
+        const FLUSH_EPS_M: f32 = 1e-4;
+
+        for preset in TerrainPreset::ALL {
+            let terrain = TerrainMap::from_preset(preset);
+            let solid: Vec<&ObstacleRect> = terrain
+                .obstacles
+                .iter()
+                .filter(|o| o.blocks_movement)
+                .collect();
+            for i in 0..solid.len() {
+                for j in (i + 1)..solid.len() {
+                    let a = solid[i];
+                    let b = solid[j];
+                    let x_overlap = a.min.x < b.max.x - FLUSH_EPS_M
+                        && b.min.x < a.max.x - FLUSH_EPS_M;
+                    let y_overlap = a.min.y < b.max.y - FLUSH_EPS_M
+                        && b.min.y < a.max.y - FLUSH_EPS_M;
+
+                    if x_overlap && !y_overlap {
+                        let gap_y = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
+                        assert!(
+                            gap_y <= FLUSH_EPS_M || gap_y >= MIN_NAVIGABLE_GAP_M - 1e-4,
+                            "{preset:?}: narrow vertical gap {gap_y:.2}m between '{}' and '{}'",
+                            a.label,
+                            b.label
+                        );
+                    }
+                    if y_overlap && !x_overlap {
+                        let gap_x = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0);
+                        assert!(
+                            gap_x <= FLUSH_EPS_M || gap_x >= MIN_NAVIGABLE_GAP_M - 1e-4,
+                            "{preset:?}: narrow horizontal gap {gap_x:.2}m between '{}' and '{}'",
+                            a.label,
+                            b.label
+                        );
+                    }
+                }
+            }
+        }
     }
 }

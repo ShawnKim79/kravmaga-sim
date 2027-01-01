@@ -278,6 +278,19 @@ impl SimulationWorld {
             let dist = self.player.pos.distance(self.enemies[idx].pos);
             let hp_before = self.enemies[idx].hp;
             let prev_state = enemy_state_label(&self.enemies[idx].state);
+            if !self.terrain.has_line_of_sight(self.player.pos, self.enemies[idx].pos) {
+                self.push_log(CombatEvent::PlayerStrikeResolved {
+                    target_id,
+                    zone,
+                    after_feint,
+                    distance_m: Some(dist),
+                    resolution: StrikeResolution::OutOfRange,
+                    enemy_hp_before: Some(hp_before),
+                    enemy_hp_after: Some(hp_before),
+                });
+                self.audit_anomalies();
+                return StrikeResolution::OutOfRange;
+            }
             let res = combat::resolve_player_strike(
                 &self.player,
                 &mut self.enemies[idx],
@@ -366,13 +379,28 @@ impl SimulationWorld {
             let dist = self.player.pos.distance(pos_before);
             let hp_before = self.enemies[idx].hp;
             let prev_state = enemy_state_label(&self.enemies[idx].state);
+            if !self.terrain.has_line_of_sight(self.player.pos, pos_before) {
+                self.push_log(CombatEvent::PlayerKravStrikeResolved {
+                    target_id,
+                    technique,
+                    after_feint,
+                    distance_m: Some(dist),
+                    resolution: StrikeResolution::OutOfRange,
+                    enemy_hp_before: Some(hp_before),
+                    enemy_hp_after: Some(hp_before),
+                    knockback_m: 0.0,
+                });
+                self.audit_anomalies();
+                return StrikeResolution::OutOfRange;
+            }
             let res = combat::resolve_player_krav_strike(
                 &self.player,
                 &mut self.enemies[idx],
                 technique,
                 after_feint,
             );
-            let raw_knockback_m = pos_before.distance(self.enemies[idx].pos);
+            let desired_after_kb = self.enemies[idx].pos;
+            let raw_knockback_m = pos_before.distance(desired_after_kb);
             if raw_knockback_m > 0.0 {
                 let obstacles: Vec<Vec2> = self
                     .enemies
@@ -383,14 +411,17 @@ impl SimulationWorld {
                     .collect();
                 self.enemies[idx].pos = combat::move_with_terrain_collision(
                     pos_before,
-                    self.enemies[idx].pos,
+                    desired_after_kb,
                     &obstacles,
                     combat::MIN_COMBAT_DISTANCE_M,
                     &self.terrain,
                 );
             }
             let knockback_m = pos_before.distance(self.enemies[idx].pos);
-            if raw_knockback_m > 0.0 && knockback_m + 1e-3 < raw_knockback_m {
+            if raw_knockback_m > 0.0
+                && (knockback_m + 1e-3 < raw_knockback_m
+                    || self.enemies[idx].pos.distance(desired_after_kb) > 1e-3)
+            {
                 if let Some(slide) = self.enemies[idx].knockback_slide.as_mut() {
                     slide.collided_on_impact = true;
                 }
@@ -475,6 +506,17 @@ impl SimulationWorld {
             let dist = self.player.pos.distance(self.enemies[idx].pos);
             let hp_before = self.enemies[idx].hp;
             let prev_state = enemy_state_label(&self.enemies[idx].state);
+            if !self.terrain.has_line_of_sight(self.player.pos, self.enemies[idx].pos) {
+                self.push_log(CombatEvent::PlayerGrappleResolved {
+                    target_id,
+                    distance_m: Some(dist),
+                    resolution: GrappleResolution::OutOfRange,
+                    enemy_hp_before: Some(hp_before),
+                    enemy_hp_after: Some(hp_before),
+                });
+                self.audit_anomalies();
+                return GrappleResolution::OutOfRange;
+            }
             let res = combat::resolve_player_grapple(&self.player, &mut self.enemies[idx]);
             let hp_after = self.enemies[idx].hp;
             let next_state = enemy_state_label(&self.enemies[idx].state);
@@ -518,6 +560,19 @@ impl SimulationWorld {
             let dist = self.player.pos.distance(self.enemies[idx].pos);
             let weapon_before = self.enemies[idx].profile.weapon;
             let prev_state = enemy_state_label(&self.enemies[idx].state);
+            if !self.terrain.has_line_of_sight(self.player.pos, self.enemies[idx].pos) {
+                let profile_after = self.enemies[idx].profile;
+                self.push_log(CombatEvent::PlayerDisarmResolved {
+                    target_id,
+                    enemy_profile: profile_after,
+                    weapon_before,
+                    weapon_after: weapon_before,
+                    distance_m: Some(dist),
+                    resolution: DisarmResolution::OutOfRange,
+                });
+                self.audit_anomalies();
+                return DisarmResolution::OutOfRange;
+            }
             let res = combat::resolve_player_disarm(&self.player, &mut self.enemies[idx]);
             let profile_after = self.enemies[idx].profile;
             let weapon_after = profile_after.weapon;
@@ -700,6 +755,11 @@ impl SimulationWorld {
         zone: StrikeZone,
         after_feint: bool,
     ) -> StrikeResolution {
+        if let Some(enemy) = self.enemies.iter().find(|e| e.id == target_id) {
+            if !self.terrain.has_line_of_sight(self.player.pos, enemy.pos) {
+                return self.resolve_player_strike(target_id, zone, after_feint);
+            }
+        }
         let cmd = PlayerCommand::Strike { target_id, zone };
         if let Some(chance) = self.command_success_chance_pct(&cmd) {
             if self.next_roll_pct() > chance {
@@ -735,6 +795,11 @@ impl SimulationWorld {
         technique: StrikeTechnique,
         after_feint: bool,
     ) -> StrikeResolution {
+        if let Some(enemy) = self.enemies.iter().find(|e| e.id == target_id) {
+            if !self.terrain.has_line_of_sight(self.player.pos, enemy.pos) {
+                return self.resolve_player_krav_strike(target_id, technique, after_feint);
+            }
+        }
         let cmd = PlayerCommand::KravStrike {
             target_id,
             technique,
@@ -769,6 +834,11 @@ impl SimulationWorld {
 
     /// Probabilistic grapple resolution used during live timeline progression.
     pub fn resolve_player_grapple_probabilistic(&mut self, target_id: EntityId) -> GrappleResolution {
+        if let Some(enemy) = self.enemies.iter().find(|e| e.id == target_id) {
+            if !self.terrain.has_line_of_sight(self.player.pos, enemy.pos) {
+                return self.resolve_player_grapple(target_id);
+            }
+        }
         let cmd = PlayerCommand::Grapple { target_id };
         if let Some(chance) = self.command_success_chance_pct(&cmd) {
             if self.next_roll_pct() > chance {
@@ -812,7 +882,9 @@ impl SimulationWorld {
             return self.resolve_player_disarm(target_id);
         }
         let dist = self.player.pos.distance(enemy.pos);
-        if dist > enemy.profile.weapon.spec().disarm_range_m {
+        if dist > enemy.profile.weapon.spec().disarm_range_m
+            || !self.terrain.has_line_of_sight(self.player.pos, enemy.pos)
+        {
             return self.resolve_player_disarm(target_id);
         }
 
