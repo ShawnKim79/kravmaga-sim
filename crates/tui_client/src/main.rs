@@ -15,6 +15,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use game_core::combat::GameOutcome;
+use game_core::terrain::TerrainPreset;
 use game_core::timeline::{DecisionPoint, PlayerCommand, TICKS_PER_SECOND};
 use game_core::SimulationWorld;
 use i18n::{I18n, Locale};
@@ -25,6 +26,7 @@ use ratatui::Terminal;
 /// Continuous real-time Active-Pause state wrapper for the console TUI loop.
 struct TuiSession {
     world: SimulationWorld,
+    terrain_preset: TerrainPreset,
     selected_idx: usize,
     replay_cursor: usize,
     rts_paused: bool,
@@ -34,8 +36,10 @@ struct TuiSession {
 impl TuiSession {
     fn new(world: SimulationWorld) -> Self {
         let ongoing = world.outcome == GameOutcome::Ongoing;
+        let terrain_preset = world.terrain.preset;
         Self {
             world,
+            terrain_preset,
             selected_idx: 0,
             replay_cursor: 0,
             rts_paused: !ongoing,
@@ -43,12 +47,26 @@ impl TuiSession {
         }
     }
 
+    fn new_with_terrain(preset: TerrainPreset) -> Self {
+        Self::new(SimulationWorld::preset_scenario_with_terrain(3, preset))
+    }
+
     fn reset(&mut self) {
-        self.world = SimulationWorld::default_1v3_scenario();
+        self.world = SimulationWorld::preset_scenario_with_terrain(3, self.terrain_preset);
         self.selected_idx = 0;
         self.replay_cursor = 0;
         self.rts_paused = false;
         self.last_decision = None;
+    }
+
+    fn cycle_terrain(&mut self) -> TerrainPreset {
+        self.terrain_preset = match self.terrain_preset {
+            TerrainPreset::OpenField => TerrainPreset::RoomWithDoor,
+            TerrainPreset::RoomWithDoor => TerrainPreset::AlleyDeadEnd,
+            TerrainPreset::AlleyDeadEnd => TerrainPreset::OpenField,
+        };
+        self.reset();
+        self.terrain_preset
     }
 
     fn toggle_pause(&mut self) {
@@ -111,7 +129,9 @@ impl TuiSession {
 }
 
 fn main() -> io::Result<()> {
-    let initial_locale = parse_cli_locale().unwrap_or(Locale::Ko);
+    let args: Vec<String> = env::args().skip(1).collect();
+    let initial_locale = parse_cli_locale_from(&args).unwrap_or(Locale::Ko);
+    let initial_terrain = parse_cli_terrain_from(&args).unwrap_or(TerrainPreset::OpenField);
     let mut i18n = I18n::load(initial_locale);
 
     enable_raw_mode()?;
@@ -120,7 +140,7 @@ fn main() -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run_app(&mut terminal, &mut i18n);
+    let res = run_app(&mut terminal, &mut i18n, initial_terrain);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -129,12 +149,12 @@ fn main() -> io::Result<()> {
     res
 }
 
-fn parse_cli_locale() -> Option<Locale> {
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+fn parse_cli_locale_from(args: &[String]) -> Option<Locale> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if arg == "--lang" {
-            if let Some(val) = args.next() {
-                return Locale::from_arg(&val);
+            if let Some(val) = iter.next() {
+                return Locale::from_arg(val);
             }
         } else if let Some(val) = arg.strip_prefix("--lang=") {
             return Locale::from_arg(val);
@@ -143,11 +163,37 @@ fn parse_cli_locale() -> Option<Locale> {
     None
 }
 
+fn parse_terrain_arg(val: &str) -> Option<TerrainPreset> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "open" | "open_field" | "openfield" | "field" => Some(TerrainPreset::OpenField),
+        "room" | "room_with_door" | "roomwithdoor" | "door" => Some(TerrainPreset::RoomWithDoor),
+        "alley" | "alley_dead_end" | "alleydeadend" | "deadend" => {
+            Some(TerrainPreset::AlleyDeadEnd)
+        }
+        _ => None,
+    }
+}
+
+fn parse_cli_terrain_from(args: &[String]) -> Option<TerrainPreset> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--terrain" {
+            if let Some(val) = iter.next() {
+                return parse_terrain_arg(val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--terrain=") {
+            return parse_terrain_arg(val);
+        }
+    }
+    None
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     i18n: &mut I18n,
+    initial_terrain: TerrainPreset,
 ) -> io::Result<()> {
-    let mut session = TuiSession::new(SimulationWorld::default_1v3_scenario());
+    let mut session = TuiSession::new_with_terrain(initial_terrain);
     let mut logger = SessionLogger::default_logs_dir()?;
     logger.sync_world(&session.world)?;
     let tick_poll = Duration::from_millis(1000 / TICKS_PER_SECOND);
@@ -192,6 +238,14 @@ fn run_app(
 
                 if matches!(key.code, KeyCode::Char('L') | KeyCode::Tab) {
                     i18n.toggle();
+                    continue;
+                }
+
+                if matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+                    logger.finalize(&session.world)?;
+                    session.cycle_terrain();
+                    logger = SessionLogger::default_logs_dir()?;
+                    logger.sync_world(&session.world)?;
                     continue;
                 }
 
@@ -300,5 +354,39 @@ mod tests {
             "When run_until_decision returns paused_at: None, TUI must remain in real-time flow"
         );
         assert!(session.tick_realtime());
+    }
+
+    #[test]
+    fn cli_terrain_parser_and_session_cycle_terrain_work() {
+        assert_eq!(parse_cli_terrain_from(&[]), None);
+        assert_eq!(
+            parse_cli_terrain_from(&["--terrain".to_string(), "open".to_string()]),
+            Some(TerrainPreset::OpenField)
+        );
+        assert_eq!(
+            parse_cli_terrain_from(&["--terrain=room".to_string()]),
+            Some(TerrainPreset::RoomWithDoor)
+        );
+        assert_eq!(
+            parse_cli_terrain_from(&["--terrain".to_string(), "alley".to_string()]),
+            Some(TerrainPreset::AlleyDeadEnd)
+        );
+
+        let mut session = TuiSession::new_with_terrain(TerrainPreset::OpenField);
+        assert_eq!(session.world.terrain.preset, TerrainPreset::OpenField);
+
+        assert_eq!(session.cycle_terrain(), TerrainPreset::RoomWithDoor);
+        assert_eq!(session.world.terrain.preset, TerrainPreset::RoomWithDoor);
+        assert!(session.world.terrain.has_exits());
+
+        // Reset preserves current terrain preset
+        session.reset();
+        assert_eq!(session.world.terrain.preset, TerrainPreset::RoomWithDoor);
+
+        assert_eq!(session.cycle_terrain(), TerrainPreset::AlleyDeadEnd);
+        assert_eq!(session.world.terrain.preset, TerrainPreset::AlleyDeadEnd);
+
+        assert_eq!(session.cycle_terrain(), TerrainPreset::OpenField);
+        assert_eq!(session.world.terrain.preset, TerrainPreset::OpenField);
     }
 }

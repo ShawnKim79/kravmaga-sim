@@ -7,15 +7,21 @@ use std::fs;
 
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use game_core::combat::GameOutcome;
+use game_core::fov::relative_bearing_deg;
 use game_core::state::EntityId;
+use game_core::terrain::{TerrainMap, TerrainPreset};
 use game_core::timeline::PlayerCommand;
 
 use crate::model::EnemyVisualRoot;
 use crate::scene::MainSceneCamera;
 use crate::state::{
-    format_anomaly, format_command_with_chance, format_enemy_overhead_tag, format_enemy_profile,
-    format_enemy_state, format_outcome, format_player_state, ClientState, HudSnapshot,
-    LiveCameraMode, ReplayCameraMode, UiLocale,
+    find_replay_exit_blocking_enemy, format_anomaly, format_attrition_status,
+    format_command_with_chance, format_direction, format_enemy_overhead_tag, format_enemy_profile,
+    format_enemy_state, format_exit_kind, format_outcome, format_player_state,
+    format_terrain_exit_hud, format_terrain_objective, format_terrain_preset, format_terrain_short,
+    relative_direction_from_bearing, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode,
+    UiLocale,
 };
 
 const COMMAND_ROW_STRIDE_PX: f32 = 38.0;
@@ -44,11 +50,16 @@ pub enum HudTextSlot {
     LeftTitle,
     PlayerStateSummary,
     PresetRowLabel,
+    TerrainRowLabel,
+    TerrainBtnOpenLabel,
+    TerrainBtnRoomLabel,
+    TerrainBtnAlleyLabel,
     VisibleThreatsBody,
     FooterLegend,
     TopStatsLine,
     EscapeBadge,
     HealthBadge,
+    TerrainExitSummary,
     AnomalyDetails,
     BlindLeft,
     BlindRear,
@@ -75,6 +86,11 @@ pub enum HudTextSlot {
     ReplayControlsHint,
     TitleSubtitle,
     TitlePresetHint,
+    TitleTerrainHint,
+    TitleTerrainOpenLabel,
+    TitleTerrainRoomLabel,
+    TitleTerrainAlleyLabel,
+    TitleTerrainObjective,
     TitleStartBtnLabel,
     TitleLocaleBtnLabel,
     TitleQuitBtnLabel,
@@ -86,6 +102,7 @@ pub enum HudTextSlot {
 pub enum HudBoxSlot {
     EscapeBadge,
     HealthBadge,
+    TerrainExitBox,
     BlindLeft,
     BlindRear,
     BlindRight,
@@ -106,6 +123,12 @@ pub struct GameplayHudPanel;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TitlePresetButton {
     pub count: usize,
+}
+
+/// Interactive terrain preset button on the Title screen (`OpenField`, `RoomWithDoor`, `AlleyDeadEnd`).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleTerrainButton {
+    pub preset: TerrainPreset,
 }
 
 /// Interactive action buttons on the Title screen.
@@ -130,6 +153,12 @@ pub struct CommandButtonItem {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetButtonItem {
     pub count: usize,
+}
+
+/// Interactive in-game restart terrain preset button (`OpenField`, `RoomWithDoor`, `AlleyDeadEnd`).
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainButtonItem {
+    pub preset: TerrainPreset,
 }
 
 /// Interactive replay control buttons shown when `GameOutcome != Ongoing`.
@@ -347,6 +376,71 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                 }
             });
 
+            // Terrain preset row: Open / Room / Alley (clickable + F4/F5/F6)
+            left.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    HudTextSlot::TerrainRowLabel,
+                    Text::new("Map:"),
+                    TextFont {
+                        font: font.clone(),
+                        font_size: 12.2,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.76, 0.85, 0.95)),
+                ));
+                for (preset, slot, fallback) in [
+                    (
+                        TerrainPreset::OpenField,
+                        HudTextSlot::TerrainBtnOpenLabel,
+                        "Open (F4)",
+                    ),
+                    (
+                        TerrainPreset::RoomWithDoor,
+                        HudTextSlot::TerrainBtnRoomLabel,
+                        "Room (F5)",
+                    ),
+                    (
+                        TerrainPreset::AlleyDeadEnd,
+                        HudTextSlot::TerrainBtnAlleyLabel,
+                        "Alley (F6)",
+                    ),
+                ] {
+                    row.spawn((
+                        Button,
+                        TerrainButtonItem { preset },
+                        Node {
+                            flex_grow: 1.0,
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(4.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88)),
+                        BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70)),
+                        BorderRadius::all(Val::Px(5.0)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            slot,
+                            Text::new(fallback),
+                            TextFont {
+                                font: font.clone(),
+                                font_size: 11.6,
+                                ..default()
+                            },
+                            TextColor(Color::WHITE),
+                        ));
+                    });
+                }
+            });
+
             // IN_FOV threat summary card
             left.spawn((
                 Node {
@@ -500,6 +594,34 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                                 TextColor(Color::WHITE),
                             ));
                         });
+                });
+
+            // Terrain, Exit Discovery (before/after), & Attrition Tactical Card
+            right
+                .spawn((
+                    HudBoxSlot::TerrainExitBox,
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.08, 0.12, 0.18, 0.90)),
+                    BorderColor(Color::srgba(0.26, 0.44, 0.64, 0.80)),
+                    BorderRadius::all(Val::Px(6.0)),
+                    Visibility::Visible,
+                ))
+                .with_children(|card| {
+                    card.spawn((
+                        HudTextSlot::TerrainExitSummary,
+                        Text::new(""),
+                        TextFont {
+                            font: font.clone(),
+                            font_size: 12.1,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.88, 0.94, 0.99)),
+                    ));
                 });
 
             // Pinned anomaly details (shown when !is_healthy)
@@ -791,16 +913,16 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(50.0),
                 top: Val::Percent(50.0),
-                width: Val::Px(460.0),
+                width: Val::Px(500.0),
                 margin: UiRect {
-                    left: Val::Px(-230.0),
-                    top: Val::Px(-200.0),
+                    left: Val::Px(-250.0),
+                    top: Val::Px(-265.0),
                     ..default()
                 },
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                padding: UiRect::all(Val::Px(24.0)),
-                row_gap: Val::Px(14.0),
+                padding: UiRect::all(Val::Px(22.0)),
+                row_gap: Val::Px(11.0),
                 border: UiRect::all(Val::Px(2.0)),
                 ..default()
             },
@@ -879,6 +1001,82 @@ pub fn setup_hud(mut commands: Commands, ui_font: Res<UiFontHandle>) {
                         });
                     }
                 });
+
+            title.spawn((
+                HudTextSlot::TitleTerrainHint,
+                Text::new("Select Terrain (4 / 5 / 6)"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 13.5,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.90, 0.94, 0.98)),
+            ));
+
+            title
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (preset, slot, fallback) in [
+                        (
+                            TerrainPreset::OpenField,
+                            HudTextSlot::TitleTerrainOpenLabel,
+                            "Open Field",
+                        ),
+                        (
+                            TerrainPreset::RoomWithDoor,
+                            HudTextSlot::TitleTerrainRoomLabel,
+                            "Room w/ Door",
+                        ),
+                        (
+                            TerrainPreset::AlleyDeadEnd,
+                            HudTextSlot::TitleTerrainAlleyLabel,
+                            "Dead-End Alley",
+                        ),
+                    ] {
+                        row.spawn((
+                            Button,
+                            TitleTerrainButton { preset },
+                            Node {
+                                width: Val::Px(142.0),
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(9.0)),
+                                border: UiRect::all(Val::Px(2.0)),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95)),
+                            BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85)),
+                            BorderRadius::all(Val::Px(6.0)),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                slot,
+                                Text::new(fallback),
+                                TextFont {
+                                    font: font.clone(),
+                                    font_size: 13.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                    }
+                });
+
+            title.spawn((
+                HudTextSlot::TitleTerrainObjective,
+                Text::new(""),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 12.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.62, 0.88, 0.78)),
+            ));
 
             title
                 .spawn((
@@ -1061,6 +1259,26 @@ pub fn handle_keyboard_and_scroll_input(
                 return;
             }
         }
+        for (key, terrain) in [
+            (KeyCode::Digit4, TerrainPreset::OpenField),
+            (KeyCode::F4, TerrainPreset::OpenField),
+            (KeyCode::Digit5, TerrainPreset::RoomWithDoor),
+            (KeyCode::F5, TerrainPreset::RoomWithDoor),
+            (KeyCode::Digit6, TerrainPreset::AlleyDeadEnd),
+            (KeyCode::F6, TerrainPreset::AlleyDeadEnd),
+        ] {
+            if keys.just_pressed(key) {
+                client.select_title_terrain(terrain);
+                return;
+            }
+        }
+        if keys.just_pressed(KeyCode::ArrowUp)
+            || keys.just_pressed(KeyCode::ArrowDown)
+            || keys.just_pressed(KeyCode::KeyT)
+        {
+            client.cycle_terrain_preset();
+            return;
+        }
         if keys.just_pressed(KeyCode::ArrowLeft) {
             let next = if client.enemy_count_preset <= 1 {
                 3
@@ -1115,6 +1333,20 @@ pub fn handle_keyboard_and_scroll_input(
     for (key, preset_count) in [(KeyCode::F1, 1), (KeyCode::F2, 2), (KeyCode::F3, 3)] {
         if keys.just_pressed(key) {
             client.restart_with_preset(preset_count);
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
+    }
+
+    for (key, terrain) in [
+        (KeyCode::F4, TerrainPreset::OpenField),
+        (KeyCode::F5, TerrainPreset::RoomWithDoor),
+        (KeyCode::F6, TerrainPreset::AlleyDeadEnd),
+    ] {
+        if keys.just_pressed(key) {
+            client.restart_with_terrain(terrain);
             if let Ok(mut sp) = scroll_q.get_single_mut() {
                 sp.offset_y = 0.0;
             }
@@ -1371,9 +1603,11 @@ pub fn handle_hud_button_interactions(
     ui_font: Option<Res<UiFontHandle>>,
     mut app_exit: EventWriter<AppExit>,
     title_presets: Query<(&Interaction, &TitlePresetButton), Changed<Interaction>>,
+    title_terrains: Query<(&Interaction, &TitleTerrainButton), Changed<Interaction>>,
     title_actions: Query<(&Interaction, &TitleActionButton), Changed<Interaction>>,
     cmd_buttons: Query<(&Interaction, &CommandButtonItem), Changed<Interaction>>,
     preset_buttons: Query<(&Interaction, &PresetButtonItem), Changed<Interaction>>,
+    terrain_buttons: Query<(&Interaction, &TerrainButtonItem), Changed<Interaction>>,
     replay_buttons: Query<(&Interaction, &ReplayActionButton), Changed<Interaction>>,
     mut scroll_q: Query<&mut ScrollPosition, With<CommandScrollContainer>>,
     cam_q: Query<&Transform, With<MainSceneCamera>>,
@@ -1381,6 +1615,13 @@ pub fn handle_hud_button_interactions(
     for (interaction, preset) in &title_presets {
         if *interaction == Interaction::Pressed {
             client.select_title_preset(preset.count);
+            return;
+        }
+    }
+
+    for (interaction, terrain) in &title_terrains {
+        if *interaction == Interaction::Pressed {
+            client.select_title_terrain(terrain.preset);
             return;
         }
     }
@@ -1416,6 +1657,16 @@ pub fn handle_hud_button_interactions(
     for (interaction, preset) in &preset_buttons {
         if *interaction == Interaction::Pressed {
             client.restart_with_preset(preset.count);
+            if let Ok(mut sp) = scroll_q.get_single_mut() {
+                sp.offset_y = 0.0;
+            }
+            return;
+        }
+    }
+
+    for (interaction, terrain) in &terrain_buttons {
+        if *interaction == Interaction::Pressed {
+            client.restart_with_terrain(terrain.preset);
             if let Ok(mut sp) = scroll_q.get_single_mut() {
                 sp.offset_y = 0.0;
             }
@@ -1590,6 +1841,7 @@ pub fn sync_command_menu_buttons(
                         format_command_with_chance(&client.world, cmd, client.locale)
                     );
                     let is_escape = matches!(cmd, PlayerCommand::Escape);
+                    let is_move_exit = matches!(cmd, PlayerCommand::MoveTowardExit { .. });
                     let is_disarm = matches!(cmd, PlayerCommand::Disarm { .. });
                     list.spawn((
                         Button,
@@ -1616,6 +1868,8 @@ pub fn sync_command_menu_buttons(
                             },
                             TextColor(if is_escape {
                                 Color::srgb(0.45, 1.0, 0.68)
+                            } else if is_move_exit {
+                                Color::srgb(0.38, 0.96, 0.88)
                             } else if is_disarm {
                                 Color::srgb(1.0, 0.78, 0.32)
                             } else {
@@ -1665,14 +1919,24 @@ pub fn sync_hud_panels(
         (&HudBoxSlot, &mut BackgroundColor, &mut BorderColor, &mut Visibility),
         Without<GameplayHudPanel>,
     >,
-    mut preset_btns: Query<
-        (&PresetButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
-        (With<Button>, Without<HudBoxSlot>, Without<TitlePresetButton>),
-    >,
-    mut title_preset_btns: Query<
-        (&TitlePresetButton, &Interaction, &mut BackgroundColor, &mut BorderColor),
-        (With<Button>, Without<HudBoxSlot>, Without<PresetButtonItem>),
-    >,
+    mut btn_styles: ParamSet<(
+        Query<
+            (&PresetButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
+            (With<Button>, Without<HudBoxSlot>),
+        >,
+        Query<
+            (&TitlePresetButton, &Interaction, &mut BackgroundColor, &mut BorderColor),
+            (With<Button>, Without<HudBoxSlot>),
+        >,
+        Query<
+            (&TerrainButtonItem, &Interaction, &mut BackgroundColor, &mut BorderColor),
+            (With<Button>, Without<HudBoxSlot>),
+        >,
+        Query<
+            (&TitleTerrainButton, &Interaction, &mut BackgroundColor, &mut BorderColor),
+            (With<Button>, Without<HudBoxSlot>),
+        >,
+    )>,
 ) {
     let locale = client.locale;
     let snap = HudSnapshot::from_world(&client.world, locale);
@@ -1688,7 +1952,7 @@ pub fn sync_hud_panels(
         panel_vis.set_if_neq(desired_panel_vis);
     }
 
-    for (preset, interaction, mut bg, mut border) in &mut title_preset_btns {
+    for (preset, interaction, mut bg, mut border) in &mut btn_styles.p1() {
         let is_active = preset.count == client.enemy_count_preset;
         let (next_bg, next_border) = match (*interaction, is_active) {
             (Interaction::Pressed, _) => (
@@ -1713,7 +1977,7 @@ pub fn sync_hud_panels(
     }
 
     // Highlight active opponent-count preset button
-    for (preset, interaction, mut bg, mut border) in &mut preset_btns {
+    for (preset, interaction, mut bg, mut border) in &mut btn_styles.p0() {
         let is_active = preset.count == client.enemy_count_preset;
         let (next_bg, next_border) = match (*interaction, is_active) {
             (Interaction::Pressed, _) => (
@@ -1737,6 +2001,56 @@ pub fn sync_hud_panels(
         border.set_if_neq(next_border);
     }
 
+    // Highlight active in-game terrain preset button
+    for (terrain_btn, interaction, mut bg, mut border) in &mut btn_styles.p2() {
+        let is_active = terrain_btn.preset == client.terrain_preset;
+        let (next_bg, next_border) = match (*interaction, is_active) {
+            (Interaction::Pressed, _) => (
+                BackgroundColor(Color::srgba(0.22, 0.58, 0.46, 0.98)),
+                BorderColor(Color::srgb(0.85, 1.0, 0.92)),
+            ),
+            (_, true) => (
+                BackgroundColor(Color::srgba(0.14, 0.44, 0.36, 0.98)),
+                BorderColor(Color::srgb(0.32, 0.94, 0.66)),
+            ),
+            (Interaction::Hovered, false) => (
+                BackgroundColor(Color::srgba(0.14, 0.24, 0.32, 0.94)),
+                BorderColor(Color::srgba(0.42, 0.72, 0.78, 0.90)),
+            ),
+            (Interaction::None, false) => (
+                BackgroundColor(Color::srgba(0.09, 0.13, 0.20, 0.88)),
+                BorderColor(Color::srgba(0.22, 0.32, 0.44, 0.70)),
+            ),
+        };
+        bg.set_if_neq(next_bg);
+        border.set_if_neq(next_border);
+    }
+
+    // Highlight active title terrain preset button
+    for (terrain_btn, interaction, mut bg, mut border) in &mut btn_styles.p3() {
+        let is_active = terrain_btn.preset == client.terrain_preset;
+        let (next_bg, next_border) = match (*interaction, is_active) {
+            (Interaction::Pressed, _) => (
+                BackgroundColor(Color::srgba(0.22, 0.58, 0.46, 0.98)),
+                BorderColor(Color::srgb(0.85, 1.0, 0.92)),
+            ),
+            (_, true) => (
+                BackgroundColor(Color::srgba(0.14, 0.44, 0.36, 0.98)),
+                BorderColor(Color::srgb(0.32, 0.94, 0.66)),
+            ),
+            (Interaction::Hovered, false) => (
+                BackgroundColor(Color::srgba(0.16, 0.24, 0.36, 0.95)),
+                BorderColor(Color::srgb(0.48, 0.78, 0.84)),
+            ),
+            (Interaction::None, false) => (
+                BackgroundColor(Color::srgba(0.11, 0.16, 0.24, 0.95)),
+                BorderColor(Color::srgba(0.30, 0.42, 0.56, 0.85)),
+            ),
+        };
+        bg.set_if_neq(next_bg);
+        border.set_if_neq(next_border);
+    }
+
     // Update styled badge containers & edge indicators (only mutate on actual change)
     for (slot, mut bg_comp, mut border_comp, mut vis_comp) in &mut boxes {
         let mut next_bg = *bg_comp;
@@ -1747,12 +2061,62 @@ pub fn sync_hud_panels(
         let vis = &mut next_vis;
         match *slot {
             HudBoxSlot::EscapeBadge => {
-                if snap.escape_unlocked {
+                if snap.outcome == GameOutcome::VictoryEscape {
+                    *bg = BackgroundColor(Color::srgba(0.12, 0.56, 0.32, 0.98));
+                    *border = BorderColor(Color::srgb(0.55, 1.0, 0.72));
+                } else if snap.escape_unlocked {
                     *bg = BackgroundColor(Color::srgba(0.10, 0.46, 0.26, 0.96));
                     *border = BorderColor(Color::srgb(0.32, 0.98, 0.62));
                 } else {
                     *bg = BackgroundColor(Color::srgba(0.14, 0.17, 0.23, 0.88));
                     *border = BorderColor(Color::srgba(0.32, 0.38, 0.46, 0.80));
+                }
+            }
+            HudBoxSlot::TerrainExitBox => {
+                let (any_discovered, any_blocked, active_attrition) = if in_replay {
+                    if let Some(frame) = client.active_replay_frame() {
+                        let terrain_owned;
+                        let terrain_ref = if frame.terrain_preset == client.world.terrain.preset {
+                            &client.world.terrain
+                        } else {
+                            terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+                            &terrain_owned
+                        };
+                        let disc = !frame.discovered_exit_ids.is_empty();
+                        let blk = frame.discovered_exit_ids.iter().any(|&eid| {
+                            terrain_ref
+                                .exit_by_id(eid)
+                                .and_then(|ex| find_replay_exit_blocking_enemy(frame, ex, terrain_ref))
+                                .is_some()
+                        });
+                        (disc, blk, frame.attrition_level)
+                    } else {
+                        (false, false, 0)
+                    }
+                } else {
+                    let disc = snap.exits.iter().any(|e| e.discovered);
+                    let blk = snap
+                        .exits
+                        .iter()
+                        .any(|e| e.discovered && e.blocker_enemy_id.is_some());
+                    (disc, blk, snap.attrition_level)
+                };
+
+                if !in_replay && snap.outcome == GameOutcome::VictoryEscape {
+                    *bg = BackgroundColor(Color::srgba(0.08, 0.36, 0.22, 0.95));
+                    *border = BorderColor(Color::srgb(0.34, 0.98, 0.64));
+                } else if any_blocked {
+                    *bg = BackgroundColor(Color::srgba(0.36, 0.14, 0.08, 0.94));
+                    *border = BorderColor(Color::srgb(1.0, 0.44, 0.20));
+                } else if any_discovered {
+                    *bg = BackgroundColor(Color::srgba(0.07, 0.26, 0.18, 0.94));
+                    *border = BorderColor(Color::srgb(0.24, 0.92, 0.58));
+                } else if active_attrition > 0 {
+                    *bg = BackgroundColor(Color::srgba(0.30, 0.18, 0.06, 0.92));
+                    *border = BorderColor(Color::srgb(0.98, 0.66, 0.20));
+                } else {
+                    *bg = BackgroundColor(Color::srgba(0.08, 0.12, 0.18, 0.90));
+                    *border = BorderColor(Color::srgba(0.26, 0.44, 0.64, 0.80));
                 }
             }
             HudBoxSlot::HealthBadge => {
@@ -1942,6 +2306,30 @@ pub fn sync_hud_panels(
                     UiLocale::En => "Mode:".to_string(),
                 };
             }
+            HudTextSlot::TerrainRowLabel => {
+                **text = match locale {
+                    UiLocale::Ko => "지형:".to_string(),
+                    UiLocale::En => "Map:".to_string(),
+                };
+            }
+            HudTextSlot::TerrainBtnOpenLabel => {
+                **text = format!(
+                    "{} (F4)",
+                    format_terrain_short(TerrainPreset::OpenField, locale)
+                );
+            }
+            HudTextSlot::TerrainBtnRoomLabel => {
+                **text = format!(
+                    "{} (F5)",
+                    format_terrain_short(TerrainPreset::RoomWithDoor, locale)
+                );
+            }
+            HudTextSlot::TerrainBtnAlleyLabel => {
+                **text = format!(
+                    "{} (F6)",
+                    format_terrain_short(TerrainPreset::AlleyDeadEnd, locale)
+                );
+            }
             HudTextSlot::VisibleThreatsBody => {
                 let mut lines = Vec::new();
                 lines.push(match locale {
@@ -1978,11 +2366,11 @@ pub fn sync_hud_panels(
             HudTextSlot::FooterLegend => {
                 **text = match locale {
                     UiLocale::Ko => {
-                        "Space: 일시정지/재개 | ↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | F1-F3: 인원 | C: 카메라 | R: 재시작 | Tab: 한/영"
+                        "Space: 일시정지/재개 | ↑/↓·휠: 선택 | Enter·클릭·1-9: 실행 | F1-F3: 인원 | F4-F6: 지형 | C: 카메라 | R: 재시작 | Tab: 한/영"
                             .to_string()
                     }
                     UiLocale::En => {
-                        "Space: Pause/Resume | Up/Down/Wheel: Select | Enter/Click/1-9: Run | F1-F3: 1v1-3 | C: Cam | R: Reset | Tab: KO/EN"
+                        "Space: Pause/Resume | Up/Down/Wheel: Select | Enter/Click/1-9: Run | F1-F3: 1v1-3 | F4-F6: Map | C: Cam | R: Reset | Tab: KO/EN"
                             .to_string()
                     }
                 };
@@ -2008,12 +2396,105 @@ pub fn sync_hud_panels(
                 };
             }
             HudTextSlot::EscapeBadge => {
-                **text = match (locale, snap.escape_unlocked) {
-                    (UiLocale::Ko, true) => "★ ESCAPE 해금 (탈출 가능!)".to_string(),
-                    (UiLocale::Ko, false) => "ESCAPE 잠김 (교전 중)".to_string(),
-                    (UiLocale::En, true) => "★ ESCAPE UNLOCKED".to_string(),
-                    (UiLocale::En, false) => "ESCAPE LOCKED".to_string(),
+                **text = if snap.outcome == GameOutcome::VictoryEscape {
+                    match locale {
+                        UiLocale::Ko => "★ 출구 탈출 성공! (ESCAPED)".to_string(),
+                        UiLocale::En => "★ ESCAPE VICTORY!".to_string(),
+                    }
+                } else if snap.escape_unlocked {
+                    match locale {
+                        UiLocale::Ko => "★ ESCAPE 해금 (탈출 가능!)".to_string(),
+                        UiLocale::En => "★ ESCAPE UNLOCKED".to_string(),
+                    }
+                } else if snap.has_exits {
+                    match locale {
+                        UiLocale::Ko => "ESCAPE 대기 (출구 도달 필요)".to_string(),
+                        UiLocale::En => "ESCAPE LOCKED (Reach Exit)".to_string(),
+                    }
+                } else {
+                    match locale {
+                        UiLocale::Ko => "ESCAPE 잠김 (교전 중)".to_string(),
+                        UiLocale::En => "ESCAPE LOCKED".to_string(),
+                    }
                 };
+            }
+            HudTextSlot::TerrainExitSummary => {
+                if in_replay {
+                    if let Some(frame) = client.active_replay_frame() {
+                        let terrain_owned;
+                        let terrain_ref = if frame.terrain_preset == client.world.terrain.preset {
+                            &client.world.terrain
+                        } else {
+                            terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+                            &terrain_owned
+                        };
+                        let mut lines = Vec::new();
+                        let t_name = format_terrain_preset(frame.terrain_preset, locale);
+                        let t_obj = format_terrain_objective(frame.terrain_preset, locale);
+                        lines.push(match locale {
+                            UiLocale::Ko => format!("[리플레이] 지형: {t_name}  |  {t_obj}"),
+                            UiLocale::En => format!("[Replay] Terrain: {t_name}  |  {t_obj}"),
+                        });
+                        if terrain_ref.has_exits() {
+                            if frame.discovered_exit_ids.is_empty() {
+                                lines.push(match locale {
+                                    UiLocale::Ko => {
+                                        "출구 미발견 — 시선을 돌려 출구를 찾으세요".to_string()
+                                    }
+                                    UiLocale::En => {
+                                        "Exit undiscovered — Turn head to locate the exit"
+                                            .to_string()
+                                    }
+                                });
+                            } else {
+                                for &eid in &frame.discovered_exit_ids {
+                                    if let Some(ex) = terrain_ref.exit_by_id(eid) {
+                                        let bearing = relative_bearing_deg(
+                                            frame.player_pos,
+                                            frame.look_angle_deg,
+                                            ex.center,
+                                        );
+                                        let dir_txt = format_direction(
+                                            relative_direction_from_bearing(bearing),
+                                            locale,
+                                        );
+                                        let dist = ex.distance_to(frame.player_pos);
+                                        let kind_txt = format_exit_kind(ex.kind, locale);
+                                        let blocker = find_replay_exit_blocking_enemy(
+                                            frame,
+                                            ex,
+                                            terrain_ref,
+                                        );
+                                        let status = match (locale, blocker) {
+                                            (UiLocale::Ko, Some(id)) => format!("적 #{id} 차단 중"),
+                                            (UiLocale::Ko, None) => "경로 열림".to_string(),
+                                            (UiLocale::En, Some(id)) => {
+                                                format!("Blocked by Enemy #{id}")
+                                            }
+                                            (UiLocale::En, None) => "Path Clear".to_string(),
+                                        };
+                                        lines.push(match locale {
+                                            UiLocale::Ko => format!(
+                                                "출구 발견 [{kind_txt}]: {dir_txt} ({bearing:+.0}°) · {dist:.1}m · {status}"
+                                            ),
+                                            UiLocale::En => format!(
+                                                "Exit Found [{kind_txt}]: {dir_txt} ({bearing:+.0}°) · {dist:.1}m · {status}"
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(att) = format_attrition_status(frame.attrition_level, locale) {
+                            lines.push(att);
+                        }
+                        **text = lines.join("\n");
+                    } else {
+                        **text = format_terrain_exit_hud(&snap, locale);
+                    }
+                } else {
+                    **text = format_terrain_exit_hud(&snap, locale);
+                }
             }
             HudTextSlot::HealthBadge => {
                 if snap.is_healthy {
@@ -2191,8 +2672,35 @@ pub fn sync_hud_panels(
                     } else {
                         String::new()
                     };
+                    let terrain_tag = format_terrain_preset(frame.terrain_preset, locale);
+                    let exit_tag = if frame.terrain_preset == TerrainPreset::OpenField {
+                        match locale {
+                            UiLocale::Ko => "출구: 없음".to_string(),
+                            UiLocale::En => "Exits: N/A".to_string(),
+                        }
+                    } else if frame.discovered_exit_ids.is_empty() {
+                        match locale {
+                            UiLocale::Ko => "출구: 미발견".to_string(),
+                            UiLocale::En => "Exits: Undiscovered".to_string(),
+                        }
+                    } else {
+                        let ids = frame
+                            .discovered_exit_ids
+                            .iter()
+                            .map(|id| format!("#{id}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        match locale {
+                            UiLocale::Ko => format!("출구: 발견({ids})"),
+                            UiLocale::En => format!("Exits: Found({ids})"),
+                        }
+                    };
+                    let attrition_tag = match locale {
+                        UiLocale::Ko => format!("장기전 Lv.{}", frame.attrition_level),
+                        UiLocale::En => format!("Attrition Lv.{}", frame.attrition_level),
+                    };
                     lines.push(format!(
-                        "[Tick {:04}] Player pos=({:.2}, {:.2})m  yaw={:+.0}°  state={}{cam_info}",
+                        "[Tick {:04}] {terrain_tag} | {exit_tag} | {attrition_tag} | Player ({:.2}, {:.2})m yaw={:+.0}° state={}{cam_info}",
                         frame.tick,
                         frame.player_pos.x,
                         frame.player_pos.y,
@@ -2352,6 +2860,34 @@ pub fn sync_hud_panels(
                     ),
                 };
             }
+            HudTextSlot::TitleTerrainHint => {
+                let current_name = format_terrain_preset(client.terrain_preset, locale);
+                **text = match locale {
+                    UiLocale::Ko => format!("전투 지형 선택 (현재: {current_name})"),
+                    UiLocale::En => format!("Select Terrain (Current: {current_name})"),
+                };
+            }
+            HudTextSlot::TitleTerrainOpenLabel => {
+                **text = format!(
+                    "4. {}",
+                    format_terrain_preset(TerrainPreset::OpenField, locale)
+                );
+            }
+            HudTextSlot::TitleTerrainRoomLabel => {
+                **text = format!(
+                    "5. {}",
+                    format_terrain_preset(TerrainPreset::RoomWithDoor, locale)
+                );
+            }
+            HudTextSlot::TitleTerrainAlleyLabel => {
+                **text = format!(
+                    "6. {}",
+                    format_terrain_preset(TerrainPreset::AlleyDeadEnd, locale)
+                );
+            }
+            HudTextSlot::TitleTerrainObjective => {
+                **text = format_terrain_objective(client.terrain_preset, locale).to_string();
+            }
             HudTextSlot::TitleStartBtnLabel => {
                 **text = match locale {
                     UiLocale::Ko => "전투 시작 (Enter)".to_string(),
@@ -2373,11 +2909,11 @@ pub fn sync_hud_panels(
             HudTextSlot::TitleControlsHint => {
                 **text = match locale {
                     UiLocale::Ko => {
-                        "1~3 / ←→: 인원 변경  |  전투 중 Esc: 타이틀 복귀  |  C: 시점 전환"
+                        "1~3 / ←→: 인원  |  4~6 / ↑↓ / T: 지형  |  전투 중 F4-F6: 지형 전환  |  C: 시점"
                             .to_string()
                     }
                     UiLocale::En => {
-                        "1-3 / ←→: Opponents  |  Esc in-game: Title  |  C: Camera"
+                        "1-3 / ←→: Opponents  |  4-6 / ↑↓ / T: Terrain  |  In-game F4-F6: Map  |  C: Cam"
                             .to_string()
                     }
                 };

@@ -18,6 +18,7 @@ use crate::hud::{
 };
 use crate::scene::{
     draw_dojo_and_range_gizmos, setup_3d_scene, sync_3d_world_visuals, sync_camera_projection_fov,
+    sync_terrain_visuals, ActiveTerrainScene,
 };
 use crate::state::ClientState;
 
@@ -39,10 +40,15 @@ pub struct CoreScenePlugin;
 impl Plugin for CoreScenePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ClientState>()
+            .init_resource::<ActiveTerrainScene>()
             .add_systems(Startup, setup_3d_scene)
             .add_systems(
                 Update,
-                (sync_3d_world_visuals, sync_camera_projection_fov)
+                (
+                    sync_terrain_visuals,
+                    sync_3d_world_visuals,
+                    sync_camera_projection_fov,
+                )
                     .chain()
                     .in_set(ClientSystemSet::SyncScene),
             );

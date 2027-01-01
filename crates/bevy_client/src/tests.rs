@@ -3828,3 +3828,433 @@ fn hud_and_overhead_tags_display_enemy_profile_and_disarm_in_ko_and_en() {
         );
     }
 }
+
+#[test]
+fn terrain_procedural_meshes_are_flat_shaded_with_outward_normals() {
+    use crate::scene::build_flat_shaded_cuboid;
+
+    for (name, dims) in [
+        ("room_wall", (9.0_f32, 2.8_f32, 0.25_f32)),
+        ("dining_table_top", (1.8_f32, 0.10_f32, 1.0_f32)),
+        ("alley_pillar", (0.8_f32, 2.4_f32, 0.8_f32)),
+        ("exit_beacon", (0.14_f32, 0.22_f32, 0.96_f32)),
+    ] {
+        let mesh = build_flat_shaded_cuboid(dims.0, dims.1, dims.2);
+        assert!(
+            mesh.indices().is_none(),
+            "{name} cuboid must have duplicated non-indexed vertices for VF1 flat shading"
+        );
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions");
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("flat normals");
+        assert_eq!(positions.len(), normals.len());
+        assert_eq!(positions.len(), 36, "{name} cuboid must have 12 flat triangles (36 verts)");
+
+        for tri in 0..(positions.len() / 3) {
+            let base = tri * 3;
+            let n0 = Vec3::from(normals[base]);
+            let n1 = Vec3::from(normals[base + 1]);
+            let n2 = Vec3::from(normals[base + 2]);
+            assert!((n0.length() - 1.0).abs() < 1e-4, "{name} normal must be unit length");
+            assert!(
+                (n0 - n1).length() < 1e-4 && (n0 - n2).length() < 1e-4,
+                "{name} triangle {tri} vertices must share identical flat normal"
+            );
+            let face_center = (Vec3::from(positions[base])
+                + Vec3::from(positions[base + 1])
+                + Vec3::from(positions[base + 2]))
+                / 3.0;
+            assert!(
+                n0.dot(face_center) > 0.0,
+                "{name} triangle {tri} flat normal must face outward"
+            );
+        }
+    }
+}
+
+#[test]
+fn terrain_3d_scene_spawns_obstacles_exits_and_despawns_cleanly_on_preset_switch() {
+    use crate::scene::{
+        ExitHighlightState, TerrainExitHighlight, TerrainExitVisual, TerrainObstacleVisual,
+        TerrainVisualRoot,
+    };
+    use game_core::terrain::{ExitKind, ObstacleKind, TerrainPreset};
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_plugins(CoreScenePlugin);
+
+    // 1. Default Title state uses OpenField (0 obstacles, 0 exits, 3 enemies)
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().terrain_preset,
+        TerrainPreset::OpenField
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainVisualRoot>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainObstacleVisual>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainExitVisual>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+    // Preserve 3D rig invariants: 1 EnemyPosePivot & 2 EnemyArmJoints per enemy
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyPosePivot>()
+            .iter(app.world())
+            .count(),
+        3
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyArmJoint>()
+            .iter(app.world())
+            .count(),
+        6
+    );
+
+    // 2. Select RoomWithDoor on Title -> old TerrainVisualRoot despawned, walls/furniture/door spawned
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .select_title_terrain(TerrainPreset::RoomWithDoor);
+    app.update();
+
+    let room_expected_obs = app.world().resource::<ClientState>().world.terrain.obstacles.len();
+    let roots: Vec<TerrainPreset> = app
+        .world_mut()
+        .query::<&TerrainVisualRoot>()
+        .iter(app.world())
+        .map(|r| r.preset)
+        .collect();
+    assert_eq!(roots, vec![TerrainPreset::RoomWithDoor]);
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainObstacleVisual>()
+            .iter(app.world())
+            .count(),
+        room_expected_obs
+    );
+    let room_exits: Vec<ExitKind> = app
+        .world_mut()
+        .query::<&TerrainExitVisual>()
+        .iter(app.world())
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(room_exits, vec![ExitKind::Door]);
+    assert!(
+        app.world_mut()
+            .query::<&TerrainExitHighlight>()
+            .iter(app.world())
+            .all(|h| h.state == ExitHighlightState::Undiscovered),
+        "RoomWithDoor exits must start Undiscovered in 3D before scanning"
+    );
+
+    // 3. Start combat, then switch to AlleyDeadEnd -> clean despawn + Pillar/Wall/Furniture/StreetEnd spawn
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .start_combat_from_title();
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainVisualRoot>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .restart_with_terrain(TerrainPreset::AlleyDeadEnd);
+    app.update();
+
+    let alley_expected_obs = app.world().resource::<ClientState>().world.terrain.obstacles.len();
+    let roots_alley: Vec<TerrainPreset> = app
+        .world_mut()
+        .query::<&TerrainVisualRoot>()
+        .iter(app.world())
+        .map(|r| r.preset)
+        .collect();
+    assert_eq!(roots_alley, vec![TerrainPreset::AlleyDeadEnd]);
+    let obs_kinds: Vec<ObstacleKind> = app
+        .world_mut()
+        .query::<&TerrainObstacleVisual>()
+        .iter(app.world())
+        .map(|o| o.kind)
+        .collect();
+    assert_eq!(obs_kinds.len(), alley_expected_obs);
+    assert!(obs_kinds.contains(&ObstacleKind::Wall));
+    assert!(obs_kinds.contains(&ObstacleKind::Pillar));
+    assert!(obs_kinds.contains(&ObstacleKind::Furniture));
+    let alley_exits: Vec<ExitKind> = app
+        .world_mut()
+        .query::<&TerrainExitVisual>()
+        .iter(app.world())
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(alley_exits, vec![ExitKind::StreetEnd]);
+
+    // 4. Return to Title and cycle back to OpenField -> zero duplicate roots or lingering obstacles
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .return_to_title();
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainVisualRoot>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    app.world_mut()
+        .resource_mut::<ClientState>()
+        .cycle_terrain_preset();
+    app.update();
+    assert_eq!(
+        app.world().resource::<ClientState>().terrain_preset,
+        TerrainPreset::OpenField
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&TerrainObstacleVisual>()
+            .iter(app.world())
+            .count(),
+        0
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyPosePivot>()
+            .iter(app.world())
+            .count(),
+        3
+    );
+    assert_eq!(
+        app.world_mut()
+            .query::<&EnemyArmJoint>()
+            .iter(app.world())
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn exit_discovery_blocking_attrition_and_replay_sync_3d_highlights_and_hud() {
+    use crate::hud::{
+        setup_hud, sync_command_menu_buttons, sync_hud_panels, CommandMenuCache, HudTextSlot,
+        UiFontHandle,
+    };
+    use crate::scene::{ExitHighlightState, TerrainExitHighlight};
+    use crate::state::{format_attrition_status, format_terrain_exit_hud};
+    use game_core::terrain::TerrainPreset;
+
+    let world = SimulationWorld::preset_scenario_with_terrain(2, TerrainPreset::RoomWithDoor);
+    let mut client = ClientState::from_world(world);
+    client.locale = UiLocale::Ko;
+    assert_eq!(client.terrain_preset, TerrainPreset::RoomWithDoor);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<Font>>()
+        .init_resource::<CommandMenuCache>()
+        .insert_resource(UiFontHandle {
+            font: Handle::default(),
+            supports_korean: true,
+        })
+        .add_plugins(CoreScenePlugin)
+        .insert_resource(client)
+        .add_systems(Startup, setup_hud)
+        .add_systems(
+            Update,
+            (sync_command_menu_buttons, sync_hud_panels)
+                .chain()
+                .after(ClientSystemSet::SyncScene),
+        );
+
+    // 1. Undiscovered exit: HUD must NOT leak bearing/direction/distance; 3D highlight is Undiscovered
+    app.update();
+    {
+        let c = app.world().resource::<ClientState>();
+        let snap_ko = HudSnapshot::from_world(&c.world, UiLocale::Ko);
+        let snap_en = HudSnapshot::from_world(&c.world, UiLocale::En);
+        assert!(snap_ko.has_exits);
+        assert!(!snap_ko.exits[0].discovered);
+
+        let hud_ko = format_terrain_exit_hud(&snap_ko, UiLocale::Ko);
+        let hud_en = format_terrain_exit_hud(&snap_en, UiLocale::En);
+        assert!(hud_ko.contains("출구 미발견"));
+        assert!(hud_en.contains("Exit undiscovered"));
+        assert!(!hud_ko.contains("후방") && !hud_ko.contains("180°"));
+        assert!(!hud_en.contains("Back") && !hud_en.contains("180°"));
+
+        let hl_states: Vec<ExitHighlightState> = app
+            .world_mut()
+            .query::<&TerrainExitHighlight>()
+            .iter(app.world())
+            .map(|h| h.state)
+            .collect();
+        assert!(!hl_states.is_empty());
+        assert!(hl_states.iter().all(|&s| s == ExitHighlightState::Undiscovered));
+    }
+
+    // 2. Discover exit while enemy #2 blocks corridor -> DiscoveredBlocked + orange-red warning
+    {
+        let mut c = app.world_mut().resource_mut::<ClientState>();
+        c.world.player.look_angle_deg = 180.0;
+        c.world.enemies[1].pos = SimVec2::new(-2.4, 0.0);
+        c.world.update_exit_discovery();
+        c.world.attrition_level = 2;
+        c.world.tick += 1;
+        let tick = c.world.tick;
+        let player = c.world.player.clone();
+        let enemies = c.world.enemies.clone();
+        let terrain = c.world.terrain.clone();
+        let attrition = c.world.attrition_level;
+        c.world
+            .replay
+            .record_with_terrain(tick, &player, &enemies, &terrain, attrition);
+    }
+    app.update();
+    {
+        let c = app.world().resource::<ClientState>();
+        let snap_ko = HudSnapshot::from_world(&c.world, UiLocale::Ko);
+        let snap_en = HudSnapshot::from_world(&c.world, UiLocale::En);
+        assert!(snap_ko.exits[0].discovered);
+        assert_eq!(snap_ko.exits[0].blocker_enemy_id, Some(2));
+        let hud_ko = format_terrain_exit_hud(&snap_ko, UiLocale::Ko);
+        let hud_en = format_terrain_exit_hud(&snap_en, UiLocale::En);
+        assert!(hud_ko.contains("적 #2 차단 중"), "got: {hud_ko}");
+        assert!(hud_ko.contains("장기전 압박 Lv.2/4"), "got: {hud_ko}");
+        assert!(hud_en.contains("Blocked by Enemy #2"), "got: {hud_en}");
+        assert!(hud_en.contains("Attrition Lv.2/4"), "got: {hud_en}");
+        assert!(format_attrition_status(0, UiLocale::Ko).is_none());
+
+        assert!(
+            app.world_mut()
+                .query::<&TerrainExitHighlight>()
+                .iter(app.world())
+                .all(|h| h.state == ExitHighlightState::DiscoveredBlocked),
+            "Blocked discovered exit must switch 3D highlights to DiscoveredBlocked"
+        );
+    }
+
+    // 3. Clear enemy #2 out of exit corridor -> DiscoveredClear (emerald) + MoveTowardExit hint
+    {
+        let mut c = app.world_mut().resource_mut::<ClientState>();
+        c.world.enemies[1].pos = SimVec2::new(2.0, -1.2);
+        c.world.tick += 1;
+        let tick = c.world.tick;
+        let player = c.world.player.clone();
+        let enemies = c.world.enemies.clone();
+        let terrain = c.world.terrain.clone();
+        let attrition = c.world.attrition_level;
+        c.world
+            .replay
+            .record_with_terrain(tick, &player, &enemies, &terrain, attrition);
+    }
+    app.update();
+    {
+        let c = app.world().resource::<ClientState>();
+        let snap_ko = HudSnapshot::from_world(&c.world, UiLocale::Ko);
+        let hud_ko = format_terrain_exit_hud(&snap_ko, UiLocale::Ko);
+        assert!(hud_ko.contains("경로 열림") && hud_ko.contains("MoveTowardExit"));
+        assert!(
+            app.world_mut()
+                .query::<&TerrainExitHighlight>()
+                .iter(app.world())
+                .all(|h| h.state == ExitHighlightState::DiscoveredClear),
+            "Unblocked discovered exit must switch 3D highlights to DiscoveredClear"
+        );
+    }
+
+    // 4. Enter 3D Replay (VictoryEscape) and scrub frames 0 -> 1 -> 2 to verify 3D & HUD sync
+    {
+        let mut c = app.world_mut().resource_mut::<ClientState>();
+        c.world.outcome = GameOutcome::VictoryEscape;
+        c.replay.playing = false;
+        c.replay.cursor = 0; // Frame 0: undiscovered, attrition 0
+        c.snap_visuals = true;
+    }
+    app.update();
+    app.update();
+    {
+        assert!(
+            app.world_mut()
+                .query::<&TerrainExitHighlight>()
+                .iter(app.world())
+                .all(|h| h.state == ExitHighlightState::Undiscovered),
+            "Replay frame 0 (before discovery) must dim 3D exit highlights to Undiscovered"
+        );
+        let replay_body = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::ReplayFrameBody)
+            .map(|(_, t)| t.0.clone())
+            .expect("ReplayFrameBody");
+        assert!(replay_body.contains("문이 있는 방") && replay_body.contains("미발견"));
+    }
+
+    // Scrub to Frame 1 (discovered, blocked by #2, attrition Lv.2)
+    {
+        let mut c = app.world_mut().resource_mut::<ClientState>();
+        c.replay.cursor = 1;
+        c.snap_visuals = true;
+    }
+    app.update();
+    app.update();
+    {
+        assert!(
+            app.world_mut()
+                .query::<&TerrainExitHighlight>()
+                .iter(app.world())
+                .all(|h| h.state == ExitHighlightState::DiscoveredBlocked),
+            "Replay frame 1 must show DiscoveredBlocked in 3D"
+        );
+        let terrain_hud = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::TerrainExitSummary)
+            .map(|(_, t)| t.0.clone())
+            .expect("TerrainExitSummary");
+        assert!(terrain_hud.contains("적 #2 차단 중") && terrain_hud.contains("Lv.2/4"));
+    }
+
+    // Scrub to Frame 2 (discovered, clear)
+    {
+        let mut c = app.world_mut().resource_mut::<ClientState>();
+        c.replay.cursor = 2;
+        c.snap_visuals = true;
+    }
+    app.update();
+    app.update();
+    assert!(
+        app.world_mut()
+            .query::<&TerrainExitHighlight>()
+            .iter(app.world())
+            .all(|h| h.state == ExitHighlightState::DiscoveredClear),
+        "Replay frame 2 must show DiscoveredClear in 3D"
+    );
+}
