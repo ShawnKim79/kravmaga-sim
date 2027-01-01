@@ -224,12 +224,11 @@ pub struct WeaponSpec {
     pub strike_damage: i32,
     /// Player stagger duration (ticks) on an unguarded hit.
     pub player_hit_stagger_ticks: u64,
-    /// Damage bleeding through a bare-handed frontal `GuardCounter` (`0` for `Unarmed`).
+    /// Damage bleeding through a successful bare-handed frontal `GuardCounter`
+    /// (`0` for `Unarmed` and unguardable `Firearm`).
     pub guard_chip_damage: i32,
     /// Whether bare-handed frontal `GuardCounter` can mitigate the attack (`false` for `Firearm`).
     pub guardable: bool,
-    /// Relative lethality tier (`1` Unarmed .. `4` Firearm).
-    pub lethality_tier: u8,
     /// Maximum distance (meters) from which the player can attempt `Disarm` (`0.0` for `Unarmed`).
     pub disarm_range_m: f32,
     /// Difficulty adjustment (percentage points) for `Disarm` success probability.
@@ -249,7 +248,6 @@ impl EnemyWeapon {
                 player_hit_stagger_ticks: 5,
                 guard_chip_damage: 0,
                 guardable: true,
-                lethality_tier: 1,
                 disarm_range_m: 0.0,
                 disarm_difficulty_penalty: 0.0,
                 disarm_resist_chip_damage: 0,
@@ -262,7 +260,6 @@ impl EnemyWeapon {
                 player_hit_stagger_ticks: 8,
                 guard_chip_damage: 8,
                 guardable: true,
-                lethality_tier: 2,
                 disarm_range_m: 1.35,
                 disarm_difficulty_penalty: -4.0,
                 disarm_resist_chip_damage: 5,
@@ -275,7 +272,6 @@ impl EnemyWeapon {
                 player_hit_stagger_ticks: 6,
                 guard_chip_damage: 14,
                 guardable: true,
-                lethality_tier: 3,
                 disarm_range_m: 1.35,
                 disarm_difficulty_penalty: -14.0,
                 disarm_resist_chip_damage: 8,
@@ -286,9 +282,8 @@ impl EnemyWeapon {
                 preferred_approach_dist_m: 3.20,
                 strike_damage: 45,
                 player_hit_stagger_ticks: 8,
-                guard_chip_damage: 45,
+                guard_chip_damage: 0,
                 guardable: false,
-                lethality_tier: 4,
                 disarm_range_m: 1.45,
                 disarm_difficulty_penalty: -10.0,
                 disarm_resist_chip_damage: 6,
@@ -352,48 +347,52 @@ pub fn profile_strike_matchup(
     profile: EnemyProfile,
     kind: StrikeMatchupKind,
 ) -> ProfileMatchupModifiers {
-    let (style_hit, style_dmg, style_stagger, style_pen) = match profile.style {
+    // Zone-specific matchup deltas relative to the profile's baseline defensive reaction speed
+    // (`profile.defense_reaction_bonus_pct()`).
+    let (style_zone_hit, style_dmg, style_stagger, style_pen) = match profile.style {
         CombatStyle::Thug => (0.0, 1.0, 1.0, 1.0),
         CombatStyle::Boxer => match kind {
             // Tight high guard & head movement neutralize face/head shots, but bladed stance exposes legs.
-            StrikeMatchupKind::High | StrikeMatchupKind::PalmHeel => (-14.0, 0.88, 0.85, 0.70),
+            StrikeMatchupKind::High | StrikeMatchupKind::PalmHeel => (-10.0, 0.88, 0.85, 0.70),
             StrikeMatchupKind::Mid | StrikeMatchupKind::Elbow | StrikeMatchupKind::HammerFist => {
-                (-4.0, 0.96, 0.95, 0.90)
+                (0.0, 0.96, 0.95, 0.90)
             }
             StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick | StrikeMatchupKind::PushKick => {
-                (8.0, 1.06, 1.12, 1.15)
+                (12.0, 1.06, 1.12, 1.15)
             }
         },
         CombatStyle::Kickboxer => match kind {
             // Conditioned shin checks & teep defense blunt low/mid kicks.
             StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick | StrikeMatchupKind::PushKick => {
-                (-12.0, 0.85, 0.85, 0.65)
+                (-9.0, 0.85, 0.85, 0.65)
             }
-            StrikeMatchupKind::Mid => (-6.0, 0.92, 0.92, 0.90),
+            StrikeMatchupKind::Mid => (-3.0, 0.92, 0.92, 0.90),
             StrikeMatchupKind::High
             | StrikeMatchupKind::PalmHeel
             | StrikeMatchupKind::Elbow
-            | StrikeMatchupKind::HammerFist => (-3.0, 0.98, 0.98, 1.0),
+            | StrikeMatchupKind::HammerFist => (0.0, 0.98, 0.98, 1.0),
         },
         CombatStyle::Grappler => match kind {
             // Strong inside the pocket, more exposed to stand-up strikes/teeps on entry.
-            StrikeMatchupKind::Elbow | StrikeMatchupKind::HammerFist => (-6.0, 0.94, 0.92, 0.90),
+            StrikeMatchupKind::Elbow | StrikeMatchupKind::HammerFist => (-4.0, 0.94, 0.92, 0.90),
             StrikeMatchupKind::High | StrikeMatchupKind::PalmHeel | StrikeMatchupKind::PushKick => {
-                (6.0, 1.08, 1.06, 1.05)
+                (8.0, 1.08, 1.06, 1.05)
             }
             StrikeMatchupKind::Mid | StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick => {
-                (0.0, 1.0, 1.0, 1.0)
+                (2.0, 1.0, 1.0, 1.0)
             }
         },
-        CombatStyle::Mixed => (-6.0, 0.94, 0.92, 0.85),
+        CombatStyle::Mixed => (-1.0, 0.94, 0.92, 0.85),
     };
 
-    let (skill_hit, skill_dmg, skill_stagger, skill_pen) = match profile.skill {
-        SkillTier::Untrained => (8.0, 1.10, 1.15, 1.15),
-        SkillTier::Novice => (0.0, 1.0, 1.0, 1.0),
-        SkillTier::Trained => (-6.0, 0.92, 0.90, 0.85),
-        SkillTier::Veteran => (-12.0, 0.85, 0.82, 0.70),
+    let (skill_dmg, skill_stagger, skill_pen) = match profile.skill {
+        SkillTier::Untrained => (1.10, 1.15, 1.15),
+        SkillTier::Novice => (1.0, 1.0, 1.0),
+        SkillTier::Trained => (0.92, 0.90, 0.85),
+        SkillTier::Veteran => (0.85, 0.82, 0.70),
     };
+
+    let reaction_hit_penalty = -(profile.defense_reaction_bonus_pct() as f32);
 
     let (weapon_hit, weapon_dmg, weapon_stagger) = match profile.weapon {
         EnemyWeapon::Unarmed => (0.0, 1.0, 1.0),
@@ -404,7 +403,7 @@ pub fn profile_strike_matchup(
     };
 
     ProfileMatchupModifiers {
-        hit_chance_delta: style_hit + skill_hit + weapon_hit,
+        hit_chance_delta: style_zone_hit + reaction_hit_penalty + weapon_hit,
         damage_mult: style_dmg * skill_dmg * weapon_dmg,
         stagger_mult: style_stagger * skill_stagger * weapon_stagger,
         guard_penetration_mult: style_pen * skill_pen,
@@ -655,6 +654,20 @@ pub fn defense_success_chance_pct(
     let raw =
         84.0 + d_phy * 0.60 + stamina_penalty + crowd_penalty + counter_penalty + weapon_penalty;
     raw.round().clamp(20.0, 98.0) as u8
+}
+
+/// Computes frontal `GuardCounter` success probability (`0` when the attack cannot be guarded
+/// bare-handed — e.g., [`EnemyWeapon::Firearm`], blind-spot `OutOfFov`, or `EnemyState::Grapple` —
+/// and [`defense_success_chance_pct`] otherwise).
+pub fn guard_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+) -> u8 {
+    if !can_guard_attack(player, enemy) || matches!(enemy.state, EnemyState::Grapple { .. }) {
+        return 0;
+    }
+    defense_success_chance_pct(player, enemy, nearby_active_enemies)
 }
 
 /// Computes close-quarters weapon disarm probability (`15..=95%`) against an armed enemy.
@@ -1557,7 +1570,7 @@ mod tests {
         assert!(unarmed.guardable && unarmed.guard_chip_damage == 0);
         assert!(blunt.guardable && blunt.guard_chip_damage > 0);
         assert!(bladed.guardable && bladed.guard_chip_damage > blunt.guard_chip_damage);
-        assert!(!firearm.guardable);
+        assert!(!firearm.guardable && firearm.guard_chip_damage == 0);
 
         let (player, gunman) = duel_pair(
             EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),

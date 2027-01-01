@@ -1,13 +1,13 @@
 //! Continuous real-time tick loop with melee-range Active-Pause Decision Points and command dispatch.
 
 use crate::combat::{
-    can_attempt_disarm, can_escape, can_guard_attack, enemy_grapple_damage, enemy_strike_damage,
-    enforce_min_separation, move_with_collision, DisarmResolution, GameOutcome, GrappleResolution,
-    StrikeResolution, CLINCH_APPROACH_DISTANCE_M, CLOSE_COMBAT_RANGE_M, DISARM_RECOVERY_TICKS,
-    DISARM_RESISTED_RECOVERY_TICKS, DISARM_STAMINA_COST, DISARM_WINDUP_TICKS, GRAPPLE_RANGE_M,
-    GRAPPLE_RECOVERY_TICKS, GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M,
-    MIN_COMBAT_DISTANCE_M, PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS,
-    STRIKE_APPROACH_DISTANCE_M,
+    can_attempt_disarm, can_escape, defense_success_chance_pct, enemy_grapple_damage,
+    enemy_strike_damage, enforce_min_separation, guard_success_chance_pct, move_with_collision,
+    DisarmResolution, GameOutcome, GrappleResolution, StrikeResolution, CLINCH_APPROACH_DISTANCE_M,
+    CLOSE_COMBAT_RANGE_M, DISARM_RECOVERY_TICKS, DISARM_RESISTED_RECOVERY_TICKS,
+    DISARM_STAMINA_COST, DISARM_WINDUP_TICKS, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS,
+    GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M,
+    PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS, STRIKE_APPROACH_DISTANCE_M,
 };
 use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
 use crate::log::{
@@ -186,7 +186,7 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                 }
             }
 
-            let has_close_threat = world.enemies.iter().any(|e| {
+            let is_threatening = |e: &Enemy| {
                 e.is_active()
                     && (world.player.pos.distance(e.pos) <= CLOSE_COMBAT_RANGE_M + 1.0
                         || world.player.pos.distance(e.pos)
@@ -197,9 +197,16 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                                 | EnemyState::Strike { .. }
                                 | EnemyState::Grapple { .. }
                         ))
-            });
-            if has_close_threat {
+            };
+            let has_close_threat = world.enemies.iter().any(is_threatening);
+            let has_guardable_threat = world
+                .enemies
+                .iter()
+                .any(|e| is_threatening(e) && e.profile.weapon.spec().guardable);
+            if has_guardable_threat {
                 cmds.push(PlayerCommand::GuardCounter);
+            }
+            if has_close_threat {
                 cmds.push(PlayerCommand::ParrySlip {
                     dir: Direction::Left,
                 });
@@ -216,7 +223,13 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
             cmds.push(PlayerCommand::Disengage);
         }
         PlayerState::TurnHead { .. } | PlayerState::Engaging(EngagingState::Approach { .. }) => {
-            cmds.push(PlayerCommand::GuardCounter);
+            if world
+                .enemies
+                .iter()
+                .any(|e| e.is_active() && e.profile.weapon.spec().guardable)
+            {
+                cmds.push(PlayerCommand::GuardCounter);
+            }
             cmds.push(PlayerCommand::ParrySlip {
                 dir: Direction::Left,
             });
@@ -693,12 +706,14 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             after_feint,
         })) => {
             if remaining_ticks <= 1 {
-                world.player.stats.spend_stamina(DISARM_STAMINA_COST);
                 let recovery =
                     match world.resolve_player_disarm_probabilistic(target_id, after_feint) {
                         DisarmResolution::Resisted { .. } => DISARM_RESISTED_RECOVERY_TICKS,
                         _ => DISARM_RECOVERY_TICKS,
                     };
+                // Deduct stamina after rolling so the displayed disarm probability matches
+                // the stamina threshold evaluated during resolution.
+                world.player.stats.spend_stamina(DISARM_STAMINA_COST);
                 PlayerState::Recovery {
                     remaining_ticks: recovery,
                 }
@@ -1115,66 +1130,79 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 let strike_dist = world.enemies[idx].pos.distance(player_pos);
                 let in_range = strike_dist <= weapon_spec.attack_range_m;
                 if in_range {
-                    let guarded = matches!(
-                        world.player.state,
-                        PlayerState::Engaging(EngagingState::Defense(
-                            DefenseState::GuardCounter { .. }
-                        ))
-                    ) && can_guard_attack(&world.player, &world.enemies[idx]);
+                    let nearby = world.nearby_active_enemy_count(2.0);
+                    let mut defended = false;
 
                     if let PlayerState::Engaging(EngagingState::Defense(
                         DefenseState::ParrySlip { dir, .. },
                     )) = world.player.state
                     {
-                        if is_firearm && strike_dist > MELEE_RANGE_M + 0.5 {
-                            // Sidestep off the line of fire at range without teleporting to melee flank.
-                            complete_ranged_parry_slip(world, idx, dir);
+                        let slip_chance =
+                            defense_success_chance_pct(&world.player, &world.enemies[idx], nearby);
+                        if world.next_roll_pct() <= slip_chance {
+                            defended = true;
+                            if is_firearm && strike_dist > MELEE_RANGE_M + 0.5 {
+                                // Sidestep off the line of fire at range without teleporting to melee flank.
+                                complete_ranged_parry_slip(world, idx, dir);
+                                world.enemies[idx].state = EnemyState::Recover {
+                                    remaining_ticks: recover_ticks,
+                                };
+                                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                                enemy_attack_log = Some((
+                                    EnemyAttackKind::Strike,
+                                    strike_dist,
+                                    EnemyAttackOutcome::SlippedByPlayer {
+                                        enemy_stagger_ticks: 0,
+                                    },
+                                ));
+                            } else {
+                                world.enemies[idx].state = EnemyState::Stagger {
+                                    remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                    reaction: HitReactionKind::Knockback,
+                                };
+                                complete_successful_parry_slip(world, idx, dir);
+                                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                                enemy_attack_log = Some((
+                                    EnemyAttackKind::Strike,
+                                    strike_dist,
+                                    EnemyAttackOutcome::SlippedByPlayer {
+                                        enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                    },
+                                ));
+                            }
+                        }
+                    } else if matches!(
+                        world.player.state,
+                        PlayerState::Engaging(EngagingState::Defense(
+                            DefenseState::GuardCounter { .. }
+                        ))
+                    ) {
+                        let guard_chance =
+                            guard_success_chance_pct(&world.player, &world.enemies[idx], nearby);
+                        if guard_chance > 0 && world.next_roll_pct() <= guard_chance {
+                            defended = true;
+                            let chip_damage = weapon_spec.guard_chip_damage;
                             world.enemies[idx].state = EnemyState::Recover {
                                 remaining_ticks: recover_ticks,
                             };
-                            pause_reason = Some(DecisionPoint::PlayerActionComplete);
-                            enemy_attack_log = Some((
-                                EnemyAttackKind::Strike,
-                                strike_dist,
-                                EnemyAttackOutcome::SlippedByPlayer {
-                                    enemy_stagger_ticks: 0,
-                                },
-                            ));
-                        } else {
-                            world.enemies[idx].state = EnemyState::Stagger {
-                                remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                                reaction: HitReactionKind::Knockback,
-                            };
-                            complete_successful_parry_slip(world, idx, dir);
-                            pause_reason = Some(DecisionPoint::PlayerActionComplete);
-                            enemy_attack_log = Some((
-                                EnemyAttackKind::Strike,
-                                strike_dist,
-                                EnemyAttackOutcome::SlippedByPlayer {
-                                    enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                                },
-                            ));
+                            if chip_damage > 0 {
+                                world.player.hp = (world.player.hp - chip_damage).max(0);
+                                enemy_attack_log = Some((
+                                    EnemyAttackKind::Strike,
+                                    strike_dist,
+                                    EnemyAttackOutcome::GuardPenetrated { chip_damage },
+                                ));
+                            } else {
+                                enemy_attack_log = Some((
+                                    EnemyAttackKind::Strike,
+                                    strike_dist,
+                                    EnemyAttackOutcome::GuardedByPlayer,
+                                ));
+                            }
                         }
-                    } else if guarded {
-                        let chip_damage = weapon_spec.guard_chip_damage;
-                        world.enemies[idx].state = EnemyState::Recover {
-                            remaining_ticks: recover_ticks,
-                        };
-                        if chip_damage > 0 {
-                            world.player.hp = (world.player.hp - chip_damage).max(0);
-                            enemy_attack_log = Some((
-                                EnemyAttackKind::Strike,
-                                strike_dist,
-                                EnemyAttackOutcome::GuardPenetrated { chip_damage },
-                            ));
-                        } else {
-                            enemy_attack_log = Some((
-                                EnemyAttackKind::Strike,
-                                strike_dist,
-                                EnemyAttackOutcome::GuardedByPlayer,
-                            ));
-                        }
-                    } else {
+                    }
+
+                    if !defended {
                         let dmg = enemy_strike_damage(&world.enemies[idx]);
                         world.player.hp = (world.player.hp - dmg).max(0);
                         let prev_blind = match world.player.state {
@@ -1215,24 +1243,35 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             EnemyState::Grapple { remaining_ticks } => {
                 if remaining_ticks <= 1 {
                     if dist <= GRAPPLE_RANGE_M + 0.15 {
+                        let nearby = world.nearby_active_enemy_count(2.0);
+                        let mut slipped = false;
                         if let PlayerState::Engaging(EngagingState::Defense(
                             DefenseState::ParrySlip { dir, .. },
                         )) = world.player.state
                         {
-                            world.enemies[idx].state = EnemyState::Stagger {
-                                remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                                reaction: HitReactionKind::Knockback,
-                            };
-                            complete_successful_parry_slip(world, idx, dir);
-                            pause_reason = Some(DecisionPoint::PlayerActionComplete);
-                            enemy_attack_log = Some((
-                                EnemyAttackKind::Grapple,
-                                dist,
-                                EnemyAttackOutcome::SlippedByPlayer {
-                                    enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
-                                },
-                            ));
-                        } else {
+                            let slip_chance = defense_success_chance_pct(
+                                &world.player,
+                                &world.enemies[idx],
+                                nearby,
+                            );
+                            if world.next_roll_pct() <= slip_chance {
+                                slipped = true;
+                                world.enemies[idx].state = EnemyState::Stagger {
+                                    remaining_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                    reaction: HitReactionKind::Knockback,
+                                };
+                                complete_successful_parry_slip(world, idx, dir);
+                                pause_reason = Some(DecisionPoint::PlayerActionComplete);
+                                enemy_attack_log = Some((
+                                    EnemyAttackKind::Grapple,
+                                    dist,
+                                    EnemyAttackOutcome::SlippedByPlayer {
+                                        enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
+                                    },
+                                ));
+                            }
+                        }
+                        if !slipped {
                             let dmg = enemy_grapple_damage(&world.enemies[idx]);
                             world.player.hp = (world.player.hp - dmg).max(0);
                             let prev_blind = match world.player.state {
@@ -3443,6 +3482,427 @@ mod tests {
         );
         assert_eq!(hard_world.enemies[0].profile.weapon, EnemyWeapon::Bladed);
         assert!(hard_world.is_healthy());
+    }
+
+    #[test]
+    fn firearm_guard_counter_excluded_from_commands_displays_zero_and_never_blocks() {
+        let firearm_profile = EnemyProfile::new(
+            CombatStyle::Thug,
+            SkillTier::Novice,
+            EnemyWeapon::Firearm,
+        );
+        let mut base_world = SimulationWorld::profiled_duel(firearm_profile, 3.5);
+        base_world.enemies[0].state = EnemyState::Strike { remaining_ticks: 1 };
+
+        // Solo Firearm threat: GuardCounter must not be offered in Observe or Approach,
+        // while ParrySlip remains available.
+        let observe_cmds = base_world.available_commands();
+        assert!(
+            !observe_cmds.contains(&PlayerCommand::GuardCounter),
+            "GuardCounter must not be offered against solo unguardable Firearm threat, got {observe_cmds:?}"
+        );
+        assert!(observe_cmds.contains(&PlayerCommand::ParrySlip {
+            dir: Direction::Left
+        }));
+
+        let mut approach_world = base_world.clone();
+        approach_world.apply_command(PlayerCommand::Approach { target_id: 1 });
+        assert!(
+            !approach_world
+                .available_commands()
+                .contains(&PlayerCommand::GuardCounter),
+            "GuardCounter must not be offered during Approach when no active enemy is guardable"
+        );
+
+        // Displayed chance for GuardCounter must be 0% and match 0/200 actual blocks.
+        assert_eq!(
+            base_world.command_success_chance_pct(&PlayerCommand::GuardCounter),
+            Some(0)
+        );
+        let expected_shot_dmg = enemy_strike_damage(&base_world.enemies[0]);
+        let mut guard_blocks = 0usize;
+        for seed in 1u64..=200 {
+            let mut w = base_world.clone();
+            w.rng_state = seed;
+            w.apply_command(PlayerCommand::GuardCounter);
+            w.step_tick();
+            if w.player.hp == 100 {
+                guard_blocks += 1;
+            } else {
+                assert_eq!(w.player.hp, 100 - expected_shot_dmg);
+            }
+        }
+        assert_eq!(
+            guard_blocks, 0,
+            "GuardCounter must never block a Firearm shot (0% displayed == 0% actual)"
+        );
+
+        // ParrySlip displays defense_success_chance_pct (71% here) and rolls against that exact threshold.
+        let slip_cmd = PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        };
+        let displayed_slip = base_world
+            .command_success_chance_pct(&slip_cmd)
+            .expect("Firearm threat must report ParrySlip chance");
+        assert!(displayed_slip > 0 && displayed_slip < 100);
+
+        let mut slip_successes = 0usize;
+        for seed in 1u64..=200 {
+            let mut w = base_world.clone();
+            w.rng_state = seed;
+            let mut probe = w.clone();
+            let roll = probe.next_roll_pct();
+            w.apply_command(slip_cmd.clone());
+            w.step_tick();
+            let succeeded = w.player.hp == 100;
+            assert_eq!(
+                succeeded,
+                roll <= displayed_slip,
+                "ParrySlip resolution must match roll ({roll}) <= displayed chance ({displayed_slip}%)"
+            );
+            if succeeded {
+                slip_successes += 1;
+            }
+        }
+        assert!(
+            slip_successes > 100 && slip_successes < 180,
+            "ParrySlip empirical successes ({slip_successes}/200) should reflect displayed {displayed_slip}%"
+        );
+    }
+
+    #[test]
+    fn defense_displayed_chance_targets_imminent_attacker_and_matches_live_rolls() {
+        fn find_seed_for_roll(target_roll: u8) -> u64 {
+            let mut probe = SimulationWorld::profiled_duel(EnemyProfile::default(), 1.4);
+            for seed in 1u64..=10_000 {
+                probe.rng_state = seed;
+                if probe.next_roll_pct() == target_roll {
+                    return seed;
+                }
+            }
+            panic!("could not find seed producing roll {target_roll}");
+        }
+
+        // 1) Imminent attacker priority: target_id is non-attacking Unarmed #1, while #2 attacks.
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let e1 = Enemy::new(1, "IdleTarget", Vec2::new(1.8, 0.0), 80, EnemyRole::Circler);
+        let mut e2 = Enemy::new_with_profile(
+            2,
+            "VetBlade",
+            Vec2::new(1.4, 0.2),
+            80,
+            EnemyRole::Engager,
+            EnemyProfile::new(CombatStyle::Mixed, SkillTier::Veteran, EnemyWeapon::Bladed),
+        );
+        e2.state = EnemyState::Strike { remaining_ticks: 1 };
+        let multi_world = SimulationWorld::new(player.clone(), vec![e1.clone(), e2.clone()]);
+        assert_eq!(
+            multi_world.primary_defense_threat_enemy().map(|e| e.id),
+            Some(2),
+            "Imminent Strike attacker must take precedence over idle player.target_id"
+        );
+        let expected_e2 = defense_success_chance_pct(
+            &multi_world.player,
+            &multi_world.enemies[1],
+            multi_world.nearby_active_enemy_count(2.0),
+        );
+        assert_eq!(
+            multi_world.command_success_chance_pct(&PlayerCommand::GuardCounter),
+            Some(expected_e2)
+        );
+        assert_eq!(
+            multi_world.command_success_chance_pct(&PlayerCommand::ParrySlip {
+                dir: Direction::Left
+            }),
+            Some(expected_e2)
+        );
+
+        // When imminent attacker #2 is a telegraphing Firearm while target_id is idle Unarmed #1,
+        // GuardCounter must report 0%.
+        let mut gun_e2 = Enemy::new_with_profile(
+            2,
+            "Gunner",
+            Vec2::new(3.5, 0.1),
+            80,
+            EnemyRole::Engager,
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+        );
+        gun_e2.state = EnemyState::Telegraph { remaining_ticks: 2 };
+        let gun_multi = SimulationWorld::new(player, vec![e1, gun_e2]);
+        assert_eq!(
+            gun_multi.primary_defense_threat_enemy().map(|e| e.id),
+            Some(2)
+        );
+        assert_eq!(
+            gun_multi.command_success_chance_pct(&PlayerCommand::GuardCounter),
+            Some(0)
+        );
+
+        // 2) Mixed/Veteran/Bladed vs Thug/Untrained/Unarmed: exact threshold & multi-seed parity
+        //    for both ParrySlip and GuardCounter.
+        let vet_profile =
+            EnemyProfile::new(CombatStyle::Mixed, SkillTier::Veteran, EnemyWeapon::Bladed);
+        let untrained_profile = EnemyProfile::new(
+            CombatStyle::Thug,
+            SkillTier::Untrained,
+            EnemyWeapon::Unarmed,
+        );
+        let mut vet_base = SimulationWorld::profiled_duel(vet_profile, 1.4);
+        vet_base.enemies[0].state = EnemyState::Strike { remaining_ticks: 1 };
+        let mut untrained_base = SimulationWorld::profiled_duel(untrained_profile, 1.4);
+        untrained_base.enemies[0].state = EnemyState::Strike { remaining_ticks: 1 };
+
+        let slip_cmd = PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        };
+        let vet_chance = vet_base
+            .command_success_chance_pct(&slip_cmd)
+            .expect("veteran slip chance");
+        let untrained_chance = untrained_base
+            .command_success_chance_pct(&slip_cmd)
+            .expect("untrained slip chance");
+        assert_eq!(
+            vet_base.command_success_chance_pct(&PlayerCommand::GuardCounter),
+            Some(vet_chance)
+        );
+        assert!(
+            vet_chance < untrained_chance,
+            "Mixed/Veteran/Bladed ({vet_chance}%) must be harder to defend than Thug/Untrained ({untrained_chance}%)"
+        );
+
+        // Exact roll boundary tests (roll == vet_chance succeeds, roll == vet_chance + 1 fails).
+        let pass_seed = find_seed_for_roll(vet_chance);
+        let fail_seed = find_seed_for_roll(vet_chance + 1);
+
+        let mut vet_slip_pass = vet_base.clone();
+        vet_slip_pass.rng_state = pass_seed;
+        vet_slip_pass.apply_command(slip_cmd.clone());
+        vet_slip_pass.step_tick();
+        assert_eq!(vet_slip_pass.player.hp, 100);
+        assert!(matches!(
+            vet_slip_pass.enemies[0].state,
+            EnemyState::Stagger { .. }
+        ));
+
+        let mut vet_slip_fail = vet_base.clone();
+        vet_slip_fail.rng_state = fail_seed;
+        vet_slip_fail.apply_command(slip_cmd.clone());
+        vet_slip_fail.step_tick();
+        assert_eq!(
+            vet_slip_fail.player.hp,
+            100 - enemy_strike_damage(&vet_base.enemies[0])
+        );
+        assert!(matches!(
+            vet_slip_fail.player.state,
+            PlayerState::Stagger { .. }
+        ));
+
+        let mut vet_guard_pass = vet_base.clone();
+        vet_guard_pass.rng_state = pass_seed;
+        vet_guard_pass.apply_command(PlayerCommand::GuardCounter);
+        vet_guard_pass.step_tick();
+        assert_eq!(
+            vet_guard_pass.player.hp,
+            100 - EnemyWeapon::Bladed.spec().guard_chip_damage
+        );
+
+        let mut vet_guard_fail = vet_base.clone();
+        vet_guard_fail.rng_state = fail_seed;
+        vet_guard_fail.apply_command(PlayerCommand::GuardCounter);
+        vet_guard_fail.step_tick();
+        assert_eq!(
+            vet_guard_fail.player.hp,
+            100 - enemy_strike_damage(&vet_base.enemies[0])
+        );
+        assert!(matches!(
+            vet_guard_fail.player.state,
+            PlayerState::Stagger { .. }
+        ));
+
+        // 200-seed sweep proving Veteran actual defense/evasion rates drop below Untrained
+        // and match displayed probabilities.
+        let mut vet_slip_wins = 0usize;
+        let mut vet_guard_wins = 0usize;
+        let mut untrained_slip_wins = 0usize;
+        let mut untrained_guard_wins = 0usize;
+        for seed in 1u64..=200 {
+            let mut ws_v = vet_base.clone();
+            ws_v.rng_state = seed;
+            ws_v.apply_command(slip_cmd.clone());
+            ws_v.step_tick();
+            if ws_v.player.hp == 100 {
+                vet_slip_wins += 1;
+            }
+
+            let mut wg_v = vet_base.clone();
+            wg_v.rng_state = seed;
+            wg_v.apply_command(PlayerCommand::GuardCounter);
+            wg_v.step_tick();
+            if wg_v.player.hp == 100 - EnemyWeapon::Bladed.spec().guard_chip_damage {
+                vet_guard_wins += 1;
+            }
+
+            let mut ws_u = untrained_base.clone();
+            ws_u.rng_state = seed;
+            ws_u.apply_command(slip_cmd.clone());
+            ws_u.step_tick();
+            if ws_u.player.hp == 100 {
+                untrained_slip_wins += 1;
+            }
+
+            let mut wg_u = untrained_base.clone();
+            wg_u.rng_state = seed;
+            wg_u.apply_command(PlayerCommand::GuardCounter);
+            wg_u.step_tick();
+            if wg_u.player.hp == 100 {
+                untrained_guard_wins += 1;
+            }
+        }
+        assert_eq!(
+            vet_slip_wins, vet_guard_wins,
+            "Same defense_success_chance_pct roll must produce identical success counts across identical seeds"
+        );
+        assert!(
+            vet_slip_wins < untrained_slip_wins && vet_guard_wins < untrained_guard_wins,
+            "Veteran actual defense/evasion successes ({vet_slip_wins}/200) must be lower than Untrained ({untrained_slip_wins}/200)"
+        );
+        assert!(
+            vet_slip_wins > 60 && vet_slip_wins < 120,
+            "Veteran empirical wins ({vet_slip_wins}/200) should track displayed {vet_chance}%"
+        );
+
+        // 3) Grapple defense parity: GuardCounter displays 0%, ParrySlip rolls defense_success_chance_pct.
+        let mut grapple_world = SimulationWorld::profiled_duel(
+            EnemyProfile::new(
+                CombatStyle::Grappler,
+                SkillTier::Veteran,
+                EnemyWeapon::Unarmed,
+            ),
+            0.75,
+        );
+        grapple_world.enemies[0].state = EnemyState::Grapple { remaining_ticks: 1 };
+        assert_eq!(
+            grapple_world.command_success_chance_pct(&PlayerCommand::GuardCounter),
+            Some(0)
+        );
+        let grapple_slip_chance = grapple_world
+            .command_success_chance_pct(&slip_cmd)
+            .expect("grapple slip chance");
+
+        let mut g_pass = grapple_world.clone();
+        g_pass.rng_state = find_seed_for_roll(grapple_slip_chance);
+        g_pass.apply_command(slip_cmd.clone());
+        g_pass.step_tick();
+        assert_eq!(g_pass.player.hp, 100);
+
+        let mut g_fail = grapple_world.clone();
+        g_fail.rng_state = find_seed_for_roll(grapple_slip_chance + 1);
+        g_fail.apply_command(slip_cmd);
+        g_fail.step_tick();
+        assert_eq!(
+            g_fail.player.hp,
+            100 - enemy_grapple_damage(&grapple_world.enemies[0])
+        );
+    }
+
+    #[test]
+    fn disarm_stamina_consistency_neutralized_target_and_mid_windup_out_of_range() {
+        let gun_profile = EnemyProfile::new(
+            CombatStyle::Thug,
+            SkillTier::Novice,
+            EnemyWeapon::Firearm,
+        );
+
+        // 1) Stamina deduction happens after the roll: at stamina=35 (just above <30 penalty),
+        //    a roll equal to displayed chance must still succeed, then deduct DISARM_STAMINA_COST.
+        let mut stamina_world = SimulationWorld::profiled_duel(gun_profile, 1.2);
+        stamina_world.player.stats.stamina = 35;
+        stamina_world.enemies[0].state = EnemyState::Stagger {
+            remaining_ticks: 20,
+            reaction: HitReactionKind::DoubleOver,
+        };
+        let disarm_cmd = PlayerCommand::Disarm { target_id: 1 };
+        let displayed_chance = stamina_world
+            .command_success_chance_pct(&disarm_cmd)
+            .expect("disarm chance");
+        let mut seed = 1u64;
+        loop {
+            let mut probe = stamina_world.clone();
+            probe.rng_state = seed;
+            if probe.next_roll_pct() == displayed_chance {
+                break;
+            }
+            seed += 1;
+        }
+        stamina_world.rng_state = seed;
+        stamina_world.apply_command(disarm_cmd.clone());
+        for _ in 0..DISARM_WINDUP_TICKS {
+            stamina_world.step_tick();
+        }
+        assert_eq!(
+            stamina_world.enemies[0].profile.weapon,
+            EnemyWeapon::Unarmed,
+            "Disarm roll at displayed boundary ({displayed_chance}%) must succeed before stamina drops below 30"
+        );
+        assert_eq!(
+            stamina_world.player.stats.stamina,
+            35 - DISARM_STAMINA_COST
+        );
+        assert!(stamina_world.is_healthy());
+
+        // 2) Neutralized target: Disarm is not offered, chance is None, direct resolution returns OutOfRange cleanly.
+        let mut dead_world = SimulationWorld::profiled_duel(gun_profile, 1.1);
+        dead_world.enemies[0].hp = 0;
+        dead_world.enemies[0].state = EnemyState::Neutralized;
+        assert!(!dead_world.available_commands().contains(&disarm_cmd));
+        assert_eq!(dead_world.command_success_chance_pct(&disarm_cmd), None);
+        let dead_res = dead_world.resolve_player_disarm_probabilistic(1, false);
+        assert_eq!(dead_res, DisarmResolution::OutOfRange);
+        assert_eq!(dead_world.player.hp, 100);
+        assert_eq!(dead_world.enemies[0].state, EnemyState::Neutralized);
+        assert!(dead_world.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::PlayerDisarmResolved {
+                target_id: 1,
+                resolution: DisarmResolution::OutOfRange,
+                ..
+            }
+        )));
+        assert!(dead_world.is_healthy());
+
+        // 3) Target moves outside disarm_range_m mid-windup (during the 4-tick Disarm windup) -> OutOfRange.
+        let mut windup_world = SimulationWorld::profiled_duel(gun_profile, 1.2);
+        windup_world.enemies[0].state = EnemyState::Recover {
+            remaining_ticks: 10,
+        };
+        windup_world.apply_command(disarm_cmd);
+        windup_world.step_tick();
+        windup_world.step_tick();
+        // Enemy escapes beyond Firearm disarm_range_m (1.45m) before windup completes.
+        windup_world.enemies[0].pos = Vec2::new(2.5, 0.0);
+        windup_world.step_tick();
+        windup_world.step_tick();
+        assert_eq!(
+            windup_world.enemies[0].profile.weapon,
+            EnemyWeapon::Firearm,
+            "Enemy outside disarm_range_m when windup ends must keep weapon"
+        );
+        assert_eq!(
+            windup_world.player.hp, 100,
+            "Mid-windup OutOfRange Disarm must not inflict resist chip damage"
+        );
+        assert!(windup_world.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::PlayerDisarmResolved {
+                target_id: 1,
+                weapon_before: EnemyWeapon::Firearm,
+                weapon_after: EnemyWeapon::Firearm,
+                resolution: DisarmResolution::OutOfRange,
+                ..
+            }
+        )));
+        assert!(windup_world.is_healthy());
     }
 
     #[test]

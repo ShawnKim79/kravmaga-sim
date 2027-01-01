@@ -13,9 +13,9 @@ pub mod timeline;
 
 use combat::{
     can_escape, defense_success_chance_pct, disarm_success_chance_pct, enforce_min_separation,
-    evaluate_outcome, grapple_success_chance_pct, krav_strike_success_chance_pct,
-    strike_zone_success_chance_pct, DisarmResolution, GameOutcome, GrappleResolution,
-    StrikeResolution,
+    evaluate_outcome, grapple_success_chance_pct, guard_success_chance_pct,
+    krav_strike_success_chance_pct, strike_zone_success_chance_pct, DisarmResolution, GameOutcome,
+    GrappleResolution, StrikeResolution,
 };
 use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
 pub use log::{AnomalyKind, CombatEvent, CombatHealthReport, CombatLogEntry};
@@ -511,7 +511,63 @@ impl SimulationWorld {
             .count()
     }
 
-    /// Returns the estimated success probability (`Some(15..=98)`) for probabilistic combat commands.
+    /// Selects the most urgent active threat for defensive probability evaluation:
+    /// prefers enemies currently in `Strike`, then `Telegraph` / `Grapple` (soonest remaining ticks,
+    /// then nearest distance), falling back to `player.target_id` or the nearest active enemy.
+    pub fn primary_defense_threat_enemy(&self) -> Option<&Enemy> {
+        let imminent = self
+            .enemies
+            .iter()
+            .filter(|e| {
+                e.is_active()
+                    && matches!(
+                        e.state,
+                        EnemyState::Strike { .. }
+                            | EnemyState::Telegraph { .. }
+                            | EnemyState::Grapple { .. }
+                    )
+            })
+            .min_by(|a, b| {
+                let rank = |state: &EnemyState| -> (u8, u64) {
+                    match *state {
+                        EnemyState::Strike { remaining_ticks } => (0, remaining_ticks),
+                        EnemyState::Grapple { remaining_ticks }
+                        | EnemyState::Telegraph { remaining_ticks } => (1, remaining_ticks),
+                        _ => (2, u64::MAX),
+                    }
+                };
+                rank(&a.state)
+                    .cmp(&rank(&b.state))
+                    .then_with(|| {
+                        let da = self.player.pos.distance(a.pos);
+                        let db = self.player.pos.distance(b.pos);
+                        da.total_cmp(&db)
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        if imminent.is_some() {
+            return imminent;
+        }
+        self.player
+            .target_id
+            .and_then(|id| self.enemies.iter().find(|e| e.id == id && e.is_active()))
+            .or_else(|| {
+                self.enemies
+                    .iter()
+                    .filter(|e| e.is_active())
+                    .min_by(|a, b| {
+                        let da = self.player.pos.distance(a.pos);
+                        let db = self.player.pos.distance(b.pos);
+                        da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+                    })
+            })
+    }
+
+    /// Returns the estimated success probability (`Some(0..=98)`) for probabilistic combat commands.
+    ///
+    /// For `GuardCounter` and `ParrySlip`, evaluates against [`Self::primary_defense_threat_enemy`]
+    /// so the displayed chance matches the live attack resolution roll (`0%` for `GuardCounter`
+    /// against unguardable `Firearm`, blind-spot, or `Grapple` threats).
     pub fn command_success_chance_pct(&self, cmd: &PlayerCommand) -> Option<u8> {
         let nearby = self.nearby_active_enemy_count(2.0);
         match *cmd {
@@ -552,13 +608,13 @@ impl SimulationWorld {
                     self.player.feint_primed,
                 ))
             }
-            PlayerCommand::GuardCounter | PlayerCommand::ParrySlip { .. } => {
-                let target_enemy = self
-                    .player
-                    .target_id
-                    .and_then(|id| self.enemies.iter().find(|e| e.id == id && e.is_active()))
-                    .or_else(|| self.enemies.iter().find(|e| e.is_active()))?;
-                Some(defense_success_chance_pct(&self.player, target_enemy, nearby))
+            PlayerCommand::GuardCounter => {
+                let threat = self.primary_defense_threat_enemy()?;
+                Some(guard_success_chance_pct(&self.player, threat, nearby))
+            }
+            PlayerCommand::ParrySlip { .. } => {
+                let threat = self.primary_defense_threat_enemy()?;
+                Some(defense_success_chance_pct(&self.player, threat, nearby))
             }
             _ => None,
         }
