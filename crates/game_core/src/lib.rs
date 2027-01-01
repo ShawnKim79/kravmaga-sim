@@ -12,9 +12,10 @@ pub mod state;
 pub mod timeline;
 
 use combat::{
-    can_escape, defense_success_chance_pct, enforce_min_separation, evaluate_outcome,
-    grapple_success_chance_pct, strike_success_chance_pct, GameOutcome, GrappleResolution,
-    StrikeResolution,
+    can_escape, defense_success_chance_pct, disarm_success_chance_pct, enforce_min_separation,
+    evaluate_outcome, grapple_success_chance_pct, guard_success_chance_pct,
+    krav_strike_success_chance_pct, strike_zone_success_chance_pct, DisarmResolution, GameOutcome,
+    GrappleResolution, StrikeResolution,
 };
 use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
 pub use log::{AnomalyKind, CombatEvent, CombatHealthReport, CombatLogEntry};
@@ -22,6 +23,7 @@ use log::{
     enemy_state_label, inspect_world_anomalies, player_state_label, snapshot_enemy_distances,
 };
 use replay::ReplayBuffer;
+pub use state::{CombatStyle, EnemyProfile, EnemyWeapon, SkillTier};
 use state::{
     Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone, Tick,
     Vec2,
@@ -64,8 +66,32 @@ impl SimulationWorld {
             player_hp: world.player.hp,
             enemy_count: world.enemies.len(),
         });
+        let initial_profiles: Vec<(EntityId, EnemyProfile)> = world
+            .enemies
+            .iter()
+            .map(|e| (e.id, e.profile))
+            .collect();
+        for (enemy_id, profile) in initial_profiles {
+            world.push_log(CombatEvent::EnemyProfileAssigned { enemy_id, profile });
+        }
         world.audit_anomalies();
         world
+    }
+
+    /// Creates a 1v1 duel scenario against a single [`Enemy`] configured with `profile` at `distance_m`.
+    pub fn profiled_duel(profile: EnemyProfile, distance_m: f32) -> Self {
+        let mut player = Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let dist = distance_m.max(combat::MIN_COMBAT_DISTANCE_M);
+        let label = format!(
+            "{}-{}-{}",
+            profile.style.label(),
+            profile.skill.label(),
+            profile.weapon.label()
+        );
+        let enemy =
+            Enemy::new_with_profile(1, label, Vec2::new(dist, 0.0), 80, EnemyRole::Engager, profile);
+        Self::new(player, vec![enemy])
     }
 
     /// Creates a preset 1v1, 1v2, or 1v3 Krav Maga scenario (count clamped to `1..=3`).
@@ -411,6 +437,59 @@ impl SimulationWorld {
         res
     }
 
+    /// Resolves a player disarm attempt against `target_id`, updating the enemy's weapon to
+    /// [`EnemyWeapon::Unarmed`] on success and recording structured combat & state transition logs.
+    pub fn resolve_player_disarm(&mut self, target_id: EntityId) -> DisarmResolution {
+        self.audit_anomalies();
+        let res = if let Some(idx) = self.enemies.iter().position(|e| e.id == target_id) {
+            let dist = self.player.pos.distance(self.enemies[idx].pos);
+            let weapon_before = self.enemies[idx].profile.weapon;
+            let prev_state = enemy_state_label(&self.enemies[idx].state);
+            let res = combat::resolve_player_disarm(&self.player, &mut self.enemies[idx]);
+            let profile_after = self.enemies[idx].profile;
+            let weapon_after = profile_after.weapon;
+            let next_state = enemy_state_label(&self.enemies[idx].state);
+
+            self.push_log(CombatEvent::PlayerDisarmResolved {
+                target_id,
+                enemy_profile: profile_after,
+                weapon_before,
+                weapon_after,
+                distance_m: Some(dist),
+                resolution: res,
+            });
+
+            if weapon_before != weapon_after {
+                self.push_log(CombatEvent::EnemyProfileAssigned {
+                    enemy_id: target_id,
+                    profile: profile_after,
+                });
+            }
+
+            if prev_state != next_state {
+                self.push_log(CombatEvent::EnemyStateChanged {
+                    enemy_id: target_id,
+                    from: prev_state.to_string(),
+                    to: next_state.to_string(),
+                    distance_m: dist,
+                });
+            }
+            res
+        } else {
+            self.push_log(CombatEvent::PlayerDisarmResolved {
+                target_id,
+                enemy_profile: EnemyProfile::default(),
+                weapon_before: EnemyWeapon::Unarmed,
+                weapon_after: EnemyWeapon::Unarmed,
+                distance_m: None,
+                resolution: DisarmResolution::OutOfRange,
+            });
+            DisarmResolution::OutOfRange
+        };
+        self.audit_anomalies();
+        res
+    }
+
     /// Advances deterministic xorshift64 PRNG and returns a roll in `1..=100`.
     pub fn next_roll_pct(&mut self) -> u8 {
         let mut x = self.rng_state;
@@ -432,18 +511,73 @@ impl SimulationWorld {
             .count()
     }
 
-    /// Returns the estimated success probability (`Some(15..=98)`) for probabilistic combat commands.
+    /// Selects the most urgent active threat for defensive probability evaluation:
+    /// prefers enemies currently in `Strike`, then `Telegraph` / `Grapple` (soonest remaining ticks,
+    /// then nearest distance), falling back to `player.target_id` or the nearest active enemy.
+    pub fn primary_defense_threat_enemy(&self) -> Option<&Enemy> {
+        let imminent = self
+            .enemies
+            .iter()
+            .filter(|e| {
+                e.is_active()
+                    && matches!(
+                        e.state,
+                        EnemyState::Strike { .. }
+                            | EnemyState::Telegraph { .. }
+                            | EnemyState::Grapple { .. }
+                    )
+            })
+            .min_by(|a, b| {
+                let rank = |state: &EnemyState| -> (u8, u64) {
+                    match *state {
+                        EnemyState::Strike { remaining_ticks } => (0, remaining_ticks),
+                        EnemyState::Grapple { remaining_ticks }
+                        | EnemyState::Telegraph { remaining_ticks } => (1, remaining_ticks),
+                        _ => (2, u64::MAX),
+                    }
+                };
+                rank(&a.state)
+                    .cmp(&rank(&b.state))
+                    .then_with(|| {
+                        let da = self.player.pos.distance(a.pos);
+                        let db = self.player.pos.distance(b.pos);
+                        da.total_cmp(&db)
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        if imminent.is_some() {
+            return imminent;
+        }
+        self.player
+            .target_id
+            .and_then(|id| self.enemies.iter().find(|e| e.id == id && e.is_active()))
+            .or_else(|| {
+                self.enemies
+                    .iter()
+                    .filter(|e| e.is_active())
+                    .min_by(|a, b| {
+                        let da = self.player.pos.distance(a.pos);
+                        let db = self.player.pos.distance(b.pos);
+                        da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+                    })
+            })
+    }
+
+    /// Returns the estimated success probability (`Some(0..=98)`) for probabilistic combat commands.
+    ///
+    /// For `GuardCounter` and `ParrySlip`, evaluates against [`Self::primary_defense_threat_enemy`]
+    /// so the displayed chance matches the live attack resolution roll (`0%` for `GuardCounter`
+    /// against unguardable `Firearm`, blind-spot, or `Grapple` threats).
     pub fn command_success_chance_pct(&self, cmd: &PlayerCommand) -> Option<u8> {
         let nearby = self.nearby_active_enemy_count(2.0);
         match *cmd {
             PlayerCommand::Strike { target_id, zone } => {
                 let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
-                Some(strike_success_chance_pct(
+                Some(strike_zone_success_chance_pct(
                     &self.player,
                     enemy,
                     nearby,
-                    zone == StrikeZone::Low,
-                    false,
+                    zone,
                 ))
             }
             PlayerCommand::KravStrike {
@@ -451,25 +585,36 @@ impl SimulationWorld {
                 technique,
             } => {
                 let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
-                Some(strike_success_chance_pct(
+                Some(krav_strike_success_chance_pct(
                     &self.player,
                     enemy,
                     nearby,
-                    technique == StrikeTechnique::GroinKick,
-                    technique == StrikeTechnique::PushKick,
+                    technique,
                 ))
             }
             PlayerCommand::Grapple { target_id } => {
                 let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
                 Some(grapple_success_chance_pct(&self.player, enemy, nearby))
             }
-            PlayerCommand::GuardCounter | PlayerCommand::ParrySlip { .. } => {
-                let target_enemy = self
-                    .player
-                    .target_id
-                    .and_then(|id| self.enemies.iter().find(|e| e.id == id && e.is_active()))
-                    .or_else(|| self.enemies.iter().find(|e| e.is_active()))?;
-                Some(defense_success_chance_pct(&self.player, target_enemy, nearby))
+            PlayerCommand::Disarm { target_id } => {
+                let enemy = self.enemies.iter().find(|e| e.id == target_id && e.is_active())?;
+                if !enemy.profile.weapon.is_armed() {
+                    return None;
+                }
+                Some(disarm_success_chance_pct(
+                    &self.player,
+                    enemy,
+                    nearby,
+                    self.player.feint_primed,
+                ))
+            }
+            PlayerCommand::GuardCounter => {
+                let threat = self.primary_defense_threat_enemy()?;
+                Some(guard_success_chance_pct(&self.player, threat, nearby))
+            }
+            PlayerCommand::ParrySlip { .. } => {
+                let threat = self.primary_defense_threat_enemy()?;
+                Some(defense_success_chance_pct(&self.player, threat, nearby))
             }
             _ => None,
         }
@@ -575,6 +720,51 @@ impl SimulationWorld {
             }
         }
         self.resolve_player_grapple(target_id)
+    }
+
+    /// Probabilistic close-quarters disarm resolution used during live timeline progression.
+    pub fn resolve_player_disarm_probabilistic(
+        &mut self,
+        target_id: EntityId,
+        after_feint: bool,
+    ) -> DisarmResolution {
+        let Some(idx) = self.enemies.iter().position(|e| e.id == target_id) else {
+            return self.resolve_player_disarm(target_id);
+        };
+        let enemy = &self.enemies[idx];
+        if !enemy.is_active() {
+            return self.resolve_player_disarm(target_id);
+        }
+        if !enemy.profile.weapon.is_armed() {
+            return self.resolve_player_disarm(target_id);
+        }
+        let dist = self.player.pos.distance(enemy.pos);
+        if dist > enemy.profile.weapon.spec().disarm_range_m {
+            return self.resolve_player_disarm(target_id);
+        }
+
+        let nearby = self.nearby_active_enemy_count(2.0);
+        let chance = disarm_success_chance_pct(&self.player, enemy, nearby, after_feint);
+        if self.next_roll_pct() > chance {
+            let profile = self.enemies[idx].profile;
+            let weapon = profile.weapon;
+            let chip_damage = weapon.spec().disarm_resist_chip_damage;
+            if chip_damage > 0 {
+                self.player.hp = (self.player.hp - chip_damage).max(0);
+            }
+            let res = DisarmResolution::Resisted { chip_damage };
+            self.push_log(CombatEvent::PlayerDisarmResolved {
+                target_id,
+                enemy_profile: profile,
+                weapon_before: weapon,
+                weapon_after: weapon,
+                distance_m: Some(dist),
+                resolution: res,
+            });
+            self.audit_anomalies();
+            return res;
+        }
+        self.resolve_player_disarm(target_id)
     }
 
     /// Returns whether the `ESCAPE` action is currently unlocked.
@@ -765,5 +955,121 @@ mod tests {
         // Clamping bounds
         assert_eq!(SimulationWorld::preset_scenario(0).enemies.len(), 1);
         assert_eq!(SimulationWorld::preset_scenario(9).enemies.len(), 3);
+    }
+
+    #[test]
+    fn enemy_profile_enums_stats_and_timing_differentiate_across_attributes() {
+        assert_eq!(CombatStyle::ALL.len(), 5);
+        assert_eq!(SkillTier::ALL.len(), 4);
+        assert_eq!(EnemyWeapon::ALL.len(), 4);
+        assert_eq!(CombatStyle::default(), CombatStyle::Thug);
+        assert_eq!(SkillTier::default(), SkillTier::Novice);
+        assert_eq!(EnemyWeapon::default(), EnemyWeapon::Unarmed);
+
+        // Legacy Enemy::new must preserve exact baseline role stats for compatibility.
+        let baseline = Enemy::new(1, "Base", Vec2::new(2.0, 0.0), 80, EnemyRole::Engager);
+        assert_eq!(baseline.profile, EnemyProfile::default());
+        assert_eq!(
+            baseline.stats,
+            state::FighterStats::for_enemy_role(EnemyRole::Engager)
+        );
+        assert_eq!(baseline.profile.telegraph_ticks(false), 5);
+        assert_eq!(baseline.profile.telegraph_ticks(true), 4);
+        assert_eq!(baseline.profile.guard_duration_ticks(), 4);
+        assert_eq!(baseline.profile.recover_ticks(), 6);
+
+        // Style differentiates FighterStats (Grappler strength/weight, Boxer physicality).
+        let boxer = Enemy::new(1, "Boxer", Vec2::new(2.0, 0.0), 80, EnemyRole::Engager)
+            .with_profile(EnemyProfile::new(
+                CombatStyle::Boxer,
+                SkillTier::Novice,
+                EnemyWeapon::Unarmed,
+            ));
+        let grappler = Enemy::new_with_profile(
+            2,
+            "Grappler",
+            Vec2::new(2.0, 0.0),
+            80,
+            EnemyRole::Engager,
+            EnemyProfile::new(
+                CombatStyle::Grappler,
+                SkillTier::Novice,
+                EnemyWeapon::Unarmed,
+            ),
+        );
+        assert!(boxer.stats.physical > baseline.stats.physical);
+        assert!(grappler.stats.strength > baseline.stats.strength);
+        assert!(grappler.stats.weight_kg > boxer.stats.weight_kg);
+
+        // SkillTier scales stats, telegraph windup speed, and defensive reaction speed monotonically.
+        let tiers: Vec<Enemy> = SkillTier::ALL
+            .iter()
+            .map(|&skill| {
+                Enemy::new_with_profile(
+                    1,
+                    skill.label(),
+                    Vec2::new(2.0, 0.0),
+                    80,
+                    EnemyRole::Engager,
+                    EnemyProfile::new(CombatStyle::Thug, skill, EnemyWeapon::Unarmed),
+                )
+            })
+            .collect();
+        for pair in tiers.windows(2) {
+            assert!(pair[1].stats.strength > pair[0].stats.strength);
+            assert!(pair[1].stats.physical > pair[0].stats.physical);
+            assert!(pair[1].stats.max_stamina > pair[0].stats.max_stamina);
+            assert!(pair[1].profile.telegraph_ticks(false) < pair[0].profile.telegraph_ticks(false));
+            assert!(
+                pair[1].profile.defense_reaction_bonus_pct()
+                    > pair[0].profile.defense_reaction_bonus_pct()
+            );
+            assert!(pair[1].profile.recover_ticks() < pair[0].profile.recover_ticks());
+        }
+
+        // Boxer has faster telegraph than Thug at equal skill; Blunt/Firearm add windup ticks.
+        assert!(boxer.profile.telegraph_ticks(false) < baseline.profile.telegraph_ticks(false));
+        let blunt = EnemyProfile::default().with_weapon(EnemyWeapon::Blunt);
+        let firearm = EnemyProfile::default().with_weapon(EnemyWeapon::Firearm);
+        assert!(blunt.telegraph_ticks(false) > baseline.profile.telegraph_ticks(false));
+        assert!(firearm.telegraph_ticks(false) > baseline.profile.telegraph_ticks(false));
+    }
+
+    #[test]
+    fn enemy_profile_propagates_to_replay_snapshot_combat_events_and_jsonl() {
+        let player = Player::new(Vec2::ZERO, 0.0, 100);
+        let p1 = EnemyProfile::new(CombatStyle::Boxer, SkillTier::Veteran, EnemyWeapon::Bladed);
+        let p2 = EnemyProfile::new(CombatStyle::Grappler, SkillTier::Trained, EnemyWeapon::Blunt);
+        let p3 = EnemyProfile::new(CombatStyle::Mixed, SkillTier::Untrained, EnemyWeapon::Firearm);
+        let enemies = vec![
+            Enemy::new_with_profile(1, "E1", Vec2::new(2.0, 0.0), 80, EnemyRole::Engager, p1),
+            Enemy::new_with_profile(2, "E2", Vec2::new(1.8, 2.0), 75, EnemyRole::Flanker, p2),
+            Enemy::new_with_profile(3, "E3", Vec2::new(3.5, -1.5), 70, EnemyRole::Circler, p3),
+        ];
+        let world = SimulationWorld::new(player, enemies);
+        assert!(world.is_healthy());
+
+        let frame0 = &world.replay.frames()[0];
+        assert_eq!(frame0.enemies.len(), 3);
+        assert_eq!(frame0.enemies[0].profile, p1);
+        assert_eq!(frame0.enemies[1].profile, p2);
+        assert_eq!(frame0.enemies[2].profile, p3);
+
+        let replay_jsonl = world.replay.to_json_lines();
+        assert!(replay_jsonl.contains("\"style\":\"BOXER\",\"skill\":\"VETERAN\",\"weapon\":\"BLADED\""));
+        assert!(replay_jsonl.contains("\"style\":\"GRAPPLER\",\"skill\":\"TRAINED\",\"weapon\":\"BLUNT\""));
+        assert!(replay_jsonl.contains("\"style\":\"MIXED\",\"skill\":\"UNTRAINED\",\"weapon\":\"FIREARM\""));
+
+        for (id, expected) in [(1, p1), (2, p2), (3, p3)] {
+            assert!(world.combat_logs.iter().any(|entry| matches!(
+                entry.event,
+                CombatEvent::EnemyProfileAssigned { enemy_id, profile }
+                    if enemy_id == id && profile == expected
+            )));
+        }
+
+        let log_jsonl = world.combat_logs_jsonl();
+        assert_eq!(log_jsonl.lines().count(), world.combat_logs.len());
+        assert!(log_jsonl.contains("EnemyProfile #1 style=BOXER skill=VETERAN weapon=BLADED"));
     }
 }

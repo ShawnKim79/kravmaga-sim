@@ -707,7 +707,7 @@ impl ClientState {
 
     /// Normalized `[0.0, 1.0]` action progress for the live player state during RTS playback.
     pub fn live_player_action_phase(&self) -> Option<f32> {
-        use game_core::combat::GRAPPLE_WINDUP_TICKS;
+        use game_core::combat::{DISARM_WINDUP_TICKS, GRAPPLE_WINDUP_TICKS};
         use game_core::state::{DefenseState, EngagingState, OffenseState};
 
         let sub = if self.rts_paused {
@@ -740,6 +740,10 @@ impl ClientState {
                 remaining_ticks,
                 ..
             })) => (*remaining_ticks, GRAPPLE_WINDUP_TICKS),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Disarm {
+                remaining_ticks,
+                ..
+            })) => (*remaining_ticks, DISARM_WINDUP_TICKS),
             PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
                 remaining_ticks,
                 ..
@@ -1036,6 +1040,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         (UiLocale::Ko, PlayerCommand::Grapple { target_id }) => {
             format!("근접 클린치/잡기 (<=0.5m) -> 적 #{target_id}")
         }
+        (UiLocale::Ko, PlayerCommand::Disarm { target_id }) => {
+            format!("무장 해제 (Disarm) -> 적 #{target_id}")
+        }
         (UiLocale::Ko, PlayerCommand::GuardCounter) => "정면 가드 & 반격 대기".to_string(),
         (UiLocale::Ko, PlayerCommand::ParrySlip { dir }) => {
             format!("패리 슬립 (흘리기): {}", format_direction(*dir, locale))
@@ -1081,6 +1088,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         (UiLocale::En, PlayerCommand::Grapple { target_id }) => {
             format!("Grapple / Clinch (<=0.5m) -> Enemy #{target_id}")
         }
+        (UiLocale::En, PlayerCommand::Disarm { target_id }) => {
+            format!("Disarm Weapon -> Enemy #{target_id}")
+        }
         (UiLocale::En, PlayerCommand::GuardCounter) => "Guard & Counter".to_string(),
         (UiLocale::En, PlayerCommand::ParrySlip { dir }) => {
             format!("Parry & Slip: {}", format_direction(*dir, locale))
@@ -1108,6 +1118,7 @@ pub fn format_player_state(state: &PlayerState, locale: UiLocale) -> String {
         (UiLocale::Ko, "STRIKE_ELBOW") => "팔꿈치 타격 (ELBOW)".to_string(),
         (UiLocale::Ko, "FEINT") => "페이크 (FEINT)".to_string(),
         (UiLocale::Ko, "GRAPPLE") => "잡기/클린치 (GRAPPLE)".to_string(),
+        (UiLocale::Ko, "DISARM") => "무장 해제 (DISARM)".to_string(),
         (UiLocale::Ko, "GUARD_COUNTER") => "정면 가드 (GUARD)".to_string(),
         (UiLocale::Ko, "PARRY_SLIP") => "흘리기 이동 (PARRY_SLIP)".to_string(),
         (UiLocale::Ko, "INTERCEPT_REACT") => "난입 대응! (INTERCEPT)".to_string(),
@@ -1286,5 +1297,30 @@ fn format_blind_cue(cue: &BlindSpotCue, locale: UiLocale) -> String {
         (UiLocale::En, BlindSpotCue::InterceptWarning { enemy_id, sector }) => {
             format!("[{}] Enemy #{enemy_id} intercept!", sec_str(*sector))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use game_core::state::{CombatStyle, EnemyProfile, EnemyWeapon, SkillTier};
+
+    #[test]
+    fn formats_disarm_command_and_tracks_live_disarm_action_phase() {
+        let profile = EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm);
+        let world = SimulationWorld::profiled_duel(profile, 1.2);
+        let mut client = ClientState::from_world(world);
+
+        let disarm_cmd = PlayerCommand::Disarm { target_id: 1 };
+        assert!(client.world.available_commands().contains(&disarm_cmd));
+
+        let ko = format_command_with_chance(&client.world, &disarm_cmd, UiLocale::Ko);
+        let en = format_command_with_chance(&client.world, &disarm_cmd, UiLocale::En);
+        assert!(ko.contains("무장 해제") && ko.contains('%'));
+        assert!(en.contains("Disarm Weapon") && en.contains('%'));
+
+        client.world.apply_command(disarm_cmd);
+        assert!(format_player_state(&client.world.player.state, UiLocale::Ko).contains("DISARM"));
+        assert!(client.live_player_action_phase().is_some());
     }
 }

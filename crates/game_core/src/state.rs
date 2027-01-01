@@ -292,6 +292,12 @@ pub enum OffenseState {
         target_id: EntityId,
         remaining_ticks: u64,
     },
+    /// Close-quarters weapon disarm attempt against an armed enemy.
+    Disarm {
+        target_id: EntityId,
+        remaining_ticks: u64,
+        after_feint: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +366,42 @@ impl FighterStats {
         }
     }
 
+    /// Computes enemy physical attributes from tactical [`EnemyRole`] and combat [`EnemyProfile`].
+    ///
+    /// For the default profile (`Thug` / `Novice` / `Unarmed`), all deltas are zero so
+    /// baseline role stats match [`FighterStats::for_enemy_role`] identically.
+    pub const fn for_enemy_role_and_profile(role: EnemyRole, profile: EnemyProfile) -> Self {
+        let base = Self::for_enemy_role(role);
+        let (style_str, style_phy, style_wt, style_stam): (i16, i16, i16, i16) = match profile.style
+        {
+            CombatStyle::Thug => (0, 0, 0, 0),
+            CombatStyle::Boxer => (-2, 8, -2, 5),
+            CombatStyle::Kickboxer => (2, 6, 0, 8),
+            CombatStyle::Grappler => (10, 2, 6, 10),
+            CombatStyle::Mixed => (5, 7, 2, 10),
+        };
+        let (skill_str, skill_phy, skill_stam): (i16, i16, i16) = match profile.skill {
+            SkillTier::Untrained => (-8, -10, -15),
+            SkillTier::Novice => (0, 0, 0),
+            SkillTier::Trained => (6, 8, 10),
+            SkillTier::Veteran => (12, 15, 20),
+        };
+
+        let strength = clamp_i16(base.strength as i16 + style_str + skill_str, 15, 98) as u8;
+        let physical = clamp_i16(base.physical as i16 + style_phy + skill_phy, 15, 98) as u8;
+        let weight_kg = clamp_i16(base.weight_kg as i16 + style_wt, 50, 130) as u16;
+        let max_stamina =
+            clamp_i16(base.max_stamina as i16 + style_stam + skill_stam, 60, 150) as u8;
+
+        Self {
+            strength,
+            physical,
+            weight_kg,
+            stamina: max_stamina,
+            max_stamina,
+        }
+    }
+
     pub fn stamina_ratio(self) -> f32 {
         if self.max_stamina == 0 {
             0.0
@@ -404,6 +446,251 @@ impl Player {
             state: PlayerState::Observe,
             feint_primed: false,
         }
+    }
+}
+
+/// Combat background / fighting discipline of an enemy fighter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CombatStyle {
+    /// Untrained street brawler / robber: wide swings, undisciplined guard & footwork.
+    #[default]
+    Thug,
+    /// Boxing background: tight high guard, head movement, crisp punch counters; exposed to low kicks/clinch.
+    Boxer,
+    /// Kickboxing / Muay Thai: strong low/mid kick checks and stand-up range control.
+    Kickboxer,
+    /// Wrestling / Judo / BJJ: strong clinch/grapple resistance and takedown pressure.
+    Grappler,
+    /// Mixed martial arts: balanced striking and grappling defense across all zones.
+    Mixed,
+}
+
+impl CombatStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Thug,
+        Self::Boxer,
+        Self::Kickboxer,
+        Self::Grappler,
+        Self::Mixed,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Thug => "THUG",
+            Self::Boxer => "BOXER",
+            Self::Kickboxer => "KICKBOXER",
+            Self::Grappler => "GRAPPLER",
+            Self::Mixed => "MIXED",
+        }
+    }
+}
+
+/// Training proficiency tier affecting physical stats, telegraph speed, and defensive reactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum SkillTier {
+    Untrained,
+    #[default]
+    Novice,
+    Trained,
+    Veteran,
+}
+
+impl SkillTier {
+    pub const ALL: [Self; 4] = [
+        Self::Untrained,
+        Self::Novice,
+        Self::Trained,
+        Self::Veteran,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Untrained => "UNTRAINED",
+            Self::Novice => "NOVICE",
+            Self::Trained => "TRAINED",
+            Self::Veteran => "VETERAN",
+        }
+    }
+}
+
+/// Weapon currently carried by an enemy fighter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnemyWeapon {
+    /// Empty-handed combatant.
+    #[default]
+    Unarmed,
+    /// Bat, pipe, or baton: extended strike reach and heavy concussive stagger.
+    Blunt,
+    /// Knife or edged weapon: lethal damage and high frontal-guard penetration danger.
+    Bladed,
+    /// Handgun: ranged aiming threat and lethal shot unless interrupted, slipped, or disarmed.
+    Firearm,
+}
+
+impl EnemyWeapon {
+    pub const ALL: [Self; 4] = [Self::Unarmed, Self::Blunt, Self::Bladed, Self::Firearm];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unarmed => "UNARMED",
+            Self::Blunt => "BLUNT",
+            Self::Bladed => "BLADED",
+            Self::Firearm => "FIREARM",
+        }
+    }
+
+    pub const fn is_armed(self) -> bool {
+        !matches!(self, Self::Unarmed)
+    }
+}
+
+/// Composite enemy combat profile combining discipline, training tier, and armament.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnemyProfile {
+    pub style: CombatStyle,
+    pub skill: SkillTier,
+    pub weapon: EnemyWeapon,
+}
+
+impl EnemyProfile {
+    pub const fn new(style: CombatStyle, skill: SkillTier, weapon: EnemyWeapon) -> Self {
+        Self {
+            style,
+            skill,
+            weapon,
+        }
+    }
+
+    pub const fn with_style(mut self, style: CombatStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub const fn with_skill(mut self, skill: SkillTier) -> Self {
+        self.skill = skill;
+        self
+    }
+
+    pub const fn with_weapon(mut self, weapon: EnemyWeapon) -> Self {
+        self.weapon = weapon;
+        self
+    }
+
+    pub const fn is_armed(self) -> bool {
+        self.weapon.is_armed()
+    }
+
+    /// Returns true when this profile matches the legacy baseline (`Thug`, `Novice`, `Unarmed`).
+    pub const fn is_default_baseline(self) -> bool {
+        matches!(self.style, CombatStyle::Thug)
+            && matches!(self.skill, SkillTier::Novice)
+            && matches!(self.weapon, EnemyWeapon::Unarmed)
+    }
+
+    /// Attack wind-up (`TELEGRAPH`) duration in ticks.
+    ///
+    /// Baseline (`Thug` / `Novice` / `Unarmed`) yields `4` ticks in close range and `5` ticks
+    /// at standard melee range; higher [`SkillTier`] shortens wind-up while heavy weapons
+    /// (`Blunt`, `Firearm` aiming) add wind-up frames.
+    pub const fn telegraph_ticks(self, close_range: bool) -> u64 {
+        let base: i16 = if close_range { 4 } else { 5 };
+        let skill_delta: i16 = match self.skill {
+            SkillTier::Untrained => 2,
+            SkillTier::Novice => 0,
+            SkillTier::Trained => -1,
+            SkillTier::Veteran => -2,
+        };
+        let style_delta: i16 = match self.style {
+            CombatStyle::Boxer => -1,
+            _ => 0,
+        };
+        let weapon_delta: i16 = match self.weapon {
+            EnemyWeapon::Unarmed | EnemyWeapon::Bladed => 0,
+            EnemyWeapon::Blunt | EnemyWeapon::Firearm => 1,
+        };
+        clamp_i16(base + skill_delta + style_delta + weapon_delta, 2, 9) as u64
+    }
+
+    /// Defensive `GUARD` stance duration in ticks (baseline `4` for `Thug` / `Novice` / `Unarmed`).
+    pub const fn guard_duration_ticks(self) -> u64 {
+        let base: i16 = 4;
+        let skill_delta: i16 = match self.skill {
+            SkillTier::Untrained => -1,
+            SkillTier::Novice => 0,
+            SkillTier::Trained => 1,
+            SkillTier::Veteran => 2,
+        };
+        let style_delta: i16 = match self.style {
+            CombatStyle::Boxer | CombatStyle::Mixed => 1,
+            _ => 0,
+        };
+        let weapon_delta: i16 = match self.weapon {
+            EnemyWeapon::Firearm => -1,
+            _ => 0,
+        };
+        clamp_i16(base + skill_delta + style_delta + weapon_delta, 2, 8) as u64
+    }
+
+    /// Post-attack `RECOVER` duration in ticks (baseline `6` for `Thug` / `Novice` / `Unarmed`).
+    pub const fn recover_ticks(self) -> u64 {
+        let base: i16 = match self.skill {
+            SkillTier::Untrained => 8,
+            SkillTier::Novice => 6,
+            SkillTier::Trained => 5,
+            SkillTier::Veteran => 4,
+        };
+        let weapon_delta: i16 = match self.weapon {
+            EnemyWeapon::Blunt => 1,
+            _ => 0,
+        };
+        clamp_i16(base + weapon_delta, 3, 9) as u64
+    }
+
+    /// Defensive reaction / guard-evade speed modifier (percentage points).
+    /// Positive values mean sharper enemy reactions that make player attacks harder to land cleanly.
+    pub const fn defense_reaction_bonus_pct(self) -> i32 {
+        let skill = match self.skill {
+            SkillTier::Untrained => -8,
+            SkillTier::Novice => 0,
+            SkillTier::Trained => 8,
+            SkillTier::Veteran => 15,
+        };
+        let style = match self.style {
+            CombatStyle::Thug => 0,
+            CombatStyle::Boxer => 4,
+            CombatStyle::Kickboxer => 3,
+            CombatStyle::Grappler => 2,
+            CombatStyle::Mixed => 5,
+        };
+        skill + style
+    }
+
+    /// Counter-attack / pressure modifier (percentage points) lowering player defensive margin.
+    pub const fn counter_threat_bonus_pct(self) -> i32 {
+        let skill = match self.skill {
+            SkillTier::Untrained => -6,
+            SkillTier::Novice => 0,
+            SkillTier::Trained => 7,
+            SkillTier::Veteran => 14,
+        };
+        let style = match self.style {
+            CombatStyle::Thug => 0,
+            CombatStyle::Boxer => 5,
+            CombatStyle::Kickboxer => 4,
+            CombatStyle::Grappler => 3,
+            CombatStyle::Mixed => 5,
+        };
+        skill + style
+    }
+}
+
+const fn clamp_i16(val: i16, min: i16, max: i16) -> i16 {
+    if val < min {
+        min
+    } else if val > max {
+        max
+    } else {
+        val
     }
 }
 
@@ -459,6 +746,7 @@ pub struct Enemy {
     pub max_hp: i32,
     pub stats: FighterStats,
     pub role: EnemyRole,
+    pub profile: EnemyProfile,
     pub state: EnemyState,
     /// Last known position/velocity remembered by the player before leaving FOV.
     pub last_seen_pos: Option<Vec2>,
@@ -472,6 +760,17 @@ impl Enemy {
         max_hp: i32,
         role: EnemyRole,
     ) -> Self {
+        Self::new_with_profile(id, name, pos, max_hp, role, EnemyProfile::default())
+    }
+
+    pub fn new_with_profile(
+        id: EntityId,
+        name: impl Into<String>,
+        pos: Vec2,
+        max_hp: i32,
+        role: EnemyRole,
+        profile: EnemyProfile,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -481,11 +780,24 @@ impl Enemy {
             knockback_slide: None,
             hp: max_hp,
             max_hp,
-            stats: FighterStats::for_enemy_role(role),
+            stats: FighterStats::for_enemy_role_and_profile(role, profile),
             role,
+            profile,
             state: EnemyState::Stalk,
             last_seen_pos: None,
         }
+    }
+
+    /// Replaces this enemy's [`EnemyProfile`] and recalculates role+profile [`FighterStats`].
+    pub fn with_profile(mut self, profile: EnemyProfile) -> Self {
+        self.profile = profile;
+        self.stats = FighterStats::for_enemy_role_and_profile(self.role, profile);
+        self
+    }
+
+    /// Updates only the carried weapon (e.g., stripping a weapon via `Disarm`).
+    pub fn set_weapon(&mut self, weapon: EnemyWeapon) {
+        self.profile.weapon = weapon;
     }
 
     pub fn is_active(&self) -> bool {

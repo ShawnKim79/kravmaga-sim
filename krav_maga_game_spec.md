@@ -137,6 +137,26 @@
 - **`GuardFlinch` (정면 가드 중 피격/50% 관통):** 짧은 가드 자세 밀림 후 즉시 재교전.
 - **카운터(`TELEGRAPH` 중 피격) 보너스:** 위 기본 반응에 경직 시간 `1.5배` 적용.
 
+### 7.6 적 속성 모델 (`EnemyProfile`) 및 무장·무장 해제 (`Disarm`) 규칙
+적 캐릭터는 전투 배경(`CombatStyle`), 수련 정도(`SkillTier`), 무장 상태(`EnemyWeapon`)로 구성된 `EnemyProfile`을 가지며, 기본값은 기존 호환성을 유지하는 `(Thug, Novice, Unarmed)`이다.
+- **전투 배경 (`CombatStyle`):**
+  - `Thug`: 기본 기준선 (비수련 불량배).
+  - `Boxer`: 상단(`High`/`PalmHeel`) 회피·가드 보정 높고 선딜이 짧으나, 하단(`Low`/`GroinKick`/`PushKick`) 및 클린치(`Grapple`)에 상대적 취약.
+  - `Kickboxer`: 중·하단 킥(`Low`/`GroinKick`/`PushKick`) 대응·가드 관통 억제 우수.
+  - `Grappler`: 클린치·그랩(`Grapple`) 저항·피해 경감 강하나 스탠드업 타격에 상대적 노출.
+  - `Mixed`: 타격·그랩 전 영역 균형 방어.
+- **수련 정도 (`SkillTier`):** `Untrained` / `Novice` / `Trained` / `Veteran`
+  - 숙련도가 높을수록 `FighterStats`(근력·피지컬·최대 스태미나)가 상승하고, `TELEGRAPH` 선딜과 `RECOVER` 후딜이 단축되며, 적 방어 반응 보정(`defense_reaction_bonus_pct`, 플레이어 타격 명중률 감소) 및 카운터 압박 보정(`counter_threat_bonus_pct`, 플레이어 방어·회피 성공률 감소)이 강화된다.
+- **방어/회피 확률 실판정 일치 (`GUARD_COUNTER` / `PARRY_SLIP`):**
+  - `GUARD_COUNTER`와 `PARRY_SLIP`은 현재 가장 급박한 공격/선딜 위협 적(`Strike` > `Telegraph`/`Grapple` 순, 없으면 주 타겟 폴백)을 기준으로 `guard_success_chance_pct` / `defense_success_chance_pct`를 계산해 HUD/TUI에 표시하며, 실제 공격 해결(`timeline.rs`)에서도 동일한 확률로 성공/실패를 판정한다.
+  - 방어/회피 판정 실패 시 피격(`HitPlayer`) 및 플레이어 `STAGGER`가 적용된다. `Firearm` 공격·사각(`OUT_OF_FOV`) 공격·적 `Grapple`에 대한 `GUARD_COUNTER`는 표시 확률 `0%`이며 실제로도 방어할 수 없다.
+- **무장 상태 (`EnemyWeapon`) 및 위협/무장 해제 (`Disarm`):**
+  - `Unarmed`: 유효 사거리 `1.6m` (위협 진입 `1.5m`), 기본 피해 `18`, 정면 가드 성공 시 피해 `0`.
+  - `Blunt` (둔기): 유효 사거리 `2.1m` (위협 진입 `1.95m`), 기본 피해 `28`, 강한 피격 경직(`8 ticks`), 정면 가드 성공 시 관통 피해(`8`), 무장 해제 사거리 `1.35m`.
+  - `Bladed` (흉기): 유효 사거리 `1.75m` (위협 진입 `1.65m`), 치명 피해 `34`, 정면 가드 성공 시 관통 피해(`14`), 무장 해제 사거리 `1.35m`.
+  - `Firearm` (총기): 원거리 조준 위협 사거리 `5.0m` / 사격 사거리 `5.5m`, 치명 피해 `45`, 맨손 `GUARD_COUNTER` 방어 불가(`guardable = false`, `guard_chip_damage = 0`, 가드 가능한 다른 위협이 없을 때 `available_commands`에서 제외 및 표시 확률 `0%`), 사거리 내 조준 시 자동 일시정지 및 `ESCAPE` 거리 조건 확장(`>= 6.0m`), 원거리 `PARRY_SLIP` 성공 시 사선 회피 스텝. 근접(`<= 1.45m`) 진입 시 `PlayerCommand::Disarm` 선택 가능.
+  - **`Disarm` 판정:** 확률 롤 완료 후 스태미나(`12`)를 차감해 표시 확률과 실제 스태미나 임계(`stamina < 30`) 판정이 일치한다. 성공 시 `enemy.profile.weapon`을 `EnemyWeapon::Unarmed`로 전환하고 경직 부여 및 `CombatEvent::PlayerDisarmResolved`·`EnemySnapshot.profile`에 기록한다. 실패(저항) 시 무장별 치명 위험에 따른 반격 피해(`chip_damage`)가 적용되며, 비활성(`Neutralized`) 대상이나 선딜 도중 사거리 이탈 시 `OutOfRange`로 안전하게 종료된다.
+
 ---
 
 ## 8. 권장 Rust 프로젝트 디렉토리 구조

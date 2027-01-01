@@ -2,8 +2,8 @@
 
 use crate::log::{enemy_state_label, player_state_label};
 use crate::state::{
-    DefenseState, Direction, Enemy, EnemyRole, EngagingState, EntityId, ImpactPhysics,
-    OffenseState, Player, PlayerState, StrikeZone, Tick, Vec2,
+    DefenseState, Direction, Enemy, EnemyProfile, EnemyRole, EngagingState, EntityId,
+    ImpactPhysics, OffenseState, Player, PlayerState, StrikeZone, Tick, Vec2,
 };
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub struct EnemySnapshot {
     pub pos: Vec2,
     pub hp: i32,
     pub role: EnemyRole,
+    pub profile: EnemyProfile,
     pub state_label: String,
     pub last_impact: Option<ImpactPhysics>,
 }
@@ -86,6 +87,7 @@ impl ReplayBuffer {
                     pos: e.pos,
                     hp: e.hp,
                     role: e.role,
+                    profile: e.profile,
                     state_label: enemy_state_label(&e.state).to_string(),
                     last_impact: e.last_impact,
                 })
@@ -102,14 +104,29 @@ impl ReplayBuffer {
     pub fn to_json_lines(&self) -> String {
         let mut out = String::new();
         for f in &self.frames {
+            let profiles = f
+                .enemies
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"id\":{},\"style\":\"{}\",\"skill\":\"{}\",\"weapon\":\"{}\"}}",
+                        e.id,
+                        e.profile.style.label(),
+                        e.profile.skill.label(),
+                        e.profile.weapon.label()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             out.push_str(&format!(
-                "{{\"tick\":{},\"player_pos\":[{:.2},{:.2}],\"look_angle_deg\":{:.1},\"player_state\":\"{}\",\"enemies\":{}}}\n",
+                "{{\"tick\":{},\"player_pos\":[{:.2},{:.2}],\"look_angle_deg\":{:.1},\"player_state\":\"{}\",\"enemies\":{},\"enemy_profiles\":[{}]}}\n",
                 f.tick,
                 f.player_pos.x,
                 f.player_pos.y,
                 f.look_angle_deg,
                 f.player_state_label,
-                f.enemies.len()
+                f.enemies.len(),
+                profiles
             ));
         }
         out

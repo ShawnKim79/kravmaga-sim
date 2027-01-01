@@ -193,6 +193,7 @@ pub fn render_log_panel(
                 CombatEvent::PlayerStrikeResolved { .. }
                     | CombatEvent::PlayerKravStrikeResolved { .. }
                     | CombatEvent::PlayerGrappleResolved { .. }
+                    | CombatEvent::PlayerDisarmResolved { .. }
                     | CombatEvent::EnemyAttackResolved { .. }
                     | CombatEvent::OutcomeChanged { .. }
             ) {
