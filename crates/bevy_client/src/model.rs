@@ -1,14 +1,17 @@
 //! Virtua Fighter 1 (1993) style flat-shaded, multi-segment articulated humanoid models
 //! and deterministic `EnemyState` -> color & pose mapping with smooth interpolation.
 
-use std::f32::consts::{FRAC_PI_4, FRAC_PI_6, FRAC_PI_8, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, FRAC_PI_8, PI, TAU};
 
 use bevy::color::Color;
 use bevy::math::{EulerRot, Quat};
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
-use game_core::state::{Enemy, EnemyRole, EnemyState, EntityId, HitReactionKind, PlayerState};
+use game_core::state::{
+    CombatStyle, Enemy, EnemyProfile, EnemyRole, EnemyState, EnemyWeapon, EntityId,
+    HitReactionKind, PlayerState, SkillTier,
+};
 
 /// Base world-Y height (meters) of the pelvis pivot when standing with `hip_offset_y = 0.0`.
 pub const PELVIS_BASE_HEIGHT_M: f32 = 0.87;
@@ -416,7 +419,20 @@ impl EnemyVisualSpec {
 
 /// Maps any [`EnemyState`] variant to its distinct 3D color, emissive highlight, and articulated pose.
 pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
-    let code = match state {
+    pose_and_style_for_state_label(enemy_state_pose_code(state))
+}
+
+/// Maps an [`EnemyState`] and [`EnemyProfile`] (`CombatStyle`, `SkillTier`, `EnemyWeapon`)
+/// to its articulated 3D pose while preserving canonical state colors and labels.
+pub fn pose_and_style_for_enemy_profile_state(
+    state: &EnemyState,
+    profile: EnemyProfile,
+) -> EnemyVisualSpec {
+    pose_and_style_for_profile_state_label(enemy_state_pose_code(state), profile)
+}
+
+fn enemy_state_pose_code(state: &EnemyState) -> &'static str {
+    match state {
         EnemyState::Stalk => "STALK",
         EnemyState::Advance { .. } => "ADVANCE",
         EnemyState::Guard { .. } => "GUARD",
@@ -434,8 +450,819 @@ pub fn pose_and_style_for_enemy_state(state: &EnemyState) -> EnemyVisualSpec {
         EnemyState::Knockdown { .. } => "KNOCKDOWN",
         EnemyState::Blocked => "BLOCKED",
         EnemyState::Neutralized => "NEUTRALIZED",
+    }
+}
+
+/// Maps a canonical state label and [`EnemyProfile`] (used by both live and 3D replay)
+/// to a style-, skill-, and weapon-differentiated VF1 pose while keeping canonical state colors.
+pub fn pose_and_style_for_profile_state_label(
+    label: &str,
+    profile: EnemyProfile,
+) -> EnemyVisualSpec {
+    let mut spec = pose_and_style_for_state_label(label);
+    if !matches!(
+        spec.state_code,
+        "STALK" | "ADVANCE" | "GUARD" | "TELEGRAPH" | "STRIKE" | "GRAPPLE" | "RECOVER"
+    ) {
+        return spec;
+    }
+
+    let style_pose = style_pose_for_state_label(spec.state_code, profile.style)
+        .unwrap_or(spec.pose);
+    let armed_pose = if profile.weapon.is_armed() {
+        weapon_pose_for_state_label(spec.state_code, profile.weapon).unwrap_or(style_pose)
+    } else {
+        style_pose
     };
-    pose_and_style_for_state_label(code)
+    let ready_ref = if profile.weapon.is_armed() {
+        weapon_pose_for_state_label("STALK", profile.weapon).unwrap_or(armed_pose)
+    } else {
+        style_pose_for_state_label("STALK", profile.style).unwrap_or(armed_pose)
+    };
+    spec.pose = apply_skill_tier_modulation(
+        armed_pose,
+        ready_ref,
+        spec.state_code,
+        profile.skill,
+        profile.weapon,
+    );
+    spec
+}
+
+/// Returns a distinct, biomechanically validated standing pose for each [`CombatStyle`].
+fn style_pose_for_state_label(state_code: &str, style: CombatStyle) -> Option<EnemyPoseSpec> {
+    match style {
+        CombatStyle::Thug => match state_code {
+            // Loose, squared-off street brawler stance: lower wide fists, slightly raised chin
+            "STALK" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.0,
+                lunge_offset_z: 0.0,
+                torso_pitch_rad: -0.04,
+                torso_yaw_rad: 0.18,
+                torso_roll_rad: 0.02,
+                waist_euler: [-0.02, 0.10, 0.02],
+                head_euler: [0.06, -0.26, -0.02],
+                left_arm_euler: [0.74, -0.18, 0.20],
+                right_arm_euler: [0.64, 0.20, -0.20],
+                left_elbow_pitch_rad: 1.24,
+                right_elbow_pitch_rad: 1.36,
+                left_hip_euler: [0.46, -0.14, -0.10],
+                right_hip_euler: [-0.24, 0.16, 0.12],
+                left_knee_pitch_rad: -0.64,
+                right_knee_pitch_rad: -0.34,
+            }),
+            // Sloppy, wide-elbowed street guard (still clearly elevated above Stalk)
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.01,
+                lunge_offset_z: 0.05,
+                torso_pitch_rad: -0.04,
+                torso_yaw_rad: 0.06,
+                torso_roll_rad: -0.04,
+                waist_euler: [-0.04, 0.04, -0.02],
+                head_euler: [0.10, -0.08, 0.03],
+                left_arm_euler: [1.48, -0.16, 0.24],
+                right_arm_euler: [1.34, 0.18, -0.24],
+                left_elbow_pitch_rad: 1.38,
+                right_elbow_pitch_rad: 1.46,
+                left_hip_euler: [0.46, -0.10, -0.12],
+                right_hip_euler: [-0.10, 0.10, 0.12],
+                left_knee_pitch_rad: -0.66,
+                right_knee_pitch_rad: -0.50,
+            }),
+            _ => None,
+        },
+        CombatStyle::Boxer => match state_code {
+            // Strongly bladed boxing stance: chin tucked behind lead shoulder, tight high rear hand
+            "STALK" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.02,
+                lunge_offset_z: 0.0,
+                torso_pitch_rad: -0.12,
+                torso_yaw_rad: 0.44,
+                torso_roll_rad: -0.04,
+                waist_euler: [-0.08, 0.20, -0.02],
+                head_euler: [-0.14, -0.56, 0.06],
+                left_arm_euler: [1.26, -0.24, 0.22],
+                right_arm_euler: [1.54, 0.36, -0.30],
+                left_elbow_pitch_rad: 1.48,
+                right_elbow_pitch_rad: 1.88,
+                left_hip_euler: [0.46, -0.18, -0.10],
+                right_hip_euler: [-0.24, 0.18, 0.12],
+                left_knee_pitch_rad: -0.62,
+                right_knee_pitch_rad: -0.44,
+            }),
+            "ADVANCE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: -0.10,
+                torso_pitch_rad: -0.18,
+                torso_yaw_rad: 0.38,
+                torso_roll_rad: -0.03,
+                waist_euler: [-0.08, 0.16, -0.02],
+                head_euler: [-0.10, -0.48, 0.04],
+                left_arm_euler: [1.34, -0.26, 0.24],
+                right_arm_euler: [1.56, 0.36, -0.30],
+                left_elbow_pitch_rad: 1.54,
+                right_elbow_pitch_rad: 1.86,
+                left_hip_euler: [0.64, -0.14, -0.10],
+                right_hip_euler: [-0.18, 0.14, 0.10],
+                left_knee_pitch_rad: -0.78,
+                right_knee_pitch_rad: -0.44,
+            }),
+            // Ultra-tight Peek-a-Boo / High Boxing Shell: elbows tucked over ribs, fists tight by cheekbones, chin buried
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: 0.04,
+                torso_pitch_rad: -0.20,
+                torso_yaw_rad: 0.36,
+                torso_roll_rad: -0.04,
+                waist_euler: [-0.12, 0.16, -0.02],
+                head_euler: [-0.14, -0.46, 0.04],
+                left_arm_euler: [1.22, -0.28, 0.18],
+                right_arm_euler: [1.26, 0.30, -0.18],
+                left_elbow_pitch_rad: 2.02,
+                right_elbow_pitch_rad: 2.06,
+                left_hip_euler: [0.58, -0.16, -0.10],
+                right_hip_euler: [-0.14, 0.16, 0.10],
+                left_knee_pitch_rad: -0.82,
+                right_knee_pitch_rad: -0.66,
+            }),
+            // Compact boxing slip-and-load counter coil (minimal tell, tight rear fist)
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: 0.02,
+                torso_pitch_rad: -0.08,
+                torso_yaw_rad: -0.24,
+                torso_roll_rad: 0.12,
+                waist_euler: [-0.04, -0.20, 0.08],
+                head_euler: [0.06, 0.40, -0.14],
+                left_arm_euler: [1.46, -0.28, 0.24],
+                right_arm_euler: [1.02, 0.40, -0.32],
+                left_elbow_pitch_rad: 1.46,
+                right_elbow_pitch_rad: 1.84,
+                left_hip_euler: [0.54, -0.14, -0.10],
+                right_hip_euler: [-0.26, 0.16, 0.12],
+                left_knee_pitch_rad: -0.74,
+                right_knee_pitch_rad: -0.76,
+            }),
+            // Crisp straight boxing cross: sharp hip/shoulder snap, lead fist glued to cheek
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: -0.30,
+                torso_pitch_rad: -0.20,
+                torso_yaw_rad: 0.56,
+                torso_roll_rad: 0.08,
+                waist_euler: [-0.08, 0.46, 0.06],
+                head_euler: [0.16, -0.84, -0.08],
+                left_arm_euler: [1.66, -0.36, 0.30],
+                right_arm_euler: [1.82, -0.16, -0.20],
+                left_elbow_pitch_rad: 1.86,
+                right_elbow_pitch_rad: 0.08,
+                left_hip_euler: [0.84, -0.18, -0.10],
+                right_hip_euler: [-0.26, 0.16, 0.10],
+                left_knee_pitch_rad: -0.84,
+                right_knee_pitch_rad: -0.26,
+            }),
+            "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.03,
+                lunge_offset_z: -0.04,
+                torso_pitch_rad: -0.12,
+                torso_yaw_rad: 0.34,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.06, 0.16, 0.0],
+                head_euler: [-0.08, -0.44, 0.0],
+                left_arm_euler: [1.34, -0.26, 0.24],
+                right_arm_euler: [1.46, 0.34, -0.28],
+                left_elbow_pitch_rad: 1.56,
+                right_elbow_pitch_rad: 1.78,
+                left_hip_euler: [0.52, -0.14, -0.10],
+                right_hip_euler: [-0.20, 0.14, 0.10],
+                left_knee_pitch_rad: -0.70,
+                right_knee_pitch_rad: -0.48,
+            }),
+            _ => None,
+        },
+        CombatStyle::Kickboxer => match state_code {
+            // Tall upright Muay Thai / kickboxing stance with high long-guard hands
+            "STALK" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.02,
+                lunge_offset_z: 0.0,
+                torso_pitch_rad: 0.02,
+                torso_yaw_rad: 0.16,
+                torso_roll_rad: 0.0,
+                waist_euler: [0.02, 0.08, 0.0],
+                head_euler: [-0.04, -0.22, 0.0],
+                left_arm_euler: [1.56, -0.22, 0.18],
+                right_arm_euler: [1.46, 0.24, -0.20],
+                left_elbow_pitch_rad: 1.18,
+                right_elbow_pitch_rad: 1.38,
+                left_hip_euler: [0.32, -0.12, -0.08],
+                right_hip_euler: [-0.12, 0.12, 0.08],
+                left_knee_pitch_rad: -0.36,
+                right_knee_pitch_rad: -0.22,
+            }),
+            "ADVANCE" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.01,
+                lunge_offset_z: -0.10,
+                torso_pitch_rad: -0.04,
+                torso_yaw_rad: 0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.02, 0.06, 0.0],
+                head_euler: [0.04, -0.18, 0.0],
+                left_arm_euler: [1.58, -0.22, 0.18],
+                right_arm_euler: [1.48, 0.24, -0.20],
+                left_elbow_pitch_rad: 1.24,
+                right_elbow_pitch_rad: 1.42,
+                left_hip_euler: [0.48, -0.10, -0.08],
+                right_hip_euler: [-0.14, 0.12, 0.08],
+                left_knee_pitch_rad: -0.54,
+                right_knee_pitch_rad: -0.26,
+            }),
+            // Muay Thai Shin-Check Guard: lead knee raised high & angled outward to check kicks while rear leg stays firmly planted
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.02,
+                lunge_offset_z: 0.02,
+                torso_pitch_rad: 0.04,
+                torso_yaw_rad: 0.16,
+                torso_roll_rad: 0.06,
+                waist_euler: [0.02, 0.08, 0.04],
+                head_euler: [-0.06, -0.20, -0.06],
+                left_arm_euler: [1.62, -0.22, 0.18],
+                right_arm_euler: [1.56, 0.26, -0.22],
+                left_elbow_pitch_rad: 1.28,
+                right_elbow_pitch_rad: 1.54,
+                left_hip_euler: [1.46, -0.26, -0.44],
+                right_hip_euler: [-0.08, 0.10, 0.06],
+                left_knee_pitch_rad: -1.64,
+                right_knee_pitch_rad: -0.16,
+            }),
+            // Coiled kick chamber: rear right knee lifted high before whipping kick
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.01,
+                lunge_offset_z: 0.02,
+                torso_pitch_rad: 0.18,
+                torso_yaw_rad: -0.22,
+                torso_roll_rad: -0.10,
+                waist_euler: [0.10, -0.14, -0.06],
+                head_euler: [-0.22, 0.32, 0.08],
+                left_arm_euler: [1.54, -0.28, 0.24],
+                right_arm_euler: [1.10, 0.32, -0.22],
+                left_elbow_pitch_rad: 1.44,
+                right_elbow_pitch_rad: 1.32,
+                left_hip_euler: [-0.14, -0.08, -0.06],
+                right_hip_euler: [1.46, 0.10, 0.24],
+                left_knee_pitch_rad: -0.18,
+                right_knee_pitch_rad: -1.68,
+            }),
+            // Explosive Muay Thai roundhouse / mid-high kick with right-arm counter-swing
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.0,
+                lunge_offset_z: -0.20,
+                torso_pitch_rad: 0.28,
+                torso_yaw_rad: -0.36,
+                torso_roll_rad: -0.22,
+                waist_euler: [0.18, -0.22, -0.12],
+                head_euler: [-0.34, 0.48, 0.18],
+                left_arm_euler: [1.42, -0.30, 0.26],
+                right_arm_euler: [0.18, 0.42, 0.62],
+                left_elbow_pitch_rad: 1.56,
+                right_elbow_pitch_rad: 0.34,
+                left_hip_euler: [-0.22, -0.14, -0.08],
+                right_hip_euler: [1.58, 0.14, 0.38],
+                left_knee_pitch_rad: -0.16,
+                right_knee_pitch_rad: -0.18,
+            }),
+            "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: 0.01,
+                lunge_offset_z: -0.03,
+                torso_pitch_rad: -0.02,
+                torso_yaw_rad: 0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [0.0, 0.08, 0.0],
+                head_euler: [0.0, -0.20, 0.0],
+                left_arm_euler: [1.44, -0.22, 0.18],
+                right_arm_euler: [1.34, 0.24, -0.20],
+                left_elbow_pitch_rad: 1.24,
+                right_elbow_pitch_rad: 1.40,
+                left_hip_euler: [0.34, -0.10, -0.08],
+                right_hip_euler: [-0.14, 0.12, 0.08],
+                left_knee_pitch_rad: -0.44,
+                right_knee_pitch_rad: -0.26,
+            }),
+            _ => None,
+        },
+        CombatStyle::Grappler => match state_code {
+            // Deep wrestling/judo level-change crouch with forward collar-tie hunting hands
+            "STALK" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.13,
+                lunge_offset_z: -0.04,
+                torso_pitch_rad: -0.34,
+                torso_yaw_rad: 0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.14, 0.08, 0.0],
+                head_euler: [0.36, -0.18, 0.0],
+                left_arm_euler: [1.14, -0.28, -0.10],
+                right_arm_euler: [1.06, 0.28, 0.10],
+                left_elbow_pitch_rad: 0.96,
+                right_elbow_pitch_rad: 1.02,
+                left_hip_euler: [0.98, -0.14, -0.14],
+                right_hip_euler: [0.64, 0.16, 0.16],
+                left_knee_pitch_rad: -1.16,
+                right_knee_pitch_rad: -1.04,
+            }),
+            "ADVANCE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.15,
+                lunge_offset_z: -0.14,
+                torso_pitch_rad: -0.38,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.14, 0.06, 0.0],
+                head_euler: [0.38, -0.14, 0.0],
+                left_arm_euler: [1.22, -0.30, -0.14],
+                right_arm_euler: [1.16, 0.30, 0.14],
+                left_elbow_pitch_rad: 0.88,
+                right_elbow_pitch_rad: 0.92,
+                left_hip_euler: [1.08, -0.14, -0.14],
+                right_hip_euler: [0.62, 0.16, 0.16],
+                left_knee_pitch_rad: -1.24,
+                right_knee_pitch_rad: -1.04,
+            }),
+            // Low sprawl-ready / tight-elbow pummeling defense denying underhooks
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.15,
+                lunge_offset_z: 0.08,
+                torso_pitch_rad: -0.38,
+                torso_yaw_rad: 0.04,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.12, 0.02, 0.0],
+                head_euler: [0.38, -0.04, 0.0],
+                left_arm_euler: [1.32, -0.24, 0.18],
+                right_arm_euler: [1.32, 0.24, -0.18],
+                left_elbow_pitch_rad: 1.48,
+                right_elbow_pitch_rad: 1.48,
+                left_hip_euler: [1.06, -0.14, -0.16],
+                right_hip_euler: [0.72, 0.16, 0.18],
+                left_knee_pitch_rad: -1.24,
+                right_knee_pitch_rad: -1.12,
+            }),
+            // Deep level-change shoot coil loaded to wrap legs/hips
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.18,
+                lunge_offset_z: -0.08,
+                torso_pitch_rad: -0.42,
+                torso_yaw_rad: -0.10,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.16, -0.06, 0.0],
+                head_euler: [0.44, 0.14, 0.0],
+                left_arm_euler: [0.96, -0.40, -0.36],
+                right_arm_euler: [0.92, 0.40, 0.36],
+                left_elbow_pitch_rad: 0.84,
+                right_elbow_pitch_rad: 0.88,
+                left_hip_euler: [1.14, -0.14, -0.16],
+                right_hip_euler: [0.80, 0.16, 0.18],
+                left_knee_pitch_rad: -1.32,
+                right_knee_pitch_rad: -1.22,
+            }),
+            // Explosive double-leg / clinch drive lunge
+            "STRIKE" | "GRAPPLE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.15,
+                lunge_offset_z: -0.34,
+                torso_pitch_rad: -0.40,
+                torso_yaw_rad: 0.18,
+                torso_roll_rad: 0.04,
+                waist_euler: [-0.14, 0.14, 0.02],
+                head_euler: [0.42, -0.26, -0.04],
+                left_arm_euler: [1.56, -0.34, -0.22],
+                right_arm_euler: [1.62, 0.34, 0.22],
+                left_elbow_pitch_rad: 0.68,
+                right_elbow_pitch_rad: 0.62,
+                left_hip_euler: [1.12, -0.14, -0.14],
+                right_hip_euler: [0.68, 0.14, 0.14],
+                left_knee_pitch_rad: -1.24,
+                right_knee_pitch_rad: -1.04,
+            }),
+            "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.12,
+                lunge_offset_z: -0.02,
+                torso_pitch_rad: -0.30,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.12, 0.06, 0.0],
+                head_euler: [0.30, -0.14, 0.0],
+                left_arm_euler: [1.10, -0.26, -0.06],
+                right_arm_euler: [1.04, 0.26, 0.06],
+                left_elbow_pitch_rad: 1.08,
+                right_elbow_pitch_rad: 1.12,
+                left_hip_euler: [0.94, -0.14, -0.14],
+                right_hip_euler: [0.60, 0.16, 0.16],
+                left_knee_pitch_rad: -1.12,
+                right_knee_pitch_rad: -1.00,
+            }),
+            _ => None,
+        },
+        CombatStyle::Mixed => match state_code {
+            // Balanced MMA orthodox stance: athletic mid-low base, probing lead hand, tight rear hand
+            "STALK" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: 0.0,
+                torso_pitch_rad: -0.16,
+                torso_yaw_rad: 0.28,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.08, 0.14, 0.0],
+                head_euler: [0.16, -0.36, 0.0],
+                left_arm_euler: [1.34, -0.20, 0.16],
+                right_arm_euler: [1.36, 0.30, -0.24],
+                left_elbow_pitch_rad: 1.18,
+                right_elbow_pitch_rad: 1.66,
+                left_hip_euler: [0.62, -0.14, -0.12],
+                right_hip_euler: [-0.12, 0.14, 0.12],
+                left_knee_pitch_rad: -0.82,
+                right_knee_pitch_rad: -0.56,
+            }),
+            "ADVANCE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.07,
+                lunge_offset_z: -0.12,
+                torso_pitch_rad: -0.22,
+                torso_yaw_rad: 0.24,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.10, 0.12, 0.0],
+                head_euler: [0.22, -0.30, 0.0],
+                left_arm_euler: [1.42, -0.22, 0.18],
+                right_arm_euler: [1.42, 0.32, -0.26],
+                left_elbow_pitch_rad: 1.24,
+                right_elbow_pitch_rad: 1.68,
+                left_hip_euler: [0.76, -0.14, -0.12],
+                right_hip_euler: [-0.14, 0.14, 0.12],
+                left_knee_pitch_rad: -0.92,
+                right_knee_pitch_rad: -0.52,
+            }),
+            // Hybrid MMA guard: extended lead distance-management frame + tight rear jaw guard + sprawl-ready hips
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.07,
+                lunge_offset_z: 0.04,
+                torso_pitch_rad: -0.18,
+                torso_yaw_rad: 0.28,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.08, 0.12, 0.0],
+                head_euler: [0.16, -0.34, 0.0],
+                left_arm_euler: [1.38, -0.18, 0.14],
+                right_arm_euler: [1.28, 0.28, -0.22],
+                left_elbow_pitch_rad: 0.98,
+                right_elbow_pitch_rad: 1.92,
+                left_hip_euler: [0.68, -0.14, -0.12],
+                right_hip_euler: [-0.08, 0.14, 0.12],
+                left_knee_pitch_rad: -0.88,
+                right_knee_pitch_rad: -0.66,
+            }),
+            // Compact athletic MMA feint/overhand load
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.07,
+                lunge_offset_z: 0.04,
+                torso_pitch_rad: -0.12,
+                torso_yaw_rad: -0.30,
+                torso_roll_rad: -0.06,
+                waist_euler: [-0.04, -0.22, -0.04],
+                head_euler: [0.12, 0.44, 0.06],
+                left_arm_euler: [1.46, -0.24, 0.20],
+                right_arm_euler: [0.76, 0.38, -0.26],
+                left_elbow_pitch_rad: 1.26,
+                right_elbow_pitch_rad: 1.62,
+                left_hip_euler: [0.60, -0.12, -0.12],
+                right_hip_euler: [-0.20, 0.14, 0.12],
+                left_knee_pitch_rad: -0.80,
+                right_knee_pitch_rad: -0.74,
+            }),
+            // Dynamic MMA stepping horizontal elbow / heavy stepping strike
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.08,
+                lunge_offset_z: -0.32,
+                torso_pitch_rad: -0.26,
+                torso_yaw_rad: 0.50,
+                torso_roll_rad: 0.08,
+                waist_euler: [-0.12, 0.42, 0.06],
+                head_euler: [0.26, -0.76, -0.08],
+                left_arm_euler: [1.54, -0.34, 0.28],
+                right_arm_euler: [1.60, 0.10, 1.32],
+                left_elbow_pitch_rad: 1.72,
+                right_elbow_pitch_rad: 1.56,
+                left_hip_euler: [0.92, -0.16, -0.12],
+                right_hip_euler: [-0.16, 0.14, 0.10],
+                left_knee_pitch_rad: -0.96,
+                right_knee_pitch_rad: -0.30,
+            }),
+            "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: -0.04,
+                torso_pitch_rad: -0.16,
+                torso_yaw_rad: 0.24,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.08, 0.12, 0.0],
+                head_euler: [0.16, -0.32, 0.0],
+                left_arm_euler: [1.30, -0.22, 0.18],
+                right_arm_euler: [1.28, 0.30, -0.24],
+                left_elbow_pitch_rad: 1.24,
+                right_elbow_pitch_rad: 1.58,
+                left_hip_euler: [0.60, -0.12, -0.10],
+                right_hip_euler: [-0.14, 0.12, 0.10],
+                left_knee_pitch_rad: -0.80,
+                right_knee_pitch_rad: -0.54,
+            }),
+            _ => None,
+        },
+    }
+}
+
+/// Returns weapon-specific stances, telegraphs, and strikes for armed enemies (`Blunt`, `Bladed`, `Firearm`).
+fn weapon_pose_for_state_label(state_code: &str, weapon: EnemyWeapon) -> Option<EnemyPoseSpec> {
+    match weapon {
+        EnemyWeapon::Unarmed => None,
+        EnemyWeapon::Blunt => match state_code {
+            // Ready bat/pipe hold poised upright near right shoulder
+            "STALK" | "ADVANCE" | "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.03,
+                lunge_offset_z: if state_code == "ADVANCE" { -0.10 } else { 0.0 },
+                torso_pitch_rad: -0.10,
+                torso_yaw_rad: -0.22,
+                torso_roll_rad: -0.02,
+                waist_euler: [-0.04, -0.14, -0.02],
+                head_euler: [0.12, 0.32, 0.02],
+                left_arm_euler: [1.14, -0.24, 0.18],
+                right_arm_euler: [1.28, -0.26, -0.30],
+                left_elbow_pitch_rad: 1.12,
+                right_elbow_pitch_rad: 1.54,
+                left_hip_euler: [0.54, -0.12, -0.10],
+                right_hip_euler: [-0.24, 0.14, 0.10],
+                left_knee_pitch_rad: -0.72,
+                right_knee_pitch_rad: -0.46,
+            }),
+            // Upright diagonal bat guard across right flank
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: 0.04,
+                torso_pitch_rad: -0.12,
+                torso_yaw_rad: -0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.06, -0.08, 0.0],
+                head_euler: [0.14, 0.20, 0.0],
+                left_arm_euler: [1.56, -0.34, 0.26],
+                right_arm_euler: [1.52, -0.18, -0.26],
+                left_elbow_pitch_rad: 1.44,
+                right_elbow_pitch_rad: 1.42,
+                left_hip_euler: [0.54, -0.12, -0.10],
+                right_hip_euler: [-0.18, 0.14, 0.10],
+                left_knee_pitch_rad: -0.76,
+                right_knee_pitch_rad: -0.56,
+            }),
+            // Over-the-shoulder heavy backswing telegraph
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: 0.10,
+                torso_pitch_rad: 0.16,
+                torso_yaw_rad: -0.52,
+                torso_roll_rad: -0.10,
+                waist_euler: [0.08, -0.36, -0.06],
+                head_euler: [-0.18, 0.78, 0.08],
+                left_arm_euler: [1.28, -0.28, 0.16],
+                right_arm_euler: [2.24, -0.32, -0.52],
+                left_elbow_pitch_rad: 0.88,
+                right_elbow_pitch_rad: 1.28,
+                left_hip_euler: [0.32, -0.10, -0.10],
+                right_hip_euler: [-0.28, 0.18, 0.12],
+                left_knee_pitch_rad: -0.46,
+                right_knee_pitch_rad: -0.78,
+            }),
+            // Diagonal / horizontal power follow-through swing sweeping across centerline
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.07,
+                lunge_offset_z: -0.32,
+                torso_pitch_rad: -0.28,
+                torso_yaw_rad: 0.56,
+                torso_roll_rad: 0.10,
+                waist_euler: [-0.12, 0.48, 0.08],
+                head_euler: [0.28, -0.86, -0.08],
+                left_arm_euler: [0.88, -0.36, -0.28],
+                right_arm_euler: [1.46, 0.36, -1.05],
+                left_elbow_pitch_rad: 1.48,
+                right_elbow_pitch_rad: 0.24,
+                left_hip_euler: [0.92, -0.16, -0.10],
+                right_hip_euler: [-0.20, 0.14, 0.10],
+                left_knee_pitch_rad: -0.94,
+                right_knee_pitch_rad: -0.26,
+            }),
+            _ => None,
+        },
+        EnemyWeapon::Bladed => match state_code {
+            // Forward combat-knife ready stance (lead checking hand + mid-chambered knife hand)
+            "STALK" | "ADVANCE" | "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: if state_code == "ADVANCE" { -0.12 } else { 0.0 },
+                torso_pitch_rad: -0.16,
+                torso_yaw_rad: -0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.06, -0.10, 0.0],
+                head_euler: [0.18, 0.22, 0.0],
+                left_arm_euler: [1.34, -0.24, 0.16],
+                right_arm_euler: [0.96, 0.22, -0.18],
+                left_elbow_pitch_rad: 0.96,
+                right_elbow_pitch_rad: 1.38,
+                left_hip_euler: [0.60, -0.12, -0.10],
+                right_hip_euler: [-0.20, 0.14, 0.10],
+                left_knee_pitch_rad: -0.80,
+                right_knee_pitch_rad: -0.52,
+            }),
+            // Forward knife guard protecting centerline with lead check hand
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: 0.02,
+                torso_pitch_rad: -0.18,
+                torso_yaw_rad: -0.12,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.08, -0.08, 0.0],
+                head_euler: [0.18, 0.18, 0.0],
+                left_arm_euler: [1.62, -0.32, 0.26],
+                right_arm_euler: [1.24, 0.26, -0.22],
+                left_elbow_pitch_rad: 1.32,
+                right_elbow_pitch_rad: 1.54,
+                left_hip_euler: [0.62, -0.12, -0.10],
+                right_hip_euler: [-0.16, 0.14, 0.10],
+                left_knee_pitch_rad: -0.84,
+                right_knee_pitch_rad: -0.58,
+            }),
+            // Knife thrust / diagonal slash chamber coiled at right hip/ribcage
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.06,
+                lunge_offset_z: 0.06,
+                torso_pitch_rad: -0.08,
+                torso_yaw_rad: -0.44,
+                torso_roll_rad: -0.06,
+                waist_euler: [-0.04, -0.32, -0.04],
+                head_euler: [0.10, 0.68, 0.06],
+                left_arm_euler: [1.44, -0.24, 0.14],
+                right_arm_euler: [0.22, 0.36, 0.22],
+                left_elbow_pitch_rad: 0.66,
+                right_elbow_pitch_rad: 1.62,
+                left_hip_euler: [0.54, -0.12, -0.10],
+                right_hip_euler: [-0.28, 0.16, 0.12],
+                left_knee_pitch_rad: -0.72,
+                right_knee_pitch_rad: -0.78,
+            }),
+            // Explosive forward knife thrust / diagonal slash lunge
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.08,
+                lunge_offset_z: -0.36,
+                torso_pitch_rad: -0.34,
+                torso_yaw_rad: 0.48,
+                torso_roll_rad: 0.08,
+                waist_euler: [-0.14, 0.42, 0.06],
+                head_euler: [0.34, -0.76, -0.06],
+                left_arm_euler: [1.22, -0.36, 0.24],
+                right_arm_euler: [1.62, -0.18, -0.24],
+                left_elbow_pitch_rad: 1.56,
+                right_elbow_pitch_rad: 0.12,
+                left_hip_euler: [0.98, -0.16, -0.10],
+                right_hip_euler: [-0.22, 0.14, 0.10],
+                left_knee_pitch_rad: -0.98,
+                right_knee_pitch_rad: -0.24,
+            }),
+            _ => None,
+        },
+        EnemyWeapon::Firearm => match state_code {
+            // Low-ready tactical handgun stance (both hands forward at chest level)
+            "STALK" | "ADVANCE" | "RECOVER" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: if state_code == "ADVANCE" { -0.08 } else { 0.0 },
+                torso_pitch_rad: -0.08,
+                torso_yaw_rad: 0.14,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.04, 0.08, 0.0],
+                head_euler: [0.10, -0.18, 0.0],
+                left_arm_euler: [1.14, -0.34, -0.06],
+                right_arm_euler: [1.18, 0.22, 0.04],
+                left_elbow_pitch_rad: 0.56,
+                right_elbow_pitch_rad: 0.42,
+                left_hip_euler: [0.46, -0.12, -0.10],
+                right_hip_euler: [-0.18, 0.12, 0.10],
+                left_knee_pitch_rad: -0.64,
+                right_knee_pitch_rad: -0.44,
+            }),
+            // Two-handed aiming guard (sights up on threat, left support hand beside grip)
+            "GUARD" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.04,
+                lunge_offset_z: 0.02,
+                torso_pitch_rad: -0.08,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.04, 0.06, 0.0],
+                head_euler: [0.10, -0.14, 0.04],
+                left_arm_euler: [1.46, -0.44, -0.06],
+                right_arm_euler: [1.50, 0.26, 0.04],
+                left_elbow_pitch_rad: 0.28,
+                right_elbow_pitch_rad: 0.14,
+                left_hip_euler: [0.46, -0.12, -0.10],
+                right_hip_euler: [-0.18, 0.12, 0.10],
+                left_knee_pitch_rad: -0.64,
+                right_knee_pitch_rad: -0.44,
+            }),
+            // Locked-in two-handed aiming telegraph just before trigger break
+            "TELEGRAPH" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.05,
+                lunge_offset_z: -0.02,
+                torso_pitch_rad: -0.12,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: 0.0,
+                waist_euler: [-0.06, 0.06, 0.0],
+                head_euler: [0.14, -0.14, 0.05],
+                left_arm_euler: [1.54, -0.44, -0.06],
+                right_arm_euler: [1.58, 0.26, 0.04],
+                left_elbow_pitch_rad: 0.24,
+                right_elbow_pitch_rad: 0.10,
+                left_hip_euler: [0.50, -0.12, -0.10],
+                right_hip_euler: [-0.20, 0.12, 0.10],
+                left_knee_pitch_rad: -0.68,
+                right_knee_pitch_rad: -0.46,
+            }),
+            // Firing recoil: upward muzzle flip + crisp upper-torso kickback with both hands staying on grip
+            "STRIKE" => Some(EnemyPoseSpec {
+                hip_offset_y: -0.03,
+                lunge_offset_z: 0.06,
+                torso_pitch_rad: 0.08,
+                torso_yaw_rad: 0.10,
+                torso_roll_rad: -0.02,
+                waist_euler: [0.10, 0.04, 0.0],
+                head_euler: [-0.08, -0.12, 0.02],
+                left_arm_euler: [1.86, -0.44, -0.08],
+                right_arm_euler: [1.90, 0.26, 0.06],
+                left_elbow_pitch_rad: 0.34,
+                right_elbow_pitch_rad: 0.24,
+                left_hip_euler: [0.42, -0.12, -0.10],
+                right_hip_euler: [-0.22, 0.12, 0.10],
+                left_knee_pitch_rad: -0.62,
+                right_knee_pitch_rad: -0.48,
+            }),
+            _ => None,
+        },
+    }
+}
+
+/// Applies [`SkillTier`] discipline, chin-tuck, guard compactness, and telegraph economy
+/// without violating anatomical ROM, grounding, or two-handed weapon clearances.
+fn apply_skill_tier_modulation(
+    pose: EnemyPoseSpec,
+    ready_ref: EnemyPoseSpec,
+    state_code: &str,
+    skill: SkillTier,
+    weapon: EnemyWeapon,
+) -> EnemyPoseSpec {
+    let mut out = pose;
+    let is_firearm = matches!(weapon, EnemyWeapon::Firearm);
+    match skill {
+        SkillTier::Novice => return pose,
+        SkillTier::Untrained => {
+            // Exposed chin, slightly looser/wider guard, more telegraphed wind-up
+            out.head_euler[0] += 0.06;
+            if matches!(state_code, "STALK" | "ADVANCE" | "GUARD" | "RECOVER") && !is_firearm {
+                out.left_arm_euler[0] -= 0.10;
+                out.right_arm_euler[0] -= 0.10;
+                out.left_elbow_pitch_rad -= 0.12;
+                out.right_elbow_pitch_rad -= 0.12;
+            }
+            if state_code == "TELEGRAPH" {
+                out.torso_pitch_rad += 0.06;
+                out.lunge_offset_z += 0.04;
+            }
+        }
+        SkillTier::Trained => {
+            // Crisp chin tuck, tighter guard elevation, cleaner athletic base
+            out.head_euler[0] -= 0.05;
+            out.hip_offset_y -= 0.012;
+            out.left_knee_pitch_rad -= 0.05;
+            out.right_knee_pitch_rad -= 0.05;
+            if matches!(state_code, "STALK" | "ADVANCE" | "GUARD" | "RECOVER") && !is_firearm {
+                out.left_arm_euler[0] += 0.06;
+                out.right_arm_euler[0] += 0.06;
+                out.left_elbow_pitch_rad += 0.06;
+                out.right_elbow_pitch_rad += 0.06;
+            }
+            if state_code == "TELEGRAPH" && !is_firearm {
+                out = out.lerp(ready_ref, 0.12);
+            }
+        }
+        SkillTier::Veteran => {
+            // Razor-tight poise, tucked chin, low athletic stance, minimal telegraph tell
+            out.head_euler[0] -= 0.08;
+            out.hip_offset_y -= 0.020;
+            out.left_knee_pitch_rad -= 0.08;
+            out.right_knee_pitch_rad -= 0.08;
+            if matches!(state_code, "STALK" | "ADVANCE" | "GUARD" | "RECOVER") && !is_firearm {
+                out.left_arm_euler[0] += 0.10;
+                out.right_arm_euler[0] += 0.10;
+                out.left_elbow_pitch_rad += 0.10;
+                out.right_elbow_pitch_rad += 0.10;
+            }
+            if state_code == "TELEGRAPH" && !is_firearm {
+                out = out.lerp(ready_ref, 0.22);
+            }
+        }
+    }
+    clamp_standing_pose_rom(out)
 }
 
 /// Authentic Krav Maga Passive / Semi-Passive Ready Stance ("The Fence"):
@@ -1238,6 +2065,37 @@ pub fn enemy_hand_shape_for_state_label(label: &str) -> HandShape {
     }
 }
 
+/// Profile-aware enemy hand posture: armed right hands always clench around the weapon grip;
+/// unarmed [`CombatStyle::Grappler`] uses open collar-tie hands in ready/guard/telegraph/strike.
+pub fn enemy_hand_shape_for_profile_state_label(
+    label: &str,
+    profile: EnemyProfile,
+    is_left: bool,
+) -> HandShape {
+    if matches!(label, "KNOCKDOWN" | "NEUTRALIZED") {
+        return HandShape::OpenPalm;
+    }
+    if profile.weapon.is_armed() {
+        if !is_left {
+            return HandShape::Fist;
+        }
+        return match profile.weapon {
+            EnemyWeapon::Firearm => HandShape::Fist,
+            EnemyWeapon::Blunt | EnemyWeapon::Bladed => HandShape::OpenPalm,
+            EnemyWeapon::Unarmed => HandShape::Fist,
+        };
+    }
+    if matches!(profile.style, CombatStyle::Grappler)
+        && matches!(
+            label,
+            "STALK" | "ADVANCE" | "GUARD" | "TELEGRAPH" | "STRIKE" | "GRAPPLE" | "RECOVER"
+        )
+    {
+        return HandShape::OpenPalm;
+    }
+    enemy_hand_shape_for_state_label(label)
+}
+
 #[inline]
 fn smoothstep01(x: f32) -> f32 {
     let t = x.clamp(0.0, 1.0);
@@ -1393,6 +2251,50 @@ pub fn enemy_pose_for_action_phase(
         pose_and_style_for_state_label("STALK").pose,
         phase_t,
     )
+}
+
+/// Profile-aware multi-phase curve for enemy actions so armed strikes (bat swing, knife thrust,
+/// handgun recoil) and style attacks (Kickboxer kick, Boxer cross, Grappler shoot) transition
+/// directly from that profile's own ready stance and telegraph pose.
+pub fn enemy_pose_for_profile_action_phase(
+    label: &str,
+    base_pose: EnemyPoseSpec,
+    profile: EnemyProfile,
+    phase_t: f32,
+) -> EnemyPoseSpec {
+    let guard = pose_and_style_for_profile_state_label("STALK", profile).pose;
+    let t = phase_t.clamp(0.0, 1.0);
+
+    if label == "STRIKE"
+        && (profile.weapon.is_armed()
+            || matches!(
+                profile.style,
+                CombatStyle::Kickboxer | CombatStyle::Grappler | CombatStyle::Boxer | CombatStyle::Mixed
+            ))
+    {
+        let telegraph = pose_and_style_for_profile_state_label("TELEGRAPH", profile).pose;
+        let raw = if matches!(profile.weapon, EnemyWeapon::Firearm) {
+            // Aimed hold -> sharp muzzle-flip kick -> slight sight settle
+            if t < 0.28 {
+                telegraph.lerp(base_pose, smoothstep01(t / 0.28))
+            } else {
+                let u = smoothstep01((t - 0.28) / 0.72);
+                base_pose.lerp(telegraph, u * 0.45)
+            }
+        } else if t < 0.26 {
+            guard.lerp(telegraph, smoothstep01(t / 0.26))
+        } else if t < 0.78 {
+            let u = ((t - 0.26) / 0.52).clamp(0.0, 1.0);
+            let whip = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+            telegraph.lerp(base_pose, whip)
+        } else {
+            let u = smoothstep01((t - 0.78) / 0.22);
+            base_pose.lerp(guard, u * 0.35)
+        };
+        return clamp_standing_pose_rom(raw);
+    }
+
+    pose_for_action_phase_with_guard(label, base_pose, guard, t)
 }
 
 fn pose_for_action_phase_with_guard(
@@ -1919,6 +2821,7 @@ pub fn apply_idle_combat_rhythm(pose: EnemyPoseSpec, label: &str, elapsed_s: f32
 #[derive(Component, Debug, Clone)]
 pub struct EnemyVisualRoot {
     pub enemy_id: EntityId,
+    pub profile: EnemyProfile,
     pub body_material: Handle<StandardMaterial>,
     pub current_srgb: [f32; 3],
     pub current_emissive: [f32; 3],
@@ -1988,6 +2891,14 @@ pub struct EnemyHandVisual {
     pub enemy_id: EntityId,
     pub is_left: bool,
     pub shape: HandShape,
+}
+
+/// Visual 3D weapon assembly attached to an enemy's right [`EnemyElbowJoint`].
+/// Toggled live and in replay according to [`EnemyProfile::weapon`]; hidden on `Unarmed`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct EnemyWeaponVisual {
+    pub enemy_id: EntityId,
+    pub weapon: EnemyWeapon,
 }
 
 /// Floor highlight ring child under an enemy that is visible when selected as `player.target_id`.
@@ -2172,10 +3083,21 @@ pub struct HumanoidMeshAssets {
     pub elbow_joint_mesh: Handle<Mesh>,
     pub hip_joint_mesh: Handle<Mesh>,
     pub knee_joint_mesh: Handle<Mesh>,
+    pub weapon_blunt_grip_mesh: Handle<Mesh>,
+    pub weapon_blunt_barrel_mesh: Handle<Mesh>,
+    pub weapon_bladed_handle_mesh: Handle<Mesh>,
+    pub weapon_bladed_guard_mesh: Handle<Mesh>,
+    pub weapon_bladed_blade_mesh: Handle<Mesh>,
+    pub weapon_firearm_grip_mesh: Handle<Mesh>,
+    pub weapon_firearm_slide_mesh: Handle<Mesh>,
     pub target_ring_mesh: Handle<Mesh>,
     pub dark_trim_mat: Handle<StandardMaterial>,
     pub trousers_mat: Handle<StandardMaterial>,
     pub skin_mat: Handle<StandardMaterial>,
+    pub weapon_grip_mat: Handle<StandardMaterial>,
+    pub weapon_wood_mat: Handle<StandardMaterial>,
+    pub weapon_steel_mat: Handle<StandardMaterial>,
+    pub weapon_gunmetal_mat: Handle<StandardMaterial>,
     pub target_ring_mat: Handle<StandardMaterial>,
 }
 
@@ -2337,6 +3259,74 @@ impl HumanoidMeshAssets {
         let hip_joint_mesh = build_joint_polyhedron(8, 0.094, 0.078, 0.094);
         let knee_joint_mesh = build_joint_polyhedron(6, 0.070, 0.062, 0.070);
 
+        // VF1 flat-shaded Blunt weapon (baseball bat / heavy pipe) lofted along +Y
+        let weapon_blunt_grip_mesh = build_lofted_prism(
+            8,
+            &[
+                (-0.07, 0.028, 0.028, 0.0),
+                (-0.04, 0.020, 0.020, 0.0),
+                (0.18, 0.020, 0.020, 0.0),
+            ],
+            FRAC_PI_8,
+        );
+        let weapon_blunt_barrel_mesh = build_lofted_prism(
+            8,
+            &[
+                (0.18, 0.021, 0.021, 0.0),
+                (0.36, 0.032, 0.032, 0.0),
+                (0.68, 0.042, 0.042, 0.0),
+                (0.73, 0.030, 0.030, 0.0),
+            ],
+            FRAC_PI_8,
+        );
+
+        // VF1 flat-shaded Bladed weapon (combat knife) lofted along +Y
+        let weapon_bladed_handle_mesh = build_lofted_prism(
+            6,
+            &[
+                (-0.075, 0.017, 0.024, 0.0),
+                (0.00, 0.019, 0.026, 0.0),
+                (0.075, 0.018, 0.025, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+        let weapon_bladed_guard_mesh = build_lofted_prism(
+            4,
+            &[
+                (0.072, 0.022, 0.052, 0.0),
+                (0.098, 0.022, 0.052, 0.0),
+            ],
+            FRAC_PI_4,
+        );
+        let weapon_bladed_blade_mesh = build_lofted_prism(
+            4,
+            &[
+                (0.096, 0.009, 0.034, -0.004),
+                (0.28, 0.008, 0.030, -0.006),
+                (0.38, 0.003, 0.004, -0.014),
+            ],
+            FRAC_PI_4,
+        );
+
+        // VF1 flat-shaded Firearm (tactical handgun): angled polymer grip + blocky steel slide
+        let weapon_firearm_grip_mesh = build_lofted_prism(
+            4,
+            &[
+                (-0.095, 0.020, 0.030, 0.0),
+                (0.025, 0.021, 0.032, 0.0),
+            ],
+            FRAC_PI_4,
+        );
+        let weapon_firearm_slide_mesh = build_lofted_prism(
+            6,
+            &[
+                (-0.035, 0.022, 0.026, 0.0),
+                (0.18, 0.022, 0.026, 0.0),
+                (0.23, 0.017, 0.020, 0.0),
+            ],
+            FRAC_PI_6,
+        );
+
         Self {
             pelvis_mesh: meshes.add(pelvis_mesh),
             belt_mesh: meshes.add(belt_mesh),
@@ -2356,6 +3346,13 @@ impl HumanoidMeshAssets {
             elbow_joint_mesh: meshes.add(elbow_joint_mesh),
             hip_joint_mesh: meshes.add(hip_joint_mesh),
             knee_joint_mesh: meshes.add(knee_joint_mesh),
+            weapon_blunt_grip_mesh: meshes.add(weapon_blunt_grip_mesh),
+            weapon_blunt_barrel_mesh: meshes.add(weapon_blunt_barrel_mesh),
+            weapon_bladed_handle_mesh: meshes.add(weapon_bladed_handle_mesh),
+            weapon_bladed_guard_mesh: meshes.add(weapon_bladed_guard_mesh),
+            weapon_bladed_blade_mesh: meshes.add(weapon_bladed_blade_mesh),
+            weapon_firearm_grip_mesh: meshes.add(weapon_firearm_grip_mesh),
+            weapon_firearm_slide_mesh: meshes.add(weapon_firearm_slide_mesh),
             target_ring_mesh: meshes.add(Annulus::new(0.36, 0.44)),
             dark_trim_mat: materials.add(StandardMaterial {
                 base_color: Color::srgb(0.10, 0.12, 0.15),
@@ -2373,6 +3370,30 @@ impl HumanoidMeshAssets {
                 base_color: Color::srgb(0.84, 0.67, 0.54),
                 perceptual_roughness: 0.62,
                 metallic: 0.02,
+                ..default()
+            }),
+            weapon_grip_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.11, 0.12, 0.15),
+                perceptual_roughness: 0.78,
+                metallic: 0.08,
+                ..default()
+            }),
+            weapon_wood_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.70, 0.49, 0.26),
+                perceptual_roughness: 0.56,
+                metallic: 0.05,
+                ..default()
+            }),
+            weapon_steel_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.80, 0.85, 0.92),
+                perceptual_roughness: 0.24,
+                metallic: 0.78,
+                ..default()
+            }),
+            weapon_gunmetal_mat: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.34, 0.39, 0.46),
+                perceptual_roughness: 0.34,
+                metallic: 0.66,
                 ..default()
             }),
             target_ring_mat: materials.add(StandardMaterial {
@@ -2396,6 +3417,7 @@ fn spawn_vf1_rig_hierarchy(
     body_mat: Handle<StandardMaterial>,
     role_mat: Option<Handle<StandardMaterial>>,
     pose: &EnemyPoseSpec,
+    initial_weapon: EnemyWeapon,
     owner: RigJointOwner,
 ) {
     let mut pivot_cmd = root.spawn((
@@ -2705,6 +3727,101 @@ fn spawn_vf1_rig_hierarchy(
                                     .with_rotation(thumb_rot),
                             ));
                         });
+
+                        // Right-hand 3D weapon assemblies for enemies (visibility synchronized with EnemyProfile.weapon)
+                        if let RigJointOwner::Enemy(enemy_id) = owner {
+                            if !is_left {
+                                // 1. Blunt (Baseball Bat / Steel Pipe): rises from top of clenched fist angled slightly forward
+                                elbow
+                                    .spawn((
+                                        EnemyWeaponVisual {
+                                            enemy_id,
+                                            weapon: EnemyWeapon::Blunt,
+                                        },
+                                        Transform::from_xyz(0.0, FIST_TIP_OFFSET_Y, 0.0)
+                                            .with_rotation(Quat::from_rotation_x(-FRAC_PI_2 - 0.28)),
+                                        if initial_weapon == EnemyWeapon::Blunt {
+                                            Visibility::Inherited
+                                        } else {
+                                            Visibility::Hidden
+                                        },
+                                    ))
+                                    .with_children(|w| {
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_blunt_grip_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_grip_mat.clone()),
+                                            Transform::IDENTITY,
+                                        ));
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_blunt_barrel_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_wood_mat.clone()),
+                                            Transform::IDENTITY,
+                                        ));
+                                    });
+
+                                // 2. Bladed (Combat Knife): forward saber grip projecting along forearm/aim axis
+                                elbow
+                                    .spawn((
+                                        EnemyWeaponVisual {
+                                            enemy_id,
+                                            weapon: EnemyWeapon::Bladed,
+                                        },
+                                        Transform::from_xyz(0.0, FIST_TIP_OFFSET_Y, 0.0)
+                                            .with_rotation(Quat::from_rotation_x(-2.38)),
+                                        if initial_weapon == EnemyWeapon::Bladed {
+                                            Visibility::Inherited
+                                        } else {
+                                            Visibility::Hidden
+                                        },
+                                    ))
+                                    .with_children(|w| {
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_bladed_handle_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_grip_mat.clone()),
+                                            Transform::IDENTITY,
+                                        ));
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_bladed_guard_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_gunmetal_mat.clone()),
+                                            Transform::IDENTITY,
+                                        ));
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_bladed_blade_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_steel_mat.clone()),
+                                            Transform::IDENTITY,
+                                        ));
+                                    });
+
+                                // 3. Firearm (Tactical Handgun): grip inside fist (+Z), slide upright on top (-Z) pointing straight along -Y
+                                elbow
+                                    .spawn((
+                                        EnemyWeaponVisual {
+                                            enemy_id,
+                                            weapon: EnemyWeapon::Firearm,
+                                        },
+                                        Transform::from_xyz(0.0, FIST_TIP_OFFSET_Y, 0.0),
+                                        if initial_weapon == EnemyWeapon::Firearm {
+                                            Visibility::Inherited
+                                        } else {
+                                            Visibility::Hidden
+                                        },
+                                    ))
+                                    .with_children(|w| {
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_firearm_grip_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_grip_mat.clone()),
+                                            Transform::from_xyz(0.0, 0.0, 0.015)
+                                                .with_rotation(Quat::from_rotation_x(FRAC_PI_2 + 0.22)),
+                                        ));
+                                        w.spawn((
+                                            Mesh3d(assets.weapon_firearm_slide_mesh.clone()),
+                                            MeshMaterial3d(assets.weapon_gunmetal_mat.clone()),
+                                            Transform::from_xyz(0.0, -0.02, -0.044)
+                                                .with_rotation(Quat::from_rotation_x(PI)),
+                                        ));
+                                    });
+                            }
+                        }
                     });
                 });
             }
@@ -2720,7 +3837,7 @@ pub fn spawn_enemy_humanoid(
     enemy: &Enemy,
     initial_transform: Transform,
 ) -> Entity {
-    let spec = pose_and_style_for_enemy_state(&enemy.state);
+    let spec = pose_and_style_for_enemy_profile_state(&enemy.state, enemy.profile);
     let body_mat = materials.add(StandardMaterial {
         base_color: spec.base_color(),
         emissive: bevy::color::LinearRgba::rgb(
@@ -2743,6 +3860,7 @@ pub fn spawn_enemy_humanoid(
         .spawn((
             EnemyVisualRoot {
                 enemy_id,
+                profile: enemy.profile,
                 body_material: body_mat.clone(),
                 current_srgb: spec.base_srgb,
                 current_emissive: spec.emissive_linear,
@@ -2775,6 +3893,7 @@ pub fn spawn_enemy_humanoid(
                 body_mat,
                 Some(role_mat),
                 &spec.pose,
+                enemy.profile.weapon,
                 RigJointOwner::Enemy(enemy_id),
             );
         })
@@ -2818,6 +3937,7 @@ pub fn spawn_player_humanoid(
                 body_mat,
                 None,
                 &guard_pose,
+                EnemyWeapon::Unarmed,
                 RigJointOwner::Player,
             );
         })

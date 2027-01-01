@@ -13,8 +13,9 @@ use game_core::timeline::PlayerCommand;
 use crate::model::EnemyVisualRoot;
 use crate::scene::MainSceneCamera;
 use crate::state::{
-    format_anomaly, format_command_with_chance, format_enemy_state, format_outcome,
-    format_player_state, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale,
+    format_anomaly, format_command_with_chance, format_enemy_overhead_tag, format_enemy_profile,
+    format_enemy_state, format_outcome, format_player_state, ClientState, HudSnapshot,
+    LiveCameraMode, ReplayCameraMode, UiLocale,
 };
 
 const COMMAND_ROW_STRIDE_PX: f32 = 38.0;
@@ -1589,6 +1590,7 @@ pub fn sync_command_menu_buttons(
                         format_command_with_chance(&client.world, cmd, client.locale)
                     );
                     let is_escape = matches!(cmd, PlayerCommand::Escape);
+                    let is_disarm = matches!(cmd, PlayerCommand::Disarm { .. });
                     list.spawn((
                         Button,
                         CommandButtonItem { index: idx },
@@ -1614,6 +1616,8 @@ pub fn sync_command_menu_buttons(
                             },
                             TextColor(if is_escape {
                                 Color::srgb(0.45, 1.0, 0.68)
+                            } else if is_disarm {
+                                Color::srgb(1.0, 0.78, 0.32)
                             } else {
                                 Color::srgb(0.92, 0.95, 0.99)
                             }),
@@ -1887,7 +1891,16 @@ pub fn sync_hud_panels(
                     }
                 };
                 let target_tag = match client.world.player.target_id {
-                    Some(id) => format!("#{id}"),
+                    Some(id) => {
+                        if let Some(enemy) = client.world.enemies.iter().find(|e| e.id == id) {
+                            format!(
+                                "#{id} ({})",
+                                format_enemy_profile(enemy.profile, locale)
+                            )
+                        } else {
+                            format!("#{id}")
+                        }
+                    }
                     None => "-".to_string(),
                 };
                 let p_state = format_player_state(&client.world.player.state, locale);
@@ -1929,9 +1942,10 @@ pub fn sync_hud_panels(
                     for e in &snap.visible_enemies {
                         let mark = if e.is_target { "★" } else { "•" };
                         lines.push(format!(
-                            "{mark} #{} {} | {:.2}m ({:+.0}°) | HP {} | {}",
+                            "{mark} #{} {} [{}] | {:.2}m ({:+.0}°) | HP {} | {}",
                             e.id,
                             e.name,
+                            format_enemy_profile(e.profile, locale),
                             e.distance_m,
                             e.bearing_deg,
                             e.hp,
@@ -2170,8 +2184,13 @@ pub fn sync_hud_panels(
                         .iter()
                         .map(|e| {
                             format!(
-                                "#{} ({:.1},{:.1})m HP:{} [{}]",
-                                e.id, e.pos.x, e.pos.y, e.hp, e.state_label
+                                "#{} [{}] ({:.1},{:.1})m HP:{} [{}]",
+                                e.id,
+                                format_enemy_profile(e.profile, locale),
+                                e.pos.x,
+                                e.pos.y,
+                                e.hp,
+                                e.state_label
                             )
                         })
                         .collect();
@@ -2453,7 +2472,7 @@ pub fn sync_enemy_overhead_tags(
                         Text::new(format!("#{enemy_id}")),
                         TextFont {
                             font: font.clone(),
-                            font_size: 14.0,
+                            font_size: 12.5,
                             ..default()
                         },
                         TextColor(Color::srgb(0.96, 0.97, 0.99)),
@@ -2502,7 +2521,13 @@ pub fn sync_enemy_overhead_tags(
 
         let is_target = target_id == Some(tag.enemy_id);
         let is_downed = root.current_pose.torso_pitch_rad > 1.2;
-        let half_w = if is_target { 28.0 } else { 20.0 };
+        let half_w = if !root.profile.is_default_baseline() {
+            76.0
+        } else if is_target {
+            28.0
+        } else {
+            20.0
+        };
 
         node.left = Val::Px(vp.x - half_w);
         node.top = Val::Px(vp.y - 26.0);
@@ -2527,16 +2552,13 @@ pub fn sync_enemy_overhead_tags(
 
     for (tag_text, mut text, mut text_color) in &mut tag_text_q {
         let is_target = target_id == Some(tag_text.enemy_id);
-        let is_downed = active_enemies
+        let (is_downed, profile) = active_enemies
             .get(&tag_text.enemy_id)
-            .map(|(r, _)| r.current_pose.torso_pitch_rad > 1.2)
-            .unwrap_or(false);
+            .map(|(r, _)| (r.current_pose.torso_pitch_rad > 1.2, r.profile))
+            .unwrap_or_default();
 
-        let desired_label = if is_target {
-            format!("★ #{}", tag_text.enemy_id)
-        } else {
-            format!("#{}", tag_text.enemy_id)
-        };
+        let desired_label =
+            format_enemy_overhead_tag(tag_text.enemy_id, profile, is_target, client.locale);
         if text.0 != desired_label {
             text.0 = desired_label;
         }

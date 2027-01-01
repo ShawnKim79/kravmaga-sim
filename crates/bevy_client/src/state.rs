@@ -9,8 +9,8 @@ use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSect
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
 use game_core::state::{
-    Direction, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone,
-    Vec2 as SimVec2,
+    CombatStyle, Direction, EnemyProfile, EnemyRole, EnemyState, EnemyWeapon, EntityId, Player,
+    PlayerState, SkillTier, StrikeTechnique, StrikeZone, Vec2 as SimVec2,
 };
 use game_core::timeline::{DecisionPoint, PlayerCommand, TICKS_PER_SECOND};
 use game_core::SimulationWorld;
@@ -846,6 +846,7 @@ pub struct VisibleEnemySummary {
     pub id: EntityId,
     pub name: String,
     pub role: EnemyRole,
+    pub profile: EnemyProfile,
     pub distance_m: f32,
     pub bearing_deg: f32,
     pub hp: i32,
@@ -885,6 +886,7 @@ impl HudSnapshot {
                         id: enemy.id,
                         name: enemy.name.clone(),
                         role: enemy.role,
+                        profile: enemy.profile,
                         distance_m: world.player.pos.distance(enemy.pos),
                         bearing_deg: relative_bearing_deg(
                             world.player.pos,
@@ -945,6 +947,83 @@ impl HudSnapshot {
             visible_enemies: visible,
             recent_logs,
         }
+    }
+}
+
+pub fn format_combat_style(style: CombatStyle, locale: UiLocale) -> &'static str {
+    match (locale, style) {
+        (UiLocale::Ko, CombatStyle::Thug) => "불량배",
+        (UiLocale::Ko, CombatStyle::Boxer) => "복서",
+        (UiLocale::Ko, CombatStyle::Kickboxer) => "킥복서",
+        (UiLocale::Ko, CombatStyle::Grappler) => "그래플러",
+        (UiLocale::Ko, CombatStyle::Mixed) => "종합격투",
+        (UiLocale::En, CombatStyle::Thug) => "Thug",
+        (UiLocale::En, CombatStyle::Boxer) => "Boxer",
+        (UiLocale::En, CombatStyle::Kickboxer) => "Kickboxer",
+        (UiLocale::En, CombatStyle::Grappler) => "Grappler",
+        (UiLocale::En, CombatStyle::Mixed) => "Mixed",
+    }
+}
+
+pub fn format_skill_tier(skill: SkillTier, locale: UiLocale) -> &'static str {
+    match (locale, skill) {
+        (UiLocale::Ko, SkillTier::Untrained) => "미숙련",
+        (UiLocale::Ko, SkillTier::Novice) => "초급",
+        (UiLocale::Ko, SkillTier::Trained) => "숙련",
+        (UiLocale::Ko, SkillTier::Veteran) => "베테랑",
+        (UiLocale::En, SkillTier::Untrained) => "Untrained",
+        (UiLocale::En, SkillTier::Novice) => "Novice",
+        (UiLocale::En, SkillTier::Trained) => "Trained",
+        (UiLocale::En, SkillTier::Veteran) => "Veteran",
+    }
+}
+
+pub fn format_enemy_weapon(weapon: EnemyWeapon, locale: UiLocale) -> &'static str {
+    match (locale, weapon) {
+        (UiLocale::Ko, EnemyWeapon::Unarmed) => "맨손",
+        (UiLocale::Ko, EnemyWeapon::Blunt) => "둔기",
+        (UiLocale::Ko, EnemyWeapon::Bladed) => "나이프",
+        (UiLocale::Ko, EnemyWeapon::Firearm) => "권총",
+        (UiLocale::En, EnemyWeapon::Unarmed) => "Unarmed",
+        (UiLocale::En, EnemyWeapon::Blunt) => "Blunt",
+        (UiLocale::En, EnemyWeapon::Bladed) => "Knife",
+        (UiLocale::En, EnemyWeapon::Firearm) => "Gun",
+    }
+}
+
+/// Formats an enemy's full combat profile (`style · skill · weapon`) in Korean or English.
+pub fn format_enemy_profile(profile: EnemyProfile, locale: UiLocale) -> String {
+    format!(
+        "{}·{}·{}",
+        format_combat_style(profile.style, locale),
+        format_skill_tier(profile.skill, locale),
+        format_enemy_weapon(profile.weapon, locale),
+    )
+}
+
+/// Formats an enemy's 3D overhead tag. Preserves concise `#N` / `★ #N` labels for the
+/// baseline (`Thug` / `Novice` / `Unarmed`) profile while showing style, skill, and weapon
+/// status for profiled or armed enemies.
+pub fn format_enemy_overhead_tag(
+    enemy_id: EntityId,
+    profile: EnemyProfile,
+    is_target: bool,
+    locale: UiLocale,
+) -> String {
+    let prefix = if is_target {
+        format!("★ #{enemy_id}")
+    } else {
+        format!("#{enemy_id}")
+    };
+    if profile.is_default_baseline() {
+        prefix
+    } else {
+        format!(
+            "{prefix} {}·{} [{}]",
+            format_combat_style(profile.style, locale),
+            format_skill_tier(profile.skill, locale),
+            format_enemy_weapon(profile.weapon, locale),
+        )
     }
 }
 

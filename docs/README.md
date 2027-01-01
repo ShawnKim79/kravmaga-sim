@@ -23,8 +23,14 @@
 2. 포즈를 추가한 뒤 아래 명령으로 관절 가동범위(ROM)·발 접지·자가 충돌 검증 및 포즈 갤러리 렌더링을 확인합니다.
    ```bash
    cargo test --workspace
+
+   # 기본 4포즈 갤러리 (Linux 헤드리스 예시 / Windows에서는 환경변수만 지정해 직접 실행)
    KRAV_SCREENSHOT_PATH=/tmp/vf1_poses.png \
    xvfb-run -a -s "-screen 0 1280x720x24" \
    env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
    cargo run -p bevy_client --example pose_gallery
+
+   # 스타일 5종 / 무기 3종 쇼케이스 (KRAV_GALLERY_MODE=styles|weapons, 선택: KRAV_GALLERY_STATE=guard|strike|stalk)
+   KRAV_GALLERY_MODE=styles KRAV_SCREENSHOT_PATH=captures/styles.png cargo run -p bevy_client --example pose_gallery
+   KRAV_GALLERY_MODE=weapons KRAV_SCREENSHOT_PATH=captures/weapons.png cargo run -p bevy_client --example pose_gallery
    ```

@@ -52,6 +52,22 @@
 - **`Knockback` (푸시 킥/밀치기):** 후방 틸트 + 뒷발 버팀 자세 + 위치 후방 이동(`+0.6m ~ +1.0m`), 연쇄 `Body Block` 유발.
 - **`GuardFlinch` (정면 가드 중 피격):** 가드 자세 유지한 채 상체 짧은 후방 밀림.
 
+### 2.5 적 전투 스타일·수련도·무장 포즈 분기 (`EnemyProfile`)
+`pose_and_style_for_enemy_profile_state()` / `pose_and_style_for_profile_state_label()`은 `EnemyProfile { style, skill, weapon }`을 소비해 라이브와 3D 리플레이(`EnemySnapshot.profile`)에서 동일한 포즈와 무기 모델을 동기화하며, 상태별 고유 색상은 유지합니다.
+
+- **전투 스타일 (`CombatStyle`):**
+  - `Thug`: 느슨하고 넓은 거리 싸움 가드, 큰 와이드 헤이메이커 예비동작/타격
+  - `Boxer`: 측면 블레이드 스탠스, 턱을 깊게 당긴 피카부 하이 가드, 짧은 직선 크로스
+  - `Kickboxer`: 높은 롱가드, 앞무릎을 들어 올리는 무에타이 정강이 체크(`GUARD`) 및 하이/미들 킥(`STRIKE`)
+  - `Grappler`: 깊은 저중심 레슬링/유도 크라우치, 오픈핸드(`OpenPalm`) 클린치/태클 진입 자세
+  - `Mixed`: 거리 제어용 전진 리드핸드와 턱 밀착 리어핸드를 결합한 MMA 하이브리드 가드 및 스텝 엘보우
+- **수련도 (`SkillTier`):** `Untrained` → `Novice` → `Trained` → `Veteran` 순으로 턱 당김, 하체 안정성, 가드 밀착도 및 `TELEGRAPH` 예비동작 간결화가 단계적으로 보정됩니다.
+- **무장 (`EnemyWeapon`) & 3D 무기 모델 (`EnemyWeaponVisual`):**
+  - 오른손 `EnemyElbowJoint` 계층에 절차적 플랫 셰이딩 메쉬(`duplicate_vertices()` + `compute_flat_normals()`)를 부착하며, 무장 해제(`EnemyWeapon::Unarmed`) 시 즉시 숨겨집니다.
+  - `Blunt` (배트/파이프): 어깨 위 백스윙(`TELEGRAPH`) → 대각/수평 강타 휘두르기(`STRIKE`)
+  - `Bladed` (컴뱃 나이프): 전진 나이프 가드·허리/갈비뼈 챔버(`TELEGRAPH`) → 전방 찌르기/사선 베기(`STRIKE`)
+  - `Firearm` (권총): 양손 조준 사격 자세(`GUARD`/`TELEGRAPH`, 주먹 간격 `>= 0.08m` 유지) → 상향 총구 반동(`STRIKE`)
+
 ---
 
 ## 3. `EnemyPoseSpec` 구현 예시
