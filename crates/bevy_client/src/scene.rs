@@ -344,6 +344,7 @@ fn compute_player_body_facing_deg(
             "APPROACH"
                 | "FEINT"
                 | "GRAPPLE"
+                | "DISARM"
                 | "GUARD_COUNTER"
                 | "PARRY_SLIP"
                 | "PARRY_SLIP_LEFT"
@@ -660,7 +661,7 @@ pub fn sync_3d_world_visuals(
                     action_phase: if snap {
                         None
                     } else {
-                        client.live_enemy_action_phase(&e.state)
+                        client.live_enemy_action_phase_for_enemy(e)
                     },
                     last_impact: e.last_impact,
                     is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
@@ -708,6 +709,7 @@ pub fn sync_3d_world_visuals(
         1.0
     } else if player_pose_code.starts_with("STRIKE")
         || player_pose_code == "GRAPPLE"
+        || player_pose_code == "DISARM"
         || player_pose_code == "FEINT"
     {
         exp_smoothing_alpha(26.0, dt)

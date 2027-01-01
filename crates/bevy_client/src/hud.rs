@@ -1890,18 +1890,38 @@ pub fn sync_hud_panels(
                         (UiLocale::En, LiveCameraMode::ThirdPerson) => "3rd-Person View",
                     }
                 };
-                let target_tag = match client.world.player.target_id {
-                    Some(id) => {
-                        if let Some(enemy) = client.world.enemies.iter().find(|e| e.id == id) {
-                            format!(
-                                "#{id} ({})",
-                                format_enemy_profile(enemy.profile, locale)
-                            )
-                        } else {
-                            format!("#{id}")
+                let target_tag = if in_replay {
+                    if let Some(frame) = client.active_replay_frame() {
+                        match frame.player_target_id {
+                            Some(id) => {
+                                if let Some(enemy) = frame.enemies.iter().find(|e| e.id == id) {
+                                    format!(
+                                        "#{id} ({})",
+                                        format_enemy_profile(enemy.profile, locale)
+                                    )
+                                } else {
+                                    format!("#{id}")
+                                }
+                            }
+                            None => "-".to_string(),
                         }
+                    } else {
+                        "-".to_string()
                     }
-                    None => "-".to_string(),
+                } else {
+                    match client.world.player.target_id {
+                        Some(id) => {
+                            if let Some(enemy) = client.world.enemies.iter().find(|e| e.id == id) {
+                                format!(
+                                    "#{id} ({})",
+                                    format_enemy_profile(enemy.profile, locale)
+                                )
+                            } else {
+                                format!("#{id}")
+                            }
+                        }
+                        None => "-".to_string(),
+                    }
                 };
                 let p_state = format_player_state(&client.world.player.state, locale);
                 let ps = client.world.player.stats;

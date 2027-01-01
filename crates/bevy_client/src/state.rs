@@ -767,6 +767,27 @@ impl ClientState {
 
     /// Normalized `[0.0, 1.0]` action progress for a live enemy state during RTS playback.
     pub fn live_enemy_action_phase(&self, state: &EnemyState) -> Option<f32> {
+        self.live_enemy_action_phase_with_profile(state, EnemyProfile::default(), false)
+    }
+
+    /// Profile- and range-aware normalized `[0.0, 1.0]` action progress for a live [`game_core::state::Enemy`],
+    /// using [`EnemyProfile::telegraph_ticks`], [`EnemyProfile::guard_duration_ticks`], and
+    /// [`EnemyProfile::recover_ticks`] so longer/shorter profiled durations animate without stalling.
+    pub fn live_enemy_action_phase_for_enemy(
+        &self,
+        enemy: &game_core::state::Enemy,
+    ) -> Option<f32> {
+        let close_range = self.world.player.pos.distance(enemy.pos)
+            <= game_core::combat::CLOSE_COMBAT_RANGE_M;
+        self.live_enemy_action_phase_with_profile(&enemy.state, enemy.profile, close_range)
+    }
+
+    fn live_enemy_action_phase_with_profile(
+        &self,
+        state: &EnemyState,
+        profile: EnemyProfile,
+        close_range: bool,
+    ) -> Option<f32> {
         let sub = if self.rts_paused {
             0.0
         } else {
@@ -774,13 +795,20 @@ impl ClientState {
         };
         let (rem, total) = match state {
             EnemyState::Advance { remaining_ticks } => (*remaining_ticks, 4),
-            EnemyState::Guard { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(8)),
-            EnemyState::Telegraph { remaining_ticks } => (*remaining_ticks, 5),
+            EnemyState::Guard { remaining_ticks } => (
+                *remaining_ticks,
+                profile.guard_duration_ticks().max(*remaining_ticks),
+            ),
+            EnemyState::Telegraph { remaining_ticks } => (
+                *remaining_ticks,
+                profile.telegraph_ticks(close_range).max(*remaining_ticks),
+            ),
             EnemyState::Strike { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(3)),
             EnemyState::Grapple { remaining_ticks } => (*remaining_ticks, 4),
-            EnemyState::Recover { remaining_ticks } => {
-                (*remaining_ticks, (*remaining_ticks).max(6))
-            }
+            EnemyState::Recover { remaining_ticks } => (
+                *remaining_ticks,
+                profile.recover_ticks().max(*remaining_ticks),
+            ),
             EnemyState::Stagger {
                 remaining_ticks, ..
             } => (*remaining_ticks, (*remaining_ticks).max(24)),

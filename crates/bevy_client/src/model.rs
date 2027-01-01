@@ -1038,9 +1038,9 @@ fn weapon_pose_for_state_label(state_code: &str, weapon: EnemyWeapon) -> Option<
                 torso_roll_rad: 0.10,
                 waist_euler: [-0.12, 0.48, 0.08],
                 head_euler: [0.28, -0.86, -0.08],
-                left_arm_euler: [0.88, -0.36, -0.28],
-                right_arm_euler: [1.46, 0.36, -1.05],
-                left_elbow_pitch_rad: 1.48,
+                left_arm_euler: [0.92, -0.10, -0.46],
+                right_arm_euler: [1.50, 0.14, -0.78],
+                left_elbow_pitch_rad: 1.32,
                 right_elbow_pitch_rad: 0.24,
                 left_hip_euler: [0.92, -0.16, -0.10],
                 right_hip_euler: [-0.20, 0.14, 0.10],
@@ -1152,8 +1152,8 @@ fn weapon_pose_for_state_label(state_code: &str, weapon: EnemyWeapon) -> Option<
                 torso_roll_rad: 0.0,
                 waist_euler: [-0.04, 0.06, 0.0],
                 head_euler: [0.10, -0.14, 0.04],
-                left_arm_euler: [1.46, -0.44, -0.06],
-                right_arm_euler: [1.50, 0.26, 0.04],
+                left_arm_euler: [1.46, -0.38, -0.06],
+                right_arm_euler: [1.50, 0.24, 0.04],
                 left_elbow_pitch_rad: 0.28,
                 right_elbow_pitch_rad: 0.14,
                 left_hip_euler: [0.46, -0.12, -0.10],
@@ -1170,8 +1170,8 @@ fn weapon_pose_for_state_label(state_code: &str, weapon: EnemyWeapon) -> Option<
                 torso_roll_rad: 0.0,
                 waist_euler: [-0.06, 0.06, 0.0],
                 head_euler: [0.14, -0.14, 0.05],
-                left_arm_euler: [1.54, -0.44, -0.06],
-                right_arm_euler: [1.58, 0.26, 0.04],
+                left_arm_euler: [1.54, -0.38, -0.06],
+                right_arm_euler: [1.58, 0.24, 0.04],
                 left_elbow_pitch_rad: 0.24,
                 right_elbow_pitch_rad: 0.10,
                 left_hip_euler: [0.50, -0.12, -0.10],
@@ -1188,8 +1188,8 @@ fn weapon_pose_for_state_label(state_code: &str, weapon: EnemyWeapon) -> Option<
                 torso_roll_rad: -0.02,
                 waist_euler: [0.10, 0.04, 0.0],
                 head_euler: [-0.08, -0.12, 0.02],
-                left_arm_euler: [1.86, -0.44, -0.08],
-                right_arm_euler: [1.90, 0.26, 0.06],
+                left_arm_euler: [1.86, -0.38, -0.08],
+                right_arm_euler: [1.90, 0.24, 0.06],
                 left_elbow_pitch_rad: 0.34,
                 right_elbow_pitch_rad: 0.24,
                 left_hip_euler: [0.42, -0.12, -0.10],
@@ -1391,6 +1391,25 @@ pub fn player_pose_for_state_label(label: &str) -> EnemyPoseSpec {
             right_knee_pitch_rad: -0.34,
         },
         "GRAPPLE" => pose_and_style_for_state_label("GRAPPLE").pose,
+        "DISARM" => EnemyPoseSpec {
+            // Krav Maga 2-on-1 wrist control & weapon-line redirection: step off centerline,
+            // lead left hand traps/redirects weapon arm outward, right hand strips/controls grip
+            hip_offset_y: -0.07,
+            lunge_offset_z: -0.26,
+            torso_pitch_rad: -0.22,
+            torso_yaw_rad: -0.28,
+            torso_roll_rad: -0.06,
+            waist_euler: [-0.08, -0.20, -0.04],
+            head_euler: [0.22, 0.42, 0.06],
+            left_arm_euler: [1.56, -0.22, 0.14],
+            right_arm_euler: [1.46, 0.24, -0.14],
+            left_elbow_pitch_rad: 0.48,
+            right_elbow_pitch_rad: 0.68,
+            left_hip_euler: [0.76, -0.14, -0.12],
+            right_hip_euler: [-0.18, 0.14, 0.12],
+            left_knee_pitch_rad: -0.88,
+            right_knee_pitch_rad: -0.44,
+        },
         "GUARD_COUNTER" => pose_and_style_for_state_label("GUARD").pose,
         "PARRY_SLIP" | "PARRY_SLIP_LEFT" => EnemyPoseSpec {
             hip_offset_y: -0.05,
@@ -2015,6 +2034,7 @@ pub fn player_state_color_from_label(label: &str) -> Color {
         | "STRIKE_HAMMER_FIST"
         | "FEINT"
         | "GRAPPLE"
+        | "DISARM"
         | "ENGAGING" => Color::srgb(0.24, 0.86, 0.54),
         "GUARD_COUNTER" | "PARRY_SLIP" | "PARRY_SLIP_LEFT" | "PARRY_SLIP_RIGHT" => {
             Color::srgb(0.24, 0.74, 0.98)
@@ -2072,18 +2092,21 @@ pub fn enemy_hand_shape_for_profile_state_label(
     profile: EnemyProfile,
     is_left: bool,
 ) -> HandShape {
-    if matches!(label, "KNOCKDOWN" | "NEUTRALIZED") {
-        return HandShape::OpenPalm;
-    }
     if profile.weapon.is_armed() {
         if !is_left {
             return HandShape::Fist;
+        }
+        if matches!(label, "KNOCKDOWN" | "NEUTRALIZED") {
+            return HandShape::OpenPalm;
         }
         return match profile.weapon {
             EnemyWeapon::Firearm => HandShape::Fist,
             EnemyWeapon::Blunt | EnemyWeapon::Bladed => HandShape::OpenPalm,
             EnemyWeapon::Unarmed => HandShape::Fist,
         };
+    }
+    if matches!(label, "KNOCKDOWN" | "NEUTRALIZED") {
+        return HandShape::OpenPalm;
     }
     if matches!(profile.style, CombatStyle::Grappler)
         && matches!(
@@ -2506,7 +2529,7 @@ fn pose_for_action_phase_with_guard(
                 base_pose.lerp(guard, smoothstep01((t - 0.50) / 0.50) * 0.80)
             }
         }
-        "GRAPPLE" => {
+        "GRAPPLE" | "DISARM" => {
             let dip = guard.lerp(base_pose, 0.45);
             if t < 0.35 {
                 guard.lerp(dip, smoothstep01(t / 0.35))
@@ -3407,6 +3430,20 @@ impl HumanoidMeshAssets {
     }
 }
 
+/// Local transform of the firearm polymer grip inside the right-hand weapon anchor:
+/// top of grip (`y=+0.025`) seats cleanly into the underside of the slide (`z ≈ -0.039`),
+/// while the grip butt (`y=-0.095`) extends downward (`+Z`) and ergonomically back (`+Y`).
+pub fn firearm_grip_local_transform() -> Transform {
+    Transform::from_xyz(0.0, 0.0, -0.015)
+        .with_rotation(Quat::from_rotation_x(-FRAC_PI_2 - 0.22))
+}
+
+/// Local transform of the firearm slide/barrel inside the right-hand weapon anchor:
+/// seated upright on top of the fist (`-Z`) with muzzle projecting straight along `-Y`.
+pub fn firearm_slide_local_transform() -> Transform {
+    Transform::from_xyz(0.0, -0.02, -0.044).with_rotation(Quat::from_rotation_x(PI))
+}
+
 /// Shared builder for spawning the multi-segment VF1 humanoid rig under a root entity.
 ///
 /// Inserts `Enemy*Joint` components for [`RigJointOwner::Enemy`] or `Player*Joint` components
@@ -3810,14 +3847,12 @@ fn spawn_vf1_rig_hierarchy(
                                         w.spawn((
                                             Mesh3d(assets.weapon_firearm_grip_mesh.clone()),
                                             MeshMaterial3d(assets.weapon_grip_mat.clone()),
-                                            Transform::from_xyz(0.0, 0.0, 0.015)
-                                                .with_rotation(Quat::from_rotation_x(FRAC_PI_2 + 0.22)),
+                                            firearm_grip_local_transform(),
                                         ));
                                         w.spawn((
                                             Mesh3d(assets.weapon_firearm_slide_mesh.clone()),
                                             MeshMaterial3d(assets.weapon_gunmetal_mat.clone()),
-                                            Transform::from_xyz(0.0, -0.02, -0.044)
-                                                .with_rotation(Quat::from_rotation_x(PI)),
+                                            firearm_slide_local_transform(),
                                         ));
                                     });
                             }
