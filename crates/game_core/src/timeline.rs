@@ -1,15 +1,16 @@
 //! Continuous real-time tick loop with melee-range Active-Pause Decision Points and command dispatch.
 
 use crate::combat::{
-    can_attempt_disarm, can_escape, defense_success_chance_pct, enemy_grapple_damage,
-    enemy_strike_damage, enforce_min_separation, guard_success_chance_pct, move_with_collision,
+    can_attempt_disarm, can_escape_in_terrain, defense_success_chance_pct, enemy_grapple_damage,
+    enemy_strike_damage, enforce_min_separation_in_terrain, find_exit_blocking_enemy,
+    guard_success_chance_pct, has_reached_clear_exit, move_with_terrain_collision,
     DisarmResolution, GameOutcome, GrappleResolution, StrikeResolution, CLINCH_APPROACH_DISTANCE_M,
     CLOSE_COMBAT_RANGE_M, DISARM_RECOVERY_TICKS, DISARM_RESISTED_RECOVERY_TICKS,
     DISARM_STAMINA_COST, DISARM_WINDUP_TICKS, GRAPPLE_RANGE_M, GRAPPLE_RECOVERY_TICKS,
     GRAPPLE_WINDUP_TICKS, GUARDED_STRIKE_RECOVERY_TICKS, MELEE_RANGE_M, MIN_COMBAT_DISTANCE_M,
     PARRY_SLIP_DISTANCE_M, PARRY_SLIP_ENEMY_STAGGER_TICKS, STRIKE_APPROACH_DISTANCE_M,
 };
-use crate::fov::{audio_sector, classify_fov, BlindSpotCue, FovVisibility};
+use crate::fov::{audio_sector, classify_fov_with_los, BlindSpotCue, FovVisibility};
 use crate::log::{
     enemy_state_label, player_state_label, CombatEvent, EnemyAttackKind, EnemyAttackOutcome,
 };
@@ -18,6 +19,7 @@ use crate::state::{
     EngagingState, EntityId, HitReactionKind, OffenseState, PlayerState, SkillTier,
     StrikeTechnique, StrikeZone, Tick, Vec2,
 };
+use crate::terrain::{TerrainMap, ENTITY_COLLISION_RADIUS_M};
 use crate::SimulationWorld;
 
 /// Simulation tick rate (`10 ticks = 1.0 second`).
@@ -68,6 +70,9 @@ pub enum PlayerCommand {
     SwitchToDefend { intruder_id: EntityId },
     CommitOriginal,
     Disengage,
+    /// Advances toward a visually discovered terrain exit (`ExitZone`), subject to obstacle
+    /// sliding and active enemy body path blocking.
+    MoveTowardExit { exit_id: u32 },
     Escape,
 }
 
@@ -87,7 +92,7 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
 
     let mut cmds = Vec::new();
 
-    if can_escape(&world.player, &world.enemies) {
+    if can_escape_in_terrain(&world.player, &world.enemies, &world.terrain) {
         cmds.push(PlayerCommand::Escape);
     }
 
@@ -103,10 +108,20 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                 dir: Direction::Back,
             });
 
+            for exit in &world.terrain.exits {
+                if exit.discovered {
+                    cmds.push(PlayerCommand::MoveTowardExit { exit_id: exit.id });
+                }
+            }
+
             for enemy in &world.enemies {
                 if enemy.is_active()
-                    && classify_fov(world.player.pos, world.player.look_angle_deg, enemy.pos)
-                        == FovVisibility::InFov
+                    && classify_fov_with_los(
+                        world.player.pos,
+                        world.player.look_angle_deg,
+                        enemy.pos,
+                        &world.terrain,
+                    ) == FovVisibility::InFov
                 {
                     cmds.push(PlayerCommand::SelectTarget {
                         target_id: enemy.id,
@@ -121,6 +136,7 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                     .find(|e| e.id == target_id && e.is_active())
                 {
                     let target_dist = world.player.pos.distance(target.pos);
+                    let has_los = world.terrain.has_line_of_sight(world.player.pos, target.pos);
                     if target_dist > STRIKE_APPROACH_DISTANCE_M + 0.05 {
                         cmds.push(PlayerCommand::Approach { target_id });
                     }
@@ -144,14 +160,17 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                             ..
                         }
                     );
-                    if target_bent_forward && target_dist <= StrikeTechnique::HammerFist.range_m() {
+                    if has_los
+                        && target_bent_forward
+                        && target_dist <= StrikeTechnique::HammerFist.range_m()
+                    {
                         // Prime Krav Maga follow-up: downward hammer fist to exposed nape/occiput
                         cmds.push(PlayerCommand::KravStrike {
                             target_id,
                             technique: StrikeTechnique::HammerFist,
                         });
                     }
-                    if target_dist <= MELEE_RANGE_M {
+                    if has_los && target_dist <= MELEE_RANGE_M {
                         cmds.push(PlayerCommand::Strike {
                             target_id,
                             zone: StrikeZone::High,
@@ -166,37 +185,45 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
                         });
                         cmds.push(PlayerCommand::Feint { target_id });
                     }
-                    for technique in StrikeTechnique::ALL {
-                        if technique == StrikeTechnique::HammerFist {
-                            continue;
+                    if has_los {
+                        for technique in StrikeTechnique::ALL {
+                            if technique == StrikeTechnique::HammerFist {
+                                continue;
+                            }
+                            if target_dist <= technique.range_m() {
+                                cmds.push(PlayerCommand::KravStrike {
+                                    target_id,
+                                    technique,
+                                });
+                            }
                         }
-                        if target_dist <= technique.range_m() {
-                            cmds.push(PlayerCommand::KravStrike {
-                                target_id,
-                                technique,
-                            });
+                        if target_dist <= GRAPPLE_RANGE_M {
+                            cmds.push(PlayerCommand::Grapple { target_id });
                         }
-                    }
-                    if target_dist <= GRAPPLE_RANGE_M {
-                        cmds.push(PlayerCommand::Grapple { target_id });
-                    }
-                    if can_attempt_disarm(&world.player, target) {
-                        cmds.push(PlayerCommand::Disarm { target_id });
+                        if can_attempt_disarm(&world.player, target) {
+                            cmds.push(PlayerCommand::Disarm { target_id });
+                        }
                     }
                 }
             }
 
             let is_threatening = |e: &Enemy| {
-                e.is_active()
-                    && (world.player.pos.distance(e.pos) <= CLOSE_COMBAT_RANGE_M + 1.0
-                        || world.player.pos.distance(e.pos)
-                            <= e.profile.weapon.spec().threat_engage_range_m
-                        || matches!(
-                            e.state,
-                            EnemyState::Telegraph { .. }
-                                | EnemyState::Strike { .. }
-                                | EnemyState::Grapple { .. }
-                        ))
+                if !e.is_active() {
+                    return false;
+                }
+                let dist = world.player.pos.distance(e.pos);
+                let has_lof = world.terrain.has_line_of_sight(e.pos, world.player.pos);
+                if e.profile.weapon == EnemyWeapon::Firearm && !has_lof && dist > CLOSE_COMBAT_RANGE_M + 1.0 {
+                    return false;
+                }
+                dist <= CLOSE_COMBAT_RANGE_M + 1.0
+                    || (has_lof && dist <= e.profile.weapon.spec().threat_engage_range_m)
+                    || matches!(
+                        e.state,
+                        EnemyState::Telegraph { .. }
+                            | EnemyState::Strike { .. }
+                            | EnemyState::Grapple { .. }
+                    )
             };
             let has_close_threat = world.enemies.iter().any(is_threatening);
             let has_guardable_threat = world
@@ -222,7 +249,9 @@ pub fn available_commands(world: &SimulationWorld) -> Vec<PlayerCommand> {
             cmds.push(PlayerCommand::CommitOriginal);
             cmds.push(PlayerCommand::Disengage);
         }
-        PlayerState::TurnHead { .. } | PlayerState::Engaging(EngagingState::Approach { .. }) => {
+        PlayerState::TurnHead { .. }
+        | PlayerState::MoveTowardExit { .. }
+        | PlayerState::Engaging(EngagingState::Approach { .. }) => {
             if world
                 .enemies
                 .iter()
@@ -407,20 +436,73 @@ pub fn apply_player_command(world: &mut SimulationWorld, cmd: PlayerCommand) {
                 world.player.pos.y - rad.sin() * 1.0,
             );
             let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
-            world.player.pos = move_with_collision(
+            world.player.pos = move_with_terrain_collision(
                 world.player.pos,
                 desired,
                 &obstacles,
                 MIN_COMBAT_DISTANCE_M,
+                &world.terrain,
             );
-            enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+            enforce_min_separation_in_terrain(
+                &mut world.player.pos,
+                &mut world.enemies,
+                &world.terrain,
+            );
             world.player.state = PlayerState::Observe;
         }
+        PlayerCommand::MoveTowardExit { exit_id } => {
+            if let Some(exit) = world
+                .terrain
+                .exit_by_id(exit_id)
+                .filter(|e| e.discovered)
+                .cloned()
+            {
+                if let Some(blocker_id) = find_exit_blocking_enemy(
+                    world.player.pos,
+                    &world.enemies,
+                    &exit,
+                    &world.terrain,
+                ) {
+                    world.push_log(CombatEvent::ExitBlocked {
+                        exit_id,
+                        blocker_enemy_id: Some(blocker_id),
+                        distance_m: exit.distance_to(world.player.pos),
+                    });
+                    world.player.state = PlayerState::Observe;
+                } else {
+                    let exit_target = if exit.contains(world.player.pos) {
+                        exit.center
+                    } else {
+                        exit.interior_target(world.player.pos)
+                    };
+                    if world.player.pos.distance(exit_target) > 1e-4 {
+                        world.player.look_angle_deg = world.player.pos.angle_to_deg(exit_target);
+                    }
+                    if exit.contains(world.player.pos) {
+                        world.outcome = GameOutcome::VictoryEscape;
+                        world.player.state = PlayerState::Observe;
+                    } else {
+                        world.player.state = PlayerState::MoveTowardExit {
+                            exit_id,
+                            remaining_ticks: 4,
+                        };
+                    }
+                }
+            }
+        }
         PlayerCommand::Escape => {
-            if can_escape(&world.player, &world.enemies) {
+            if can_escape_in_terrain(&world.player, &world.enemies, &world.terrain) {
                 world.outcome = GameOutcome::VictoryEscape;
             }
         }
+    }
+
+    world.update_exit_discovery();
+    if world.outcome == GameOutcome::Ongoing
+        && world.terrain.has_exits()
+        && has_reached_clear_exit(&world.player, &world.enemies, &world.terrain)
+    {
+        world.outcome = GameOutcome::VictoryEscape;
     }
 
     let next_player_state = player_state_label(&world.player.state);
@@ -456,12 +538,14 @@ fn player_can_react_to_threat(state: &PlayerState) -> bool {
         PlayerState::Observe
             | PlayerState::TargetSelect
             | PlayerState::TurnHead { .. }
+            | PlayerState::MoveTowardExit { .. }
             | PlayerState::Engaging(EngagingState::Approach { .. })
     )
 }
 
-/// Emits blind-spot telegraph audio cues (when `OutOfFov`) and sets a melee threat Decision Point
-/// if the player can currently react and no higher-priority interrupt is already active.
+/// Emits blind-spot telegraph audio cues (when `OutOfFov` or occluded by terrain cover) and sets
+/// a melee threat Decision Point if the player can currently react and no higher-priority interrupt
+/// is already active.
 fn notify_melee_windup(
     world: &mut SimulationWorld,
     player_pos: Vec2,
@@ -470,7 +554,7 @@ fn notify_melee_windup(
     enemy_pos: Vec2,
     pause_reason: &mut Option<DecisionPoint>,
 ) {
-    let vis = classify_fov(player_pos, look_angle, enemy_pos);
+    let vis = classify_fov_with_los(player_pos, look_angle, enemy_pos, &world.terrain);
     if vis == FovVisibility::InFov {
         if player_can_react_to_threat(&world.player.state) && pause_reason.is_none() {
             *pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
@@ -487,26 +571,53 @@ fn notify_melee_windup(
     }
 }
 
+/// Returns `true` when `enemy` is active and inside its effective threat range from `player_pos`
+/// (excluding `Firearm` enemies occluded behind cover beyond `MELEE_RANGE_M`).
+fn enemy_in_threat_range(player_pos: Vec2, enemy: &Enemy, terrain: &TerrainMap) -> bool {
+    if !enemy.is_active() {
+        return false;
+    }
+    let dist = player_pos.distance(enemy.pos);
+    let threat_range = enemy.profile.weapon.spec().threat_engage_range_m;
+    if enemy.profile.weapon == EnemyWeapon::Firearm
+        && !terrain.has_line_of_sight(enemy.pos, player_pos)
+        && dist > MELEE_RANGE_M
+    {
+        return false;
+    }
+    dist <= threat_range
+}
+
 /// Advances player and enemy timers by 1 tick and returns any triggered Decision Point.
 pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     let mut pause_reason: Option<DecisionPoint> = None;
     let prev_in_threat: Vec<(EntityId, bool)> = world
         .enemies
         .iter()
-        .map(|e| {
-            (
-                e.id,
-                e.is_active()
-                    && world.player.pos.distance(e.pos)
-                        <= e.profile.weapon.spec().threat_engage_range_m,
-            )
-        })
+        .map(|e| (e.id, enemy_in_threat_range(world.player.pos, e, &world.terrain)))
         .collect();
     let mut player_returned_to_observe = false;
 
-    // 1. Advance player state timers
+    let attrition = world.attrition_level;
+    let active_enemy_count = world.enemies.iter().filter(|e| e.is_active()).count();
+    let extra_stamina_cost = attrition.saturating_mul(2);
+
+    // 1. Advance player state timers (with protracted-fight attrition stamina impact)
     if matches!(world.player.state, PlayerState::Observe | PlayerState::TargetSelect) {
-        world.player.stats.recover_stamina(2);
+        let regen = match attrition {
+            0 => 2,
+            1 => 1,
+            2 => u8::from(world.tick % 2 == 0),
+            _ => 0,
+        };
+        if regen > 0 {
+            world.player.stats.recover_stamina(regen);
+        }
+    }
+    if active_enemy_count > 0
+        && ((attrition == 3 && world.tick % 4 == 0) || (attrition >= 4 && world.tick % 2 == 0))
+    {
+        world.player.stats.spend_stamina(1);
     }
     let prev_player_label = player_state_label(&world.player.state);
     let next_player_state = match world.player.state.clone() {
@@ -555,6 +666,79 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 }
             }
         }
+        PlayerState::MoveTowardExit {
+            exit_id,
+            remaining_ticks,
+        } => {
+            if let Some(exit) = world
+                .terrain
+                .exit_by_id(exit_id)
+                .filter(|e| e.discovered)
+                .cloned()
+            {
+                if let Some(blocker_id) = find_exit_blocking_enemy(
+                    world.player.pos,
+                    &world.enemies,
+                    &exit,
+                    &world.terrain,
+                ) {
+                    world.push_log(CombatEvent::ExitBlocked {
+                        exit_id,
+                        blocker_enemy_id: Some(blocker_id),
+                        distance_m: exit.distance_to(world.player.pos),
+                    });
+                    player_returned_to_observe = true;
+                    PlayerState::Observe
+                } else {
+                    let start_pos = world.player.pos;
+                    let exit_target = if exit.contains(start_pos) {
+                        exit.center
+                    } else {
+                        exit.interior_target(start_pos)
+                    };
+                    let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
+                    let next_pos = move_toward_target_with_sliding(
+                        start_pos,
+                        exit_target,
+                        0.45,
+                        0.0,
+                        &obstacles,
+                        &world.terrain,
+                    );
+                    world.player.pos = next_pos;
+                    enforce_min_separation_in_terrain(
+                        &mut world.player.pos,
+                        &mut world.enemies,
+                        &world.terrain,
+                    );
+                    if world.player.pos.distance(exit_target) > 1e-4 {
+                        world.player.look_angle_deg = world.player.pos.angle_to_deg(exit_target);
+                    }
+                    let blocked_by_static = start_pos.distance(world.player.pos) <= 1e-3
+                        && !exit.contains(world.player.pos);
+                    if blocked_by_static {
+                        world.push_log(CombatEvent::ExitBlocked {
+                            exit_id,
+                            blocker_enemy_id: None,
+                            distance_m: exit.distance_to(world.player.pos),
+                        });
+                        player_returned_to_observe = true;
+                        PlayerState::Observe
+                    } else if exit.contains(world.player.pos) || remaining_ticks <= 1 {
+                        player_returned_to_observe = true;
+                        PlayerState::Observe
+                    } else {
+                        PlayerState::MoveTowardExit {
+                            exit_id,
+                            remaining_ticks: remaining_ticks - 1,
+                        }
+                    }
+                }
+            } else {
+                player_returned_to_observe = true;
+                PlayerState::Observe
+            }
+        }
         PlayerState::Engaging(EngagingState::Approach {
             target_id,
             remaining_ticks,
@@ -577,13 +761,18 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     .pos
                     .move_toward_min_dist(target_pos, step_m, stop_dist);
                 let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
-                world.player.pos = move_with_collision(
+                world.player.pos = move_with_terrain_collision(
                     world.player.pos,
                     desired,
                     &obstacles,
                     MIN_COMBAT_DISTANCE_M,
+                    &world.terrain,
                 );
-                enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+                enforce_min_separation_in_terrain(
+                    &mut world.player.pos,
+                    &mut world.enemies,
+                    &world.terrain,
+                );
                 world.player.pos.distance(target_pos) <= stop_dist + 1e-3
             } else {
                 true
@@ -622,7 +811,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             close_uppercut,
         })) => {
             if remaining_ticks <= 1 {
-                world.player.stats.spend_stamina(8);
+                world.player.stats.spend_stamina(8u8.saturating_add(extra_stamina_cost));
                 let mut recovery = zone.spec().recovery_ticks;
                 match world.resolve_player_strike_probabilistic(target_id, zone, after_feint) {
                     StrikeResolution::Guarded { .. } => {
@@ -653,7 +842,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             after_feint,
         })) => {
             if remaining_ticks <= 1 {
-                world.player.stats.spend_stamina(10);
+                world.player.stats.spend_stamina(10u8.saturating_add(extra_stamina_cost));
                 let mut recovery = technique.spec().recovery_ticks;
                 match world.resolve_player_krav_strike_probabilistic(
                     target_id,
@@ -685,7 +874,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             remaining_ticks,
         })) => {
             if remaining_ticks <= 1 {
-                world.player.stats.spend_stamina(14);
+                world.player.stats.spend_stamina(14u8.saturating_add(extra_stamina_cost));
                 let recovery = match world.resolve_player_grapple_probabilistic(target_id) {
                     GrappleResolution::Resisted => 5,
                     _ => GRAPPLE_RECOVERY_TICKS,
@@ -713,7 +902,10 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     };
                 // Deduct stamina after rolling so the displayed disarm probability matches
                 // the stamina threshold evaluated during resolution.
-                world.player.stats.spend_stamina(DISARM_STAMINA_COST);
+                world
+                    .player
+                    .stats
+                    .spend_stamina(DISARM_STAMINA_COST.saturating_add(extra_stamina_cost));
                 PlayerState::Recovery {
                     remaining_ticks: recovery,
                 }
@@ -744,6 +936,9 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             remaining_ticks,
         })) => {
             if remaining_ticks <= 1 {
+                if extra_stamina_cost > 0 {
+                    world.player.stats.spend_stamina(extra_stamina_cost);
+                }
                 let side_angle = match dir {
                     Direction::Left => world.player.look_angle_deg + 90.0,
                     Direction::Right => world.player.look_angle_deg - 90.0,
@@ -756,13 +951,18 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                     world.player.pos.y + side_angle.sin() * PARRY_SLIP_DISTANCE_M,
                 );
                 let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
-                world.player.pos = move_with_collision(
+                world.player.pos = move_with_terrain_collision(
                     world.player.pos,
                     desired,
                     &obstacles,
                     MIN_COMBAT_DISTANCE_M,
+                    &world.terrain,
                 );
-                enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+                enforce_min_separation_in_terrain(
+                    &mut world.player.pos,
+                    &mut world.enemies,
+                    &world.terrain,
+                );
                 player_returned_to_observe = true;
                 PlayerState::Observe
             } else {
@@ -819,8 +1019,10 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         }
         let start = world.enemies[idx].pos;
         let desired = start + world.enemies[idx].vel;
-        let hit_arena_edge = desired.x.abs() > crate::combat::ARENA_HALF_EXTENT_M
-            || desired.y.abs() > crate::combat::ARENA_HALF_EXTENT_M;
+        let terrain_only_next =
+            move_with_terrain_collision(start, desired, &[], 0.0, &world.terrain);
+        let hit_terrain_edge = !world.terrain.contains_bounds(desired)
+            || terrain_only_next.distance(desired) > 1e-3;
         let mut obstacles: Vec<Vec2> = world
             .enemies
             .iter()
@@ -829,11 +1031,17 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             .map(|(_, e)| e.pos)
             .collect();
         obstacles.push(world.player.pos);
-        let next_pos = move_with_collision(start, desired, &obstacles, MIN_COMBAT_DISTANCE_M);
+        let next_pos = move_with_terrain_collision(
+            start,
+            desired,
+            &obstacles,
+            MIN_COMBAT_DISTANCE_M,
+            &world.terrain,
+        );
         world.enemies[idx].pos = next_pos;
 
         let moved = next_pos - start;
-        let collided = hit_arena_edge || moved.length() < speed * 0.55;
+        let collided = hit_terrain_edge || moved.length() < speed * 0.55;
         let damped = if moved.length() < speed * 0.25 {
             moved * crate::combat::ENEMY_VEL_FRICTION_DAMPING
         } else {
@@ -884,6 +1092,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
     let player_pos = world.player.pos;
     let look_angle = world.player.look_angle_deg;
     let current_tick = world.tick;
+    let tempo_reduction = u64::from(attrition / 2);
 
     for idx in 0..world.enemies.len() {
         if !world.enemies[idx].is_active() {
@@ -896,16 +1105,33 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         let weapon_spec = enemy_profile.weapon.spec();
         let engage_range = weapon_spec.threat_engage_range_m;
         let is_firearm = enemy_profile.weapon == EnemyWeapon::Firearm;
-        let recover_ticks = enemy_profile.recover_ticks();
+        let recover_ticks = enemy_profile
+            .recover_ticks()
+            .saturating_sub(tempo_reduction)
+            .max(2);
+        let telegraph_ticks = |close: bool| {
+            enemy_profile
+                .telegraph_ticks(close)
+                .saturating_sub(tempo_reduction)
+                .max(2)
+        };
         let prev_enemy_label = enemy_state_label(&world.enemies[idx].state);
         let prev_player_label_in_loop = player_state_label(&world.player.state);
         let player_hp_before = world.player.hp;
 
-        let vis = classify_fov(player_pos, look_angle, world.enemies[idx].pos);
+        let vis = classify_fov_with_los(
+            player_pos,
+            look_angle,
+            world.enemies[idx].pos,
+            &world.terrain,
+        );
         if vis == FovVisibility::InFov {
             world.enemies[idx].last_seen_pos = Some(world.enemies[idx].pos);
         }
         let dist = world.enemies[idx].pos.distance(player_pos);
+        let has_lof = world
+            .terrain
+            .has_line_of_sight(world.enemies[idx].pos, player_pos);
 
         let mut enemy_attack_log: Option<(EnemyAttackKind, f32, EnemyAttackOutcome)> = None;
 
@@ -956,9 +1182,18 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                 };
             }
             EnemyState::Stalk => {
-                if dist <= CLOSE_COMBAT_RANGE_M {
-                    let next_state =
+                if dist <= CLOSE_COMBAT_RANGE_M && has_lof {
+                    let mut next_state =
                         choose_close_combat_state(enemy_id, current_tick, dist, enemy_profile);
+                    if tempo_reduction > 0 {
+                        if let EnemyState::Telegraph { remaining_ticks } = next_state {
+                            next_state = EnemyState::Telegraph {
+                                remaining_ticks: remaining_ticks
+                                    .saturating_sub(tempo_reduction)
+                                    .max(2),
+                            };
+                        }
+                    }
                     let is_attack_windup = matches!(
                         next_state,
                         EnemyState::Telegraph { .. } | EnemyState::Grapple { .. }
@@ -976,39 +1211,10 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         );
                     }
                 } else if is_firearm && dist <= engage_range {
-                    // Armed firearm threat within ranged aiming distance: draw & telegraph shot.
-                    world.enemies[idx].state = EnemyState::Telegraph {
-                        remaining_ticks: enemy_profile.telegraph_ticks(false),
-                    };
-                    let enemy_pos = world.enemies[idx].pos;
-                    notify_melee_windup(
-                        world,
-                        player_pos,
-                        look_angle,
-                        enemy_id,
-                        enemy_pos,
-                        &mut pause_reason,
-                    );
-                } else if enemy_role == EnemyRole::Engager && dist > engage_range {
-                    world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
-                } else if enemy_role == EnemyRole::Engager && dist <= engage_range {
-                    world.enemies[idx].state = EnemyState::Telegraph {
-                        remaining_ticks: enemy_profile.telegraph_ticks(false),
-                    };
-                    let enemy_pos = world.enemies[idx].pos;
-                    notify_melee_windup(
-                        world,
-                        player_pos,
-                        look_angle,
-                        enemy_id,
-                        enemy_pos,
-                        &mut pause_reason,
-                    );
-                } else if enemy_role == EnemyRole::Flanker {
-                    if dist <= engage_range {
-                        // Already inside attackable range: stop advancing and initiate strike telegraph.
+                    if has_lof {
+                        // Armed firearm threat with clear line of fire: draw & telegraph shot.
                         world.enemies[idx].state = EnemyState::Telegraph {
-                            remaining_ticks: enemy_profile.telegraph_ticks(false),
+                            remaining_ticks: telegraph_ticks(false),
                         };
                         let enemy_pos = world.enemies[idx].pos;
                         notify_melee_windup(
@@ -1020,16 +1226,72 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                             &mut pause_reason,
                         );
                     } else {
-                        move_enemy_toward_player(
+                        // Cover blocks the shot: reposition to establish line of fire.
+                        move_enemy_for_line_of_sight(
                             &mut world.enemies,
                             idx,
                             player_pos,
-                            0.18,
+                            0.28,
                             weapon_spec.preferred_approach_dist_m,
+                            &world.terrain,
                         );
+                        world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
+                    }
+                } else if enemy_role == EnemyRole::Engager && (dist > engage_range || !has_lof) {
+                    world.enemies[idx].state = EnemyState::Advance { remaining_ticks: 4 };
+                } else if enemy_role == EnemyRole::Engager && dist <= engage_range && has_lof {
+                    world.enemies[idx].state = EnemyState::Telegraph {
+                        remaining_ticks: telegraph_ticks(false),
+                    };
+                    let enemy_pos = world.enemies[idx].pos;
+                    notify_melee_windup(
+                        world,
+                        player_pos,
+                        look_angle,
+                        enemy_id,
+                        enemy_pos,
+                        &mut pause_reason,
+                    );
+                } else if enemy_role == EnemyRole::Flanker {
+                    if dist <= engage_range && has_lof {
+                        // Already inside attackable range with clear line: initiate strike telegraph.
+                        world.enemies[idx].state = EnemyState::Telegraph {
+                            remaining_ticks: telegraph_ticks(false),
+                        };
+                        let enemy_pos = world.enemies[idx].pos;
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
+                            enemy_id,
+                            enemy_pos,
+                            &mut pause_reason,
+                        );
+                    } else {
+                        let flank_step = 0.18 + 0.04 * f32::from(attrition);
+                        if is_firearm && !has_lof {
+                            move_enemy_for_line_of_sight(
+                                &mut world.enemies,
+                                idx,
+                                player_pos,
+                                flank_step.max(0.24),
+                                weapon_spec.preferred_approach_dist_m,
+                                &world.terrain,
+                            );
+                        } else {
+                            move_enemy_toward_player(
+                                &mut world.enemies,
+                                idx,
+                                player_pos,
+                                flank_step,
+                                weapon_spec.preferred_approach_dist_m,
+                                &world.terrain,
+                            );
+                        }
                         let new_pos = world.enemies[idx].pos;
                         let new_dist = new_pos.distance(player_pos);
-                        let new_vis = classify_fov(player_pos, look_angle, new_pos);
+                        let new_vis =
+                            classify_fov_with_los(player_pos, look_angle, new_pos, &world.terrain);
                         if new_vis == FovVisibility::OutOfFov && new_dist <= 2.2 {
                             let sector = audio_sector(player_pos, look_angle, new_pos);
                             world.pending_cues.push(BlindSpotCue::Footstep {
@@ -1053,23 +1315,72 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                             }
                         }
                     }
+                } else if enemy_role == EnemyRole::Circler
+                    && (attrition >= 2 || (attrition >= 1 && active_enemy_count >= 2))
+                {
+                    // Protracted fight encirclement: Circlers stop holding back and collapse the pocket.
+                    if dist <= engage_range && has_lof {
+                        world.enemies[idx].state = EnemyState::Telegraph {
+                            remaining_ticks: telegraph_ticks(false),
+                        };
+                        let enemy_pos = world.enemies[idx].pos;
+                        notify_melee_windup(
+                            world,
+                            player_pos,
+                            look_angle,
+                            enemy_id,
+                            enemy_pos,
+                            &mut pause_reason,
+                        );
+                    } else {
+                        let circle_step = 0.16 + 0.04 * f32::from(attrition);
+                        move_enemy_toward_player(
+                            &mut world.enemies,
+                            idx,
+                            player_pos,
+                            circle_step,
+                            weapon_spec.preferred_approach_dist_m,
+                            &world.terrain,
+                        );
+                    }
                 }
             }
             EnemyState::Advance { remaining_ticks } => {
-                if dist > engage_range {
+                if is_firearm && !has_lof {
+                    move_enemy_for_line_of_sight(
+                        &mut world.enemies,
+                        idx,
+                        player_pos,
+                        0.28,
+                        weapon_spec.preferred_approach_dist_m,
+                        &world.terrain,
+                    );
+                } else if dist > engage_range || !has_lof {
+                    let advance_step = 0.25 + 0.03 * f32::from(attrition);
                     move_enemy_toward_player(
                         &mut world.enemies,
                         idx,
                         player_pos,
-                        0.25,
+                        advance_step,
                         weapon_spec.preferred_approach_dist_m,
+                        &world.terrain,
                     );
                 }
                 let new_pos = world.enemies[idx].pos;
                 let new_dist = new_pos.distance(player_pos);
-                if new_dist <= CLOSE_COMBAT_RANGE_M {
-                    let next_state =
+                let new_has_lof = world.terrain.has_line_of_sight(new_pos, player_pos);
+                if new_dist <= CLOSE_COMBAT_RANGE_M && new_has_lof {
+                    let mut next_state =
                         choose_close_combat_state(enemy_id, current_tick, new_dist, enemy_profile);
+                    if tempo_reduction > 0 {
+                        if let EnemyState::Telegraph { remaining_ticks } = next_state {
+                            next_state = EnemyState::Telegraph {
+                                remaining_ticks: remaining_ticks
+                                    .saturating_sub(tempo_reduction)
+                                    .max(2),
+                            };
+                        }
+                    }
                     let is_attack_windup = matches!(
                         next_state,
                         EnemyState::Telegraph { .. } | EnemyState::Grapple { .. }
@@ -1085,10 +1396,10 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                             &mut pause_reason,
                         );
                     }
-                } else if new_dist <= engage_range {
-                    // Reached attackable weapon/melee distance: stop advancing immediately and telegraph strike.
+                } else if new_dist <= engage_range && new_has_lof {
+                    // Reached attackable weapon/melee distance with clear line: stop and telegraph strike.
                     world.enemies[idx].state = EnemyState::Telegraph {
-                        remaining_ticks: enemy_profile.telegraph_ticks(false),
+                        remaining_ticks: telegraph_ticks(false),
                     };
                     notify_melee_windup(
                         world,
@@ -1128,8 +1439,20 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             }
             EnemyState::Strike { .. } => {
                 let strike_dist = world.enemies[idx].pos.distance(player_pos);
+                let strike_has_lof = world
+                    .terrain
+                    .has_line_of_sight(world.enemies[idx].pos, player_pos);
                 let in_range = strike_dist <= weapon_spec.attack_range_m;
-                if in_range {
+                if in_range && !strike_has_lof {
+                    world.enemies[idx].state = EnemyState::Recover {
+                        remaining_ticks: recover_ticks,
+                    };
+                    enemy_attack_log = Some((
+                        EnemyAttackKind::Strike,
+                        strike_dist,
+                        EnemyAttackOutcome::BlockedByCover,
+                    ));
+                } else if in_range {
                     let nearby = world.nearby_active_enemy_count(2.0);
                     let mut defended = false;
 
@@ -1242,7 +1565,21 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             }
             EnemyState::Grapple { remaining_ticks } => {
                 if remaining_ticks <= 1 {
-                    if dist <= GRAPPLE_RANGE_M + 0.15 {
+                    let grapple_dist = world.enemies[idx].pos.distance(world.player.pos);
+                    let grapple_has_lof = world
+                        .terrain
+                        .has_line_of_sight(world.enemies[idx].pos, world.player.pos);
+                    let in_range = grapple_dist <= GRAPPLE_RANGE_M + 0.15;
+                    if in_range && !grapple_has_lof {
+                        world.enemies[idx].state = EnemyState::Recover {
+                            remaining_ticks: recover_ticks,
+                        };
+                        enemy_attack_log = Some((
+                            EnemyAttackKind::Grapple,
+                            grapple_dist,
+                            EnemyAttackOutcome::BlockedByCover,
+                        ));
+                    } else if in_range {
                         let nearby = world.nearby_active_enemy_count(2.0);
                         let mut slipped = false;
                         if let PlayerState::Engaging(EngagingState::Defense(
@@ -1264,7 +1601,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                                 pause_reason = Some(DecisionPoint::PlayerActionComplete);
                                 enemy_attack_log = Some((
                                     EnemyAttackKind::Grapple,
-                                    dist,
+                                    grapple_dist,
                                     EnemyAttackOutcome::SlippedByPlayer {
                                         enemy_stagger_ticks: PARRY_SLIP_ENEMY_STAGGER_TICKS,
                                     },
@@ -1291,7 +1628,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                             };
                             enemy_attack_log = Some((
                                 EnemyAttackKind::Grapple,
-                                dist,
+                                grapple_dist,
                                 EnemyAttackOutcome::HitPlayer {
                                     damage: dmg,
                                     blind_spot,
@@ -1304,7 +1641,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
                         };
                         enemy_attack_log = Some((
                             EnemyAttackKind::Grapple,
-                            dist,
+                            grapple_dist,
                             EnemyAttackOutcome::MissedOutOfRange,
                         ));
                     }
@@ -1348,7 +1685,7 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
         }
     }
 
-    enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+    enforce_min_separation_in_terrain(&mut world.player.pos, &mut world.enemies, &world.terrain);
 
     // Clear any threat pause if the player became locked in an un-cancellable state
     // (e.g. staggered by another enemy later in the same tick) rather than InterceptReact.
@@ -1363,8 +1700,8 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
 
     // 3. Threat-range entry & post-action Observe re-evaluation interrupt:
     // Pause when an active enemy newly crosses into its weapon threat range (`MELEE_RANGE_M` for unarmed,
-    // extended for armed/firearm threats), or when the player finishes an action and returns to `Observe`
-    // with an active enemy already inside threat range.
+    // extended for armed/firearm threats with clear LOF), or when the player finishes an action and returns
+    // to `Observe` with an active enemy already inside threat range.
     if pause_reason.is_none()
         && matches!(
             world.player.state,
@@ -1383,12 +1720,8 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             .enemies
             .iter()
             .filter(|e| {
-                if !e.is_active() {
-                    return false;
-                }
-                let dist_now = world.player.pos.distance(e.pos);
-                let threat_range = e.profile.weapon.spec().threat_engage_range_m;
-                dist_now <= threat_range && (!was_in_threat(e.id) || player_returned_to_observe)
+                enemy_in_threat_range(world.player.pos, e, &world.terrain)
+                    && (!was_in_threat(e.id) || player_returned_to_observe)
             })
             .min_by(|a, b| {
                 let da = world.player.pos.distance(a.pos);
@@ -1398,7 +1731,12 @@ pub fn advance_one_tick(world: &mut SimulationWorld) -> Option<DecisionPoint> {
             .map(|e| (e.id, e.pos));
 
         if let Some((enemy_id, enemy_pos)) = trigger_enemy {
-            let cur_vis = classify_fov(world.player.pos, world.player.look_angle_deg, enemy_pos);
+            let cur_vis = classify_fov_with_los(
+                world.player.pos,
+                world.player.look_angle_deg,
+                enemy_pos,
+                &world.terrain,
+            );
             if cur_vis == FovVisibility::InFov {
                 pause_reason = Some(DecisionPoint::InFovThreatStarted { enemy_id });
             } else {
@@ -1452,13 +1790,14 @@ fn complete_successful_parry_slip(
         enemy_pos.y + from_enemy_angle.sin() * counter_radius,
     );
     let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
-    world.player.pos = move_with_collision(
+    world.player.pos = move_with_terrain_collision(
         world.player.pos,
         desired,
         &obstacles,
         MIN_COMBAT_DISTANCE_M,
+        &world.terrain,
     );
-    enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+    enforce_min_separation_in_terrain(&mut world.player.pos, &mut world.enemies, &world.terrain);
 
     let updated_enemy_pos = world.enemies[enemy_idx].pos;
     world.player.target_id = Some(enemy_id);
@@ -1486,13 +1825,14 @@ fn complete_ranged_parry_slip(
         world.player.pos.y + side_angle.sin() * PARRY_SLIP_DISTANCE_M,
     );
     let obstacles: Vec<Vec2> = world.enemies.iter().map(|e| e.pos).collect();
-    world.player.pos = move_with_collision(
+    world.player.pos = move_with_terrain_collision(
         world.player.pos,
         desired,
         &obstacles,
         MIN_COMBAT_DISTANCE_M,
+        &world.terrain,
     );
-    enforce_min_separation(&mut world.player.pos, &mut world.enemies);
+    enforce_min_separation_in_terrain(&mut world.player.pos, &mut world.enemies, &world.terrain);
 
     world.player.target_id = Some(enemy_id);
     if world.player.pos.distance(enemy_pos) > 1e-4 {
@@ -1501,17 +1841,120 @@ fn complete_ranged_parry_slip(
     world.player.state = PlayerState::Observe;
 }
 
+/// Advances from `start` toward `target` by `step_m` down to `min_dist`, using swept terrain
+/// collision and deterministic obstacle-corner steering when a static `blocks_movement` obstacle
+/// blocks the direct ray.
+fn move_toward_target_with_sliding(
+    start: Vec2,
+    target: Vec2,
+    step_m: f32,
+    min_dist: f32,
+    entity_obstacles: &[Vec2],
+    terrain: &TerrainMap,
+) -> Vec2 {
+    let desired = start.move_toward_min_dist(target, step_m, min_dist);
+    let direct = move_with_terrain_collision(
+        start,
+        desired,
+        entity_obstacles,
+        MIN_COMBAT_DISTANCE_M,
+        terrain,
+    );
+    if start.distance(direct) >= step_m * 0.35 || start.distance(target) <= min_dist + 1e-3 {
+        return direct;
+    }
+
+    // Find blocking static obstacles along the forward interior of `start -> target` (excluding
+    // perimeter walls merely grazed at `start`) and steer around the first valid in-bounds corner.
+    let ray_start = start.move_toward(target, 0.05);
+    let mut blocking_obstacles: Vec<&crate::terrain::ObstacleRect> = terrain
+        .obstacles
+        .iter()
+        .filter(|obs| {
+            obs.blocks_movement
+                && obs.intersects_segment_expanded(
+                    ray_start,
+                    target,
+                    (ENTITY_COLLISION_RADIUS_M - 0.01).max(0.0),
+                )
+        })
+        .collect();
+    blocking_obstacles.sort_by(|a, b| a.distance_to(start).total_cmp(&b.distance_to(start)));
+
+    let pad = ENTITY_COLLISION_RADIUS_M + 0.18;
+    for blocking in blocking_obstacles {
+        let corners = [
+            Vec2::new(blocking.min.x - pad, blocking.min.y - pad),
+            Vec2::new(blocking.min.x - pad, blocking.max.y + pad),
+            Vec2::new(blocking.max.x + pad, blocking.min.y - pad),
+            Vec2::new(blocking.max.x + pad, blocking.max.y + pad),
+        ];
+        if let Some(waypoint) = corners
+            .into_iter()
+            .filter(|&wp| {
+                start.distance(wp) > 0.12
+                    && terrain.contains_bounds(wp)
+                    && !terrain.penetrates_any_movement_obstacle(
+                        wp,
+                        ENTITY_COLLISION_RADIUS_M,
+                        0.01,
+                    )
+                    && !blocking.intersects_segment(start, wp)
+            })
+            .min_by(|a, b| {
+                let sa = start.distance(*a) + a.distance(target);
+                let sb = start.distance(*b) + b.distance(target);
+                sa.total_cmp(&sb)
+            })
+        {
+            let steered_desired = start.move_toward(waypoint, step_m);
+            let steered = move_with_terrain_collision(
+                start,
+                steered_desired,
+                entity_obstacles,
+                MIN_COMBAT_DISTANCE_M,
+                terrain,
+            );
+            if start.distance(steered) > start.distance(direct) + 1e-3 {
+                return steered;
+            }
+        }
+    }
+
+    let base_angle = start.angle_to_deg(target);
+    let mut best = direct;
+    let mut best_progress = start.distance(direct);
+
+    for offset_deg in [45.0_f32, -45.0, 75.0, -75.0] {
+        let rad = (base_angle + offset_deg).to_radians();
+        let alt_desired = Vec2::new(start.x + rad.cos() * step_m, start.y + rad.sin() * step_m);
+        let alt = move_with_terrain_collision(
+            start,
+            alt_desired,
+            entity_obstacles,
+            MIN_COMBAT_DISTANCE_M,
+            terrain,
+        );
+        let progress = start.distance(alt);
+        if progress > best_progress + 1e-3 {
+            best_progress = progress;
+            best = alt;
+        }
+    }
+    best
+}
+
 /// Moves enemy `idx` toward `player_pos` by up to `step_m` down to `min_approach_dist` while
-/// colliding with the player and all other enemies (including neutralized ones).
+/// colliding with the player, all other enemies (including neutralized ones), and terrain obstacles.
 fn move_enemy_toward_player(
     enemies: &mut [Enemy],
     idx: usize,
     player_pos: Vec2,
     step_m: f32,
     min_approach_dist: f32,
+    terrain: &TerrainMap,
 ) {
     let start = enemies[idx].pos;
-    let desired = start.move_toward_min_dist(player_pos, step_m, min_approach_dist);
     let mut obstacles: Vec<Vec2> = enemies
         .iter()
         .enumerate()
@@ -1519,7 +1962,94 @@ fn move_enemy_toward_player(
         .map(|(_, e)| e.pos)
         .collect();
     obstacles.push(player_pos);
-    enemies[idx].pos = move_with_collision(start, desired, &obstacles, MIN_COMBAT_DISTANCE_M);
+    enemies[idx].pos = move_toward_target_with_sliding(
+        start,
+        player_pos,
+        step_m,
+        min_approach_dist,
+        &obstacles,
+        terrain,
+    );
+}
+
+/// Maneuvers a cover-blocked firearm enemy consistently around `blocks_los` obstacles toward the
+/// nearest reachable vantage point with a clean line of fire onto `player_pos`.
+fn move_enemy_for_line_of_sight(
+    enemies: &mut [Enemy],
+    idx: usize,
+    player_pos: Vec2,
+    step_m: f32,
+    preferred_dist: f32,
+    terrain: &TerrainMap,
+) {
+    let start = enemies[idx].pos;
+    let mut obstacles: Vec<Vec2> = enemies
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != idx)
+        .map(|(_, e)| e.pos)
+        .collect();
+    obstacles.push(player_pos);
+
+    let dir_to_player = (player_pos - start).normalize_or_x();
+    let perp = Vec2::new(-dir_to_player.y, dir_to_player.x);
+
+    let mut vantage_points: Vec<Vec2> = Vec::new();
+    for &lat in &[0.6, -0.6, 1.2, -1.2, 2.0, -2.0] {
+        vantage_points.push(start + perp * lat);
+        vantage_points.push(start + perp * lat + dir_to_player * 0.8);
+    }
+    if let Some(blocker) = terrain
+        .obstacles
+        .iter()
+        .find(|obs| obs.blocks_los && obs.intersects_segment(start, player_pos))
+    {
+        let pad = ENTITY_COLLISION_RADIUS_M + 0.25;
+        vantage_points.push(Vec2::new(blocker.min.x - pad, blocker.min.y - pad));
+        vantage_points.push(Vec2::new(blocker.min.x - pad, blocker.max.y + pad));
+        vantage_points.push(Vec2::new(blocker.max.x + pad, blocker.min.y - pad));
+        vantage_points.push(Vec2::new(blocker.max.x + pad, blocker.max.y + pad));
+    }
+
+    let valid_vantage = vantage_points
+        .into_iter()
+        .filter(|&wp| {
+            start.distance(wp) > 0.10
+                && terrain.contains_bounds(wp)
+                && !terrain.obstacles.iter().any(|o| {
+                    o.blocks_movement && o.penetrates_body(wp, ENTITY_COLLISION_RADIUS_M, 0.01)
+                })
+                && terrain.has_line_of_sight(wp, player_pos)
+        })
+        .min_by(|a, b| {
+            let sa = start.distance(*a) + (a.distance(player_pos) - preferred_dist).abs() * 0.25;
+            let sb = start.distance(*b) + (b.distance(player_pos) - preferred_dist).abs() * 0.25;
+            sa.total_cmp(&sb)
+        });
+
+    if let Some(wp) = valid_vantage {
+        let moved = move_toward_target_with_sliding(
+            start,
+            wp,
+            step_m,
+            0.0,
+            &obstacles,
+            terrain,
+        );
+        if start.distance(moved) > 0.03 {
+            enemies[idx].pos = moved;
+            return;
+        }
+    }
+
+    enemies[idx].pos = move_toward_target_with_sliding(
+        start,
+        player_pos,
+        step_m,
+        preferred_dist.min(MELEE_RANGE_M),
+        &obstacles,
+        terrain,
+    );
 }
 
 /// Deterministic close-combat decision modulated by [`EnemyProfile`]:
@@ -3954,5 +4484,813 @@ mod tests {
             "profiled 1v3 scenario must stay healthy, got anomalies: {:?}",
             world.anomalies()
         );
+    }
+
+    #[test]
+    fn exit_discovery_requires_fov_scan_and_clear_los_before_move_toward_exit_unlocks() {
+        use crate::terrain::{ObstacleKind, ObstacleRect, TerrainPreset};
+
+        // 1) RoomWithDoor: exit starts behind player (undiscovered); TurnHead::Back discovers it.
+        let mut room = SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::RoomWithDoor);
+        assert!(!room.terrain.exits[0].discovered);
+        assert!(!room
+            .available_commands()
+            .contains(&PlayerCommand::MoveTowardExit { exit_id: 1 }));
+
+        // Issuing MoveTowardExit on an undiscovered exit must be ignored.
+        let pos_before = room.player.pos;
+        room.apply_command(PlayerCommand::MoveTowardExit { exit_id: 1 });
+        assert_eq!(room.player.pos, pos_before);
+        assert_eq!(room.player.state, PlayerState::Observe);
+
+        // Scan backward to face the West doorway.
+        room.apply_command(PlayerCommand::TurnHead {
+            dir: Direction::Back,
+        });
+        for _ in 0..3 {
+            room.step_tick();
+        }
+        assert!(
+            room.terrain.exits[0].discovered,
+            "RoomWithDoor exit must be discovered after TurnHead::Back brings it into IN_FOV + LOS"
+        );
+        assert!(room
+            .available_commands()
+            .contains(&PlayerCommand::MoveTowardExit { exit_id: 1 }));
+        assert!(room.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::ExitDiscovered { exit_id: 1, .. }
+        )));
+        assert!(room
+            .replay
+            .frames()
+            .last()
+            .unwrap()
+            .discovered_exit_ids
+            .contains(&1));
+        assert!(room.is_healthy());
+
+        // 2) AlleyDeadEnd: exit starts outside ±55° FOV; TurnHead::Right discovers it.
+        let mut alley =
+            SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::AlleyDeadEnd);
+        assert!(!alley.terrain.exits[0].discovered);
+        alley.apply_command(PlayerCommand::TurnHead {
+            dir: Direction::Right,
+        });
+        for _ in 0..3 {
+            alley.step_tick();
+        }
+        assert!(
+            alley.terrain.exits[0].discovered,
+            "AlleyDeadEnd exit must be discovered after TurnHead::Right scans down the alley"
+        );
+        assert!(alley.is_healthy());
+
+        // 3) LOS occlusion prevents exit discovery even when facing directly toward the exit.
+        let mut occluded_terrain = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+        occluded_terrain.obstacles.push(ObstacleRect::new(
+            99,
+            "Partition Wall",
+            ObstacleKind::Wall,
+            Vec2::new(-2.6, -1.0),
+            Vec2::new(-2.2, 1.0),
+            2.8,
+            true,
+            true,
+        ));
+        let player = crate::state::Player::new(Vec2::new(-0.8, 0.0), 180.0, 100);
+        let enemy = Enemy::new(1, "Engager", Vec2::new(1.5, 0.0), 80, EnemyRole::Engager);
+        let occluded_world = SimulationWorld::new_with_terrain(player, vec![enemy], occluded_terrain);
+        assert!(
+            !occluded_world.terrain.exits[0].discovered,
+            "blocks_los obstacle between player and exit must block discovery even when facing exit"
+        );
+        assert!(occluded_world.is_healthy());
+    }
+
+    #[test]
+    fn walls_furniture_and_pillars_block_movement_recoil_slip_and_trigger_knockback_wall_trip() {
+        use crate::terrain::TerrainPreset;
+
+        // 1) RoomWithDoor: Disengage, Approach, and ParrySlip must stay within walls and outside furniture.
+        let mut room = SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::RoomWithDoor);
+        // Position player near East wall facing West, then Disengage backward into East wall.
+        room.player.pos = Vec2::new(3.6, 0.0);
+        room.player.look_angle_deg = 180.0;
+        room.apply_command(PlayerCommand::Disengage);
+        assert!(
+            room.player.pos.x <= 4.25 - ENTITY_COLLISION_RADIUS_M + 1e-3,
+            "Disengage must be stopped by East wall, got x={}",
+            room.player.pos.x
+        );
+        assert!(room.is_healthy());
+
+        // 2) Knockback slide colliding with a room wall triggers COLLISION_TRIP_THRESHOLD_FACTOR knockdown.
+        let terrain = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+        let mut player = crate::state::Player::new(Vec2::new(2.0, 0.0), 0.0, 100);
+        player.target_id = Some(1);
+        player.stats.strength = 62;
+        // Heavy enemy placed near East wall (x=4.25): normal open-ground threshold exceeds push-kick impulse,
+        // but colliding with the wall lowers the threshold via COLLISION_TRIP_THRESHOLD_FACTOR.
+        let mut enemy = Enemy::new(1, "HeavyNearWall", Vec2::new(3.25, 0.0), 100, EnemyRole::Engager);
+        enemy.stats.weight_kg = 92;
+        enemy.state = EnemyState::Recover { remaining_ticks: 10 };
+        let mut wall_world = SimulationWorld::new_with_terrain(player, vec![enemy], terrain);
+        let res = wall_world.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(matches!(res, StrikeResolution::Hit { .. }));
+        for _ in 0..8 {
+            wall_world.step_tick();
+            if matches!(wall_world.enemies[0].state, EnemyState::Knockdown { .. }) {
+                break;
+            }
+        }
+        assert!(
+            matches!(wall_world.enemies[0].state, EnemyState::Knockdown { .. }),
+            "PushKick into RoomWithDoor wall must trip enemy into Knockdown, got {:?}",
+            wall_world.enemies[0].state
+        );
+        assert!(wall_world.enemies[0].pos.x <= 4.25 - ENTITY_COLLISION_RADIUS_M + 1e-3);
+        assert!(wall_world.is_healthy());
+    }
+
+    #[test]
+    fn firearm_line_of_fire_blocked_by_cover_and_gunman_repositions_for_los() {
+        use crate::terrain::TerrainPreset;
+
+        // Place player and Firearm enemy on opposite sides of the Concrete Pillar in AlleyDeadEnd
+        // (`x: 0.40..1.20, y: 0.95..1.75`).
+        let terrain = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+        let player = crate::state::Player::new(Vec2::new(-0.8, 1.35), 0.0, 100);
+        let gunman = Enemy::new_with_profile(
+            1,
+            "Gunman",
+            Vec2::new(2.4, 1.35),
+            80,
+            EnemyRole::Engager,
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+        );
+        assert!(
+            !terrain.has_line_of_sight(gunman.pos, player.pos),
+            "pillar must block initial line of fire"
+        );
+
+        // 1) A Firearm Strike behind cover is intercepted by cover with 0 damage.
+        let mut strike_world =
+            SimulationWorld::new_with_terrain(player.clone(), vec![gunman.clone()], terrain.clone());
+        strike_world.enemies[0].state = EnemyState::Strike { remaining_ticks: 1 };
+        strike_world.step_tick();
+        assert_eq!(strike_world.player.hp, 100, "cover must block firearm damage");
+        assert!(strike_world.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 1,
+                outcome: EnemyAttackOutcome::BlockedByCover,
+                ..
+            }
+        )));
+        assert!(strike_world.is_healthy());
+
+        // 2) Starting in Stalk behind cover, the gunman must not telegraph blindly into the pillar;
+        //    instead they reposition until LOS clears, then enter Telegraph.
+        let mut repo_world = SimulationWorld::new_with_terrain(player, vec![gunman], terrain);
+        let start_pos = repo_world.enemies[0].pos;
+        repo_world.step_tick();
+        assert!(
+            !matches!(repo_world.enemies[0].state, EnemyState::Telegraph { .. }),
+            "gunman behind cover must not telegraph without line of fire"
+        );
+        let mut acquired_los_and_aimed = false;
+        for _ in 0..20 {
+            repo_world.step_tick();
+            if repo_world
+                .terrain
+                .has_line_of_sight(repo_world.enemies[0].pos, repo_world.player.pos)
+                && matches!(repo_world.enemies[0].state, EnemyState::Telegraph { .. })
+            {
+                acquired_los_and_aimed = true;
+                break;
+            }
+        }
+        assert!(
+            repo_world.enemies[0].pos.distance(start_pos) > 0.3,
+            "gunman must physically move to clear cover"
+        );
+        assert!(
+            acquired_los_and_aimed,
+            "gunman must reposition around pillar to acquire clear LOS and enter Telegraph"
+        );
+        assert!(repo_world.is_healthy());
+    }
+
+    #[test]
+    fn enemy_body_blocks_exit_path_until_opened_by_push_kick_groin_kick_parry_slip_or_neutralize() {
+        use crate::terrain::TerrainPreset;
+
+        // RoomWithDoor: exit at (-4.05, 0.0). Player at (-1.5, 0.0) facing West (180 deg) so exit is discovered.
+        // Blocker #1 stands directly on the doorway corridor at (-2.7, 0.0); Enemy #2 stands far East at (3.0, 0.0)
+        // so neutralizing Blocker #1 does not immediately trigger VictoryAllNeutralized.
+        let make_blocked_world = || {
+            let terrain = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+            let mut player = crate::state::Player::new(Vec2::new(-1.5, 0.0), 180.0, 100);
+            player.target_id = Some(1);
+            let blocker = Enemy::new(1, "DoorBlocker", Vec2::new(-2.7, 0.0), 80, EnemyRole::Engager);
+            let rear = Enemy::new(2, "FarCircler", Vec2::new(3.0, 0.0), 80, EnemyRole::Circler);
+            let world = SimulationWorld::new_with_terrain(player, vec![blocker, rear], terrain);
+            assert!(world.terrain.exits[0].discovered);
+            world
+        };
+
+        // 1) Active un-staggered blocker stops MoveTowardExit and logs ExitBlocked.
+        let mut blocked = make_blocked_world();
+        let start_pos = blocked.player.pos;
+        blocked.apply_command(PlayerCommand::MoveTowardExit { exit_id: 1 });
+        assert_eq!(blocked.player.pos, start_pos);
+        assert_eq!(blocked.outcome, GameOutcome::Ongoing);
+        assert!(blocked.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::ExitBlocked {
+                exit_id: 1,
+                blocker_enemy_id: Some(1),
+                ..
+            }
+        )));
+        assert!(blocked.is_healthy());
+
+        // Helper: drive MoveTowardExit steps until escape victory or cap.
+        let run_to_exit = |w: &mut SimulationWorld| {
+            for _ in 0..8 {
+                if w.outcome != GameOutcome::Ongoing {
+                    break;
+                }
+                if matches!(w.player.state, PlayerState::Observe) {
+                    w.apply_command(PlayerCommand::MoveTowardExit { exit_id: 1 });
+                }
+                w.step_tick();
+            }
+        };
+
+        // 2) GroinKick stagger (>= 10 ticks) opens the path to VictoryEscape.
+        let mut groin_world = make_blocked_world();
+        groin_world.enemies[0].state = EnemyState::Recover { remaining_ticks: 5 };
+        let res = groin_world.resolve_player_krav_strike(1, StrikeTechnique::GroinKick, false);
+        assert!(matches!(res, StrikeResolution::Hit { .. }));
+        assert!(groin_world.enemies[0].stagger_remaining() >= crate::combat::EXIT_BYPASS_STAGGER_TICKS);
+        run_to_exit(&mut groin_world);
+        assert_eq!(groin_world.outcome, GameOutcome::VictoryEscape);
+        assert!(groin_world.is_healthy());
+
+        // 3) PushKick opens the path (stagger/knockback) to VictoryEscape.
+        let mut push_world = make_blocked_world();
+        push_world.enemies[0].state = EnemyState::Recover { remaining_ticks: 5 };
+        let res = push_world.resolve_player_krav_strike(1, StrikeTechnique::PushKick, false);
+        assert!(matches!(res, StrikeResolution::Hit { .. }));
+        run_to_exit(&mut push_world);
+        assert_eq!(push_world.outcome, GameOutcome::VictoryEscape);
+        assert!(push_world.is_healthy());
+
+        // 4) ParrySlip pivots past & staggers the blocker (>= 10 ticks), opening the exit path.
+        let mut slip_world = make_blocked_world();
+        slip_world.enemies[0].state = EnemyState::Strike { remaining_ticks: 1 };
+        // Pick deterministic seed guaranteeing ParrySlip success.
+        let slip_cmd = PlayerCommand::ParrySlip {
+            dir: Direction::Left,
+        };
+        let chance = slip_world
+            .command_success_chance_pct(&slip_cmd)
+            .expect("slip chance");
+        let mut seed = 1u64;
+        loop {
+            let mut probe = slip_world.clone();
+            probe.rng_state = seed;
+            if probe.next_roll_pct() <= chance {
+                break;
+            }
+            seed += 1;
+        }
+        slip_world.rng_state = seed;
+        slip_world.apply_command(slip_cmd);
+        slip_world.step_tick();
+        assert!(
+            slip_world.enemies[0].stagger_remaining() >= crate::combat::EXIT_BYPASS_STAGGER_TICKS
+        );
+        run_to_exit(&mut slip_world);
+        assert_eq!(slip_world.outcome, GameOutcome::VictoryEscape);
+        assert!(slip_world.is_healthy());
+
+        // 5) Neutralizing the blocker opens the path to VictoryEscape (while enemy #2 remains active).
+        let mut neut_world = make_blocked_world();
+        neut_world.enemies[0].hp = 0;
+        neut_world.enemies[0].state = EnemyState::Neutralized;
+        run_to_exit(&mut neut_world);
+        assert_eq!(neut_world.outcome, GameOutcome::VictoryEscape);
+        assert!(neut_world.is_healthy());
+    }
+
+    #[test]
+    fn terrain_victory_conditions_disable_abstract_4m_escape_on_exit_maps_but_preserve_open_field() {
+        use crate::terrain::TerrainPreset;
+
+        // 1) RoomWithDoor: being >4.5m away from an enemy does NOT unlock Escape.
+        let room_terrain = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+        let player = crate::state::Player::new(Vec2::new(-1.5, 0.0), 0.0, 100);
+        let far_enemy = Enemy::new(1, "Far", Vec2::new(3.5, 0.0), 80, EnemyRole::Circler);
+        let mut room = SimulationWorld::new_with_terrain(player, vec![far_enemy], room_terrain);
+        assert!(room.player.pos.distance(room.enemies[0].pos) >= 4.5);
+        assert!(
+            !room.is_escape_unlocked(),
+            "abstract 4m escape must be disabled on RoomWithDoor"
+        );
+        assert!(!room.available_commands().contains(&PlayerCommand::Escape));
+        // Neutralizing all enemies still yields VictoryAllNeutralized.
+        room.enemies[0].hp = 0;
+        room.enemies[0].state = EnemyState::Neutralized;
+        room.step_tick();
+        assert_eq!(room.outcome, GameOutcome::VictoryAllNeutralized);
+
+        // 2) AlleyDeadEnd: being >5m away does NOT unlock Escape; reaching discovered StreetEnd wins.
+        let alley_terrain = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+        let alley_player = crate::state::Player::new(Vec2::new(3.8, 0.0), 0.0, 100);
+        let far_alley_enemy = Enemy::new(1, "Far", Vec2::new(-3.5, 0.0), 80, EnemyRole::Circler);
+        let mut alley =
+            SimulationWorld::new_with_terrain(alley_player, vec![far_alley_enemy], alley_terrain);
+        assert!(alley.terrain.exits[0].discovered);
+        assert!(alley.player.pos.distance(alley.enemies[0].pos) >= 6.0);
+        assert!(!alley.is_escape_unlocked());
+        for _ in 0..8 {
+            if alley.outcome != GameOutcome::Ongoing {
+                break;
+            }
+            if matches!(alley.player.state, PlayerState::Observe) {
+                alley.apply_command(PlayerCommand::MoveTowardExit { exit_id: 1 });
+            }
+            alley.step_tick();
+        }
+        assert_eq!(alley.outcome, GameOutcome::VictoryEscape);
+        assert!(alley.is_healthy());
+
+        // 3) OpenField: legacy 4.0m distance escape remains active and wins with VictoryEscape.
+        let open_player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        let open_far = Enemy::new(1, "Far", Vec2::new(4.5, 0.0), 80, EnemyRole::Circler);
+        let mut open = SimulationWorld::new(open_player, vec![open_far]);
+        assert!(open.is_escape_unlocked());
+        assert!(open.available_commands().contains(&PlayerCommand::Escape));
+        open.apply_command(PlayerCommand::Escape);
+        assert_eq!(open.outcome, GameOutcome::VictoryEscape);
+        assert!(open.is_healthy());
+    }
+
+    #[test]
+    fn protracted_fight_attrition_escalates_stamina_drain_encirclement_and_attack_tempo() {
+        use crate::combat::ATTRITION_GRACE_TICKS;
+        use crate::terrain::TerrainPreset;
+
+        // Place 2 Circlers + 1 Flanker in OpenField at mid/far distance so we can observe
+        // attrition escalation past ATTRITION_GRACE_TICKS without player defeat.
+        let player = crate::state::Player::new(Vec2::ZERO, 0.0, 500);
+        let enemies = vec![
+            Enemy::new(1, "CirclerA", Vec2::new(5.5, 0.5), 80, EnemyRole::Circler),
+            Enemy::new(2, "CirclerB", Vec2::new(-5.5, -0.5), 80, EnemyRole::Circler),
+        ];
+        let mut world = SimulationWorld::new(player, enemies);
+        let circler_initial_dist = world.player.pos.distance(world.enemies[0].pos);
+
+        // Grace window (ticks 1..=30): attrition stays 0, Circlers remain passive, stamina regens cleanly.
+        world.player.stats.stamina = 40;
+        for _ in 0..ATTRITION_GRACE_TICKS {
+            world.step_tick();
+            assert_eq!(world.protracted_pressure(), 0);
+        }
+        assert_eq!(world.player.stats.stamina, 100, "full regen during grace ticks");
+        assert!(
+            (world.player.pos.distance(world.enemies[0].pos) - circler_initial_dist).abs() < 1e-3,
+            "Circlers stay back during grace window"
+        );
+
+        // Advance well into protracted combat (ticks 31..=75): attrition escalates, Circlers close in,
+        // and passive stamina drain activates at attrition >= 3.
+        for _ in 0..45 {
+            world.step_tick();
+        }
+        assert!(
+            world.protracted_pressure() >= 3,
+            "expected attrition >= 3 by tick {}, got {}",
+            world.tick,
+            world.protracted_pressure()
+        );
+        assert_eq!(
+            world.replay.frames().last().unwrap().attrition_level,
+            world.protracted_pressure()
+        );
+        assert!(
+            world.player.pos.distance(world.enemies[0].pos) < circler_initial_dist - 1.5,
+            "protracted fight must drive Circlers to close in and encircle"
+        );
+
+        // Measure stamina regen/drain at attrition >= 3: stamina should not recover and should passively drain.
+        let stamina_before = world.player.stats.stamina;
+        world.player.state = PlayerState::Observe;
+        for _ in 0..8 {
+            world.step_tick();
+        }
+        assert!(
+            world.player.stats.stamina < stamina_before,
+            "at attrition >= 3 stamina must passively drain instead of regenerating (before={stamina_before}, after={})",
+            world.player.stats.stamina
+        );
+
+        // Verify all 3 terrain presets stay healthy through multi-tick scripted runs.
+        for preset in TerrainPreset::ALL {
+            let mut w = SimulationWorld::preset_scenario_with_terrain(3, preset);
+            for step in 0..16 {
+                if w.outcome != GameOutcome::Ongoing {
+                    break;
+                }
+                let cmds = w.available_commands();
+                assert!(!cmds.is_empty());
+                let cmd = cmds[step % cmds.len()].clone();
+                w.apply_command(cmd);
+                w.run_until_decision(10);
+            }
+            assert!(
+                w.is_healthy(),
+                "multi-tick simulation on {preset:?} must remain healthy, got {:?}",
+                w.anomalies()
+            );
+        }
+    }
+
+    #[test]
+    fn wall_contact_enemy_push_and_diagonal_corner_entry_never_stick_or_penetrate() {
+        use crate::terrain::TerrainPreset;
+
+        // 1) AlleyDeadEnd: enemy near North Alley Wall (y=1.55) pushes player toward wall midline
+        //    during diagonal movement & separation; neither entity may stick in the wall or fail is_healthy.
+        let alley = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+        let enemy_pos = Vec2::new(0.0, 1.55);
+        let start = Vec2::new(-0.55, 1.50);
+        let moved = move_with_terrain_collision(
+            start,
+            Vec2::new(0.35, 2.35),
+            &[enemy_pos],
+            MIN_COMBAT_DISTANCE_M,
+            &alley,
+        );
+        assert!(
+            alley.contains_bounds_with_eps(moved, 1e-4)
+                && !alley.penetrates_any_movement_obstacle(moved, ENTITY_COLLISION_RADIUS_M, 1e-3),
+            "diagonal wall+enemy collision must not penetrate North Alley Wall, got {moved:?}"
+        );
+        assert!(moved.y <= 1.95 - ENTITY_COLLISION_RADIUS_M + 1e-3);
+
+        // Live SimulationWorld stress: player pinned beside North Alley Wall and enemy,
+        // applying Disengage, ParrySlip, and Approach across ticks.
+        let player = crate::state::Player::new(Vec2::new(-0.62, 1.60), -110.0, 100);
+        let enemy = Enemy::new(1, "WallPin", Vec2::new(0.0, 1.55), 80, EnemyRole::Engager);
+        let mut world = SimulationWorld::new_with_terrain(player, vec![enemy], alley.clone());
+        world.apply_command(PlayerCommand::Disengage);
+        assert!(world.player.pos.y <= 1.95 - ENTITY_COLLISION_RADIUS_M + 1e-3);
+        assert!(world.is_healthy(), "anomalies: {:?}", world.anomalies());
+
+        // 2) Diagonal corner entry against flush obstacles & room/alley corners.
+        let room = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+        let corner_probes = [
+            (&room, Vec2::new(3.5, 2.5), Vec2::new(4.8, 3.8)), // NE room corner
+            (&room, Vec2::new(-2.9, 2.6), Vec2::new(-1.8, 3.5)), // Side Counter + North Wall corner
+            (&alley, Vec2::new(0.0, 1.4), Vec2::new(1.0, 2.3)), // Concrete Pillar + North Alley Wall
+            (&alley, Vec2::new(2.0, -1.4), Vec2::new(3.0, -2.3)), // Alley Dumpster + South Alley Wall
+        ];
+        for (terrain, from, to) in corner_probes {
+            let res = move_with_terrain_collision(from, to, &[], MIN_COMBAT_DISTANCE_M, terrain);
+            assert!(
+                terrain.contains_bounds_with_eps(res, 1e-4)
+                    && !terrain.penetrates_any_movement_obstacle(
+                        res,
+                        ENTITY_COLLISION_RADIUS_M,
+                        1e-3
+                    ),
+                "corner entry {from:?}->{to:?} on {:?} penetrated obstacle: {res:?}",
+                terrain.preset
+            );
+        }
+    }
+
+    #[test]
+    fn knockback_slide_triggers_wall_trip_only_on_actual_collision() {
+        use crate::state::KnockbackSlide;
+        use crate::terrain::TerrainPreset;
+
+        // Configure a slide whose impulse is below open-ground knockdown threshold (0.30 < 0.36)
+        // but above collision-trip threshold (0.30 >= 0.36 * 0.65 = 0.234), so ONLY a real
+        // collision triggers Knockdown.
+        let run_slide = |start: Vec2, vel: Vec2| -> SimulationWorld {
+            let terrain = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+            let player = crate::state::Player::new(Vec2::new(-4.5, -1.2), 0.0, 100);
+            let mut enemy = Enemy::new(1, "Slider", start, 100, EnemyRole::Circler);
+            enemy.state = EnemyState::Stagger {
+                remaining_ticks: 15,
+                reaction: HitReactionKind::Knockback,
+            };
+            enemy.vel = vel;
+            enemy.knockback_slide = Some(KnockbackSlide {
+                impulse: 0.30,
+                threshold: 0.36,
+                slide_ticks: 0,
+                collided_on_impact: false,
+            });
+            let mut world = SimulationWorld::new_with_terrain(player, vec![enemy], terrain);
+            for _ in 0..8 {
+                world.step_tick();
+            }
+            world
+        };
+
+        // (a) Parallel slide while touching North Alley Wall (y=1.65, distance_to == 0.30): NO trip.
+        let parallel = run_slide(Vec2::new(-2.0, 1.65), Vec2::new(0.32, 0.0));
+        assert!(
+            !matches!(parallel.enemies[0].state, EnemyState::Knockdown { .. }),
+            "parallel slide along North Alley Wall must not falsely trigger wall-trip Knockdown"
+        );
+        assert!(parallel.is_healthy());
+
+        // (b) Slide moving away from North Alley Wall (y=1.65 -> -Y): NO trip.
+        let away = run_slide(Vec2::new(-2.0, 1.65), Vec2::new(0.0, -0.32));
+        assert!(
+            !matches!(away.enemies[0].state, EnemyState::Knockdown { .. }),
+            "slide moving away from wall must not falsely trigger wall-trip Knockdown"
+        );
+        assert!(away.is_healthy());
+
+        // (c) Grazing pass around Concrete Pillar corner (0.40, 1.15) at 0.35m radial clearance
+        //     (inside expanded AABB square corner 0.424m, outside true 0.30m circle radius): NO trip.
+        //     Line x + y = 1.55 - 0.35*sqrt(2) ≈ 1.055 passes (0.40, 1.15) at exact distance 0.35m.
+        let graze = run_slide(Vec2::new(0.0, 1.055), Vec2::new(0.28, -0.28));
+        assert!(
+            !matches!(graze.enemies[0].state, EnemyState::Knockdown { .. }),
+            "non-colliding 0.35m corner graze must not falsely trigger wall-trip Knockdown"
+        );
+        assert!(graze.is_healthy());
+
+        // (d) Direct collision into North Alley Wall (+Y): MUST trigger wall-trip Knockdown.
+        let impact = run_slide(Vec2::new(-2.0, 1.50), Vec2::new(0.0, 0.35));
+        assert!(
+            matches!(impact.enemies[0].state, EnemyState::Knockdown { .. }),
+            "actual wall collision during knockback slide must trigger wall-trip Knockdown"
+        );
+        assert!(impact.is_healthy());
+    }
+
+    #[test]
+    fn exit_blocking_allows_wide_exit_bypass_and_passed_enemies_while_blocking_front_path() {
+        use crate::terrain::TerrainPreset;
+
+        // (a1) AlleyDeadEnd wide exit (x:5.30..6.50, y:-1.85..1.85): player already reached (6.40, -1.50)
+        //      while enemy lags behind on opposite side at (4.50, 1.50) (exit.distance_to == 0.80 <= 0.85).
+        let mut alley = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+        alley.exits[0].discovered = true;
+        let player_past = crate::state::Player::new(Vec2::new(6.40, -1.50), 0.0, 100);
+        let far_side_enemy = Enemy::new(1, "FarSide", Vec2::new(4.50, 1.50), 80, EnemyRole::Circler);
+        assert!(alley.exits[0].distance_to(far_side_enemy.pos) <= crate::combat::EXIT_PATH_BLOCK_RADIUS_M);
+        assert_eq!(
+            find_exit_blocking_enemy(
+                player_past.pos,
+                std::slice::from_ref(&far_side_enemy),
+                &alley.exits[0],
+                &alley
+            ),
+            None
+        );
+        assert!(has_reached_clear_exit(
+            &player_past,
+            std::slice::from_ref(&far_side_enemy),
+            &alley
+        ));
+        assert!(can_escape_in_terrain(
+            &player_past,
+            std::slice::from_ref(&far_side_enemy),
+            &alley
+        ));
+
+        // (a2) AlleyDeadEnd wide-exit bypass via MoveTowardExit along clear South lane while enemy
+        //      guards the North lane at (5.40, 1.40).
+        let bypass_player = crate::state::Player::new(Vec2::new(4.20, -1.40), 0.0, 100);
+        let north_guard = Enemy::new(1, "NorthGuard", Vec2::new(5.40, 1.40), 80, EnemyRole::Circler);
+        let mut bypass_world =
+            SimulationWorld::new_with_terrain(bypass_player, vec![north_guard], alley.clone());
+        for _ in 0..8 {
+            if bypass_world.outcome != GameOutcome::Ongoing {
+                break;
+            }
+            if matches!(bypass_world.player.state, PlayerState::Observe) {
+                bypass_world.apply_command(PlayerCommand::MoveTowardExit { exit_id: 1 });
+            }
+            bypass_world.step_tick();
+        }
+        assert_eq!(bypass_world.outcome, GameOutcome::VictoryEscape);
+        assert!(bypass_world.is_healthy());
+
+        // (b) RoomWithDoor: player already inside doorway is not blocked by rear or wall-offset enemies.
+        let mut room = TerrainMap::from_preset(TerrainPreset::RoomWithDoor);
+        room.exits[0].discovered = true;
+        let player_deep_door = crate::state::Player::new(Vec2::new(-4.40, 0.0), 180.0, 100);
+        let rear_enemy = Enemy::new(1, "Rear", Vec2::new(-2.80, 0.0), 80, EnemyRole::Circler);
+        assert!(has_reached_clear_exit(
+            &player_deep_door,
+            &[rear_enemy],
+            &room
+        ));
+
+        let player_south_door = crate::state::Player::new(Vec2::new(-4.05, -0.50), 180.0, 100);
+        let north_wall_enemy =
+            Enemy::new(1, "WallSide", Vec2::new(-3.95, 1.50), 80, EnemyRole::Circler);
+        assert!(has_reached_clear_exit(
+            &player_south_door,
+            &[north_wall_enemy],
+            &room
+        ));
+
+        // (c) Enemy directly in front of player along the doorway path still blocks!
+        let player_approach = crate::state::Player::new(Vec2::new(-1.50, 0.0), 180.0, 100);
+        let front_blocker = Enemy::new(1, "Front", Vec2::new(-2.70, 0.0), 80, EnemyRole::Engager);
+        assert_eq!(
+            find_exit_blocking_enemy(player_approach.pos, &[front_blocker], &room.exits[0], &room),
+            Some(1)
+        );
+        let player_threshold = crate::state::Player::new(Vec2::new(-3.65, 0.0), 180.0, 100);
+        let door_blocker = Enemy::new(1, "DoorGuard", Vec2::new(-4.25, 0.0), 80, EnemyRole::Engager);
+        assert_eq!(
+            find_exit_blocking_enemy(player_threshold.pos, &[door_blocker], &room.exits[0], &room),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn terrain_los_revalidation_blocks_player_attacks_and_enemy_grapple_through_cover() {
+        use crate::terrain::{ObstacleKind, ObstacleRect, TerrainPreset};
+
+        let mut terrain = TerrainMap::from_preset(TerrainPreset::OpenField);
+        // Thin solid partition wall between player (0.0, 0.0) and enemy (0.80, 0.0):
+        // distance is 0.80m (inside melee, grapple, and disarm range), but blocks_los == true.
+        terrain.obstacles.push(ObstacleRect::new(
+            77,
+            "ThinWall",
+            ObstacleKind::Wall,
+            Vec2::new(0.35, -1.5),
+            Vec2::new(0.45, 1.5),
+            2.8,
+            true,
+            true,
+        ));
+        let mut player = crate::state::Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let armed_enemy = Enemy::new_with_profile(
+            1,
+            "BehindWall",
+            Vec2::new(0.80, 0.0),
+            80,
+            EnemyRole::Engager,
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Bladed),
+        );
+        let mut world = SimulationWorld::new_with_terrain(player, vec![armed_enemy], terrain);
+        assert!(!world.has_line_of_sight_to(world.enemies[0].pos));
+
+        // Direct and probabilistic player strike, krav strike, grapple, and disarm must all fail cleanly.
+        assert_eq!(
+            world.resolve_player_strike(1, StrikeZone::High, false),
+            StrikeResolution::OutOfRange
+        );
+        assert_eq!(
+            world.resolve_player_strike_probabilistic(1, StrikeZone::Mid, false),
+            StrikeResolution::OutOfRange
+        );
+        assert_eq!(
+            world.resolve_player_krav_strike(1, StrikeTechnique::PalmHeel, false),
+            StrikeResolution::OutOfRange
+        );
+        assert_eq!(
+            world.resolve_player_krav_strike_probabilistic(1, StrikeTechnique::PushKick, false),
+            StrikeResolution::OutOfRange
+        );
+        assert_eq!(world.resolve_player_grapple(1), GrappleResolution::OutOfRange);
+        assert_eq!(
+            world.resolve_player_grapple_probabilistic(1),
+            GrappleResolution::OutOfRange
+        );
+        assert_eq!(world.resolve_player_disarm(1), DisarmResolution::OutOfRange);
+        assert_eq!(
+            world.resolve_player_disarm_probabilistic(1, false),
+            DisarmResolution::OutOfRange
+        );
+        assert_eq!(world.enemies[0].hp, 80);
+        assert_eq!(world.enemies[0].profile.weapon, EnemyWeapon::Bladed);
+        assert_eq!(world.player.hp, 100);
+
+        // Mid-windup LOS loss: start Disarm with clear LOS, move enemy behind ThinWall mid-windup;
+        // completion must return OutOfRange with 0 resist chip damage and intact weapon.
+        let mut mid_windup = SimulationWorld::new_with_terrain(
+            crate::state::Player::new(Vec2::ZERO, 0.0, 100),
+            vec![Enemy::new_with_profile(
+                1,
+                "Runner",
+                Vec2::new(0.0, 0.80),
+                80,
+                EnemyRole::Circler,
+                EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Bladed),
+            )],
+            world.terrain.clone(),
+        );
+        mid_windup.player.target_id = Some(1);
+        assert!(mid_windup.has_line_of_sight_to(mid_windup.enemies[0].pos));
+        mid_windup.apply_command(PlayerCommand::Disarm { target_id: 1 });
+        mid_windup.step_tick();
+        mid_windup.step_tick();
+        mid_windup.enemies[0].pos = Vec2::new(0.80, 0.0);
+        assert!(!mid_windup.has_line_of_sight_to(mid_windup.enemies[0].pos));
+        mid_windup.step_tick();
+        mid_windup.step_tick();
+        assert_eq!(mid_windup.enemies[0].profile.weapon, EnemyWeapon::Bladed);
+        assert_eq!(mid_windup.player.hp, 100);
+        assert!(mid_windup.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::PlayerDisarmResolved {
+                target_id: 1,
+                resolution: DisarmResolution::OutOfRange,
+                ..
+            }
+        )));
+        assert!(mid_windup.is_healthy());
+
+        // Enemy Grapple resolving across a blocks_los wall must be BlockedByCover with 0 damage.
+        world.enemies[0].state = EnemyState::Grapple { remaining_ticks: 1 };
+        world.step_tick();
+        assert_eq!(world.player.hp, 100);
+        assert!(world.combat_logs.iter().any(|e| matches!(
+            e.event,
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 1,
+                kind: EnemyAttackKind::Grapple,
+                outcome: EnemyAttackOutcome::BlockedByCover,
+                ..
+            }
+        )));
+        assert!(world.is_healthy());
+    }
+
+    #[test]
+    fn firearm_cover_exit_triggers_threat_pause_and_wall_grazing_steers_around_interior_pillar() {
+        use crate::terrain::TerrainPreset;
+
+        // (a) Firearm enemy within 5.0m (dist=3.2m > MELEE_RANGE_M) starts behind Concrete Pillar
+        //     in AlleyDeadEnd (!has_los) while Staggered (so it does NOT emit a Telegraph windup).
+        //     When knockback velocity carries it south into clear LOS on tick 1, symmetric
+        //     prev_in_threat must detect the LOS opening and trigger InFovThreatStarted.
+        let alley = TerrainMap::from_preset(TerrainPreset::AlleyDeadEnd);
+        let player = crate::state::Player::new(Vec2::new(-0.8, 1.35), 0.0, 100);
+        let mut gunman = Enemy::new_with_profile(
+            1,
+            "CoverGunman",
+            Vec2::new(2.4, 1.20),
+            80,
+            EnemyRole::Circler,
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+        );
+        gunman.state = EnemyState::Stagger {
+            remaining_ticks: 10,
+            reaction: HitReactionKind::Knockback,
+        };
+        gunman.vel = Vec2::new(0.0, -0.55);
+        let mut world = SimulationWorld::new_with_terrain(player, vec![gunman], alley.clone());
+        assert!(!world.has_line_of_sight_to(world.enemies[0].pos));
+        let res = world.step_tick();
+        assert!(
+            world.has_line_of_sight_to(world.enemies[0].pos),
+            "gunman must have cleared Concrete Pillar LOS on tick 1 (pos={:?})",
+            world.enemies[0].pos
+        );
+        assert_eq!(
+            res.paused_at,
+            Some(DecisionPoint::InFovThreatStarted { enemy_id: 1 }),
+            "symmetric prev_in_threat must pause immediately when occluded Firearm enters clear LOS"
+        );
+        assert!(world.is_healthy());
+
+        // (b) Entity touching North Alley Wall (y=1.65) and West face of flush Concrete Pillar
+        //     (x=0.10) steering East must select Concrete Pillar's SW corner (dx < 0, dy < 0)
+        //     rather than selecting North Alley Wall and falling back to fixed +X-biased angles.
+        let start = Vec2::new(0.10, 1.65);
+        let target = Vec2::new(5.30, 1.65);
+        let first_step = move_toward_target_with_sliding(start, target, 0.45, 0.0, &[], &alley);
+        assert!(
+            first_step.x < start.x - 0.02 && first_step.y < 1.30,
+            "first step must steer toward Concrete Pillar's SW corner, got {first_step:?}"
+        );
+        let mut cur = first_step;
+        for _ in 0..10 {
+            cur = move_toward_target_with_sliding(cur, target, 0.45, 0.0, &[], &alley);
+        }
+        assert!(
+            cur.x > 1.50,
+            "wall-touching entity must steer cleanly around Concrete Pillar toward East target, ended at {cur:?}"
+        );
+        assert!(!alley.penetrates_any_movement_obstacle(cur, ENTITY_COLLISION_RADIUS_M, 1e-3));
     }
 }

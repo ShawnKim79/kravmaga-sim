@@ -5,6 +5,7 @@ use crate::state::{
     DefenseState, Direction, Enemy, EnemyProfile, EnemyRole, EngagingState, EntityId,
     ImpactPhysics, OffenseState, Player, PlayerState, StrikeZone, Tick, Vec2,
 };
+use crate::terrain::{TerrainMap, TerrainPreset};
 
 #[derive(Debug, Clone)]
 pub struct EnemySnapshot {
@@ -26,6 +27,9 @@ pub struct ReplayFrame {
     pub player_pose_label: String,
     pub player_target_id: Option<EntityId>,
     pub enemies: Vec<EnemySnapshot>,
+    pub terrain_preset: TerrainPreset,
+    pub discovered_exit_ids: Vec<u32>,
+    pub attrition_level: u8,
 }
 
 /// Returns a fine-grained visual pose label for [`PlayerState`] (distinguishing High/Mid/Low
@@ -73,6 +77,17 @@ impl ReplayBuffer {
     }
 
     pub fn record(&mut self, tick: Tick, player: &Player, enemies: &[Enemy]) {
+        self.record_with_terrain(tick, player, enemies, &TerrainMap::default(), 0);
+    }
+
+    pub fn record_with_terrain(
+        &mut self,
+        tick: Tick,
+        player: &Player,
+        enemies: &[Enemy],
+        terrain: &TerrainMap,
+        attrition_level: u8,
+    ) {
         let frame = ReplayFrame {
             tick,
             player_pos: player.pos,
@@ -92,6 +107,9 @@ impl ReplayBuffer {
                     last_impact: e.last_impact,
                 })
                 .collect(),
+            terrain_preset: terrain.preset,
+            discovered_exit_ids: terrain.discovered_exit_ids(),
+            attrition_level,
         };
         self.frames.push(frame);
     }
@@ -118,13 +136,22 @@ impl ReplayBuffer {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let exits = f
+                .discovered_exit_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             out.push_str(&format!(
-                "{{\"tick\":{},\"player_pos\":[{:.2},{:.2}],\"look_angle_deg\":{:.1},\"player_state\":\"{}\",\"enemies\":{},\"enemy_profiles\":[{}]}}\n",
+                "{{\"tick\":{},\"player_pos\":[{:.2},{:.2}],\"look_angle_deg\":{:.1},\"player_state\":\"{}\",\"terrain\":\"{}\",\"discovered_exits\":[{}],\"attrition_level\":{},\"enemies\":{},\"enemy_profiles\":[{}]}}\n",
                 f.tick,
                 f.player_pos.x,
                 f.player_pos.y,
                 f.look_angle_deg,
                 f.player_state_label,
+                f.terrain_preset.label(),
+                exits,
+                f.attrition_level,
                 f.enemies.len(),
                 profiles
             ));

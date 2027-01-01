@@ -157,6 +157,13 @@
   - `Firearm` (총기): 원거리 조준 위협 사거리 `5.0m` / 사격 사거리 `5.5m`, 치명 피해 `45`, 맨손 `GUARD_COUNTER` 방어 불가(`guardable = false`, `guard_chip_damage = 0`, 가드 가능한 다른 위협이 없을 때 `available_commands`에서 제외 및 표시 확률 `0%`), 사거리 내 조준 시 자동 일시정지 및 `ESCAPE` 거리 조건 확장(`>= 6.0m`), 원거리 `PARRY_SLIP` 성공 시 사선 회피 스텝. 근접(`<= 1.45m`) 진입 시 `PlayerCommand::Disarm` 선택 가능.
   - **`Disarm` 판정:** 확률 롤 완료 후 스태미나(`12`)를 차감해 표시 확률과 실제 스태미나 임계(`stamina < 30`) 판정이 일치한다. 성공 시 `enemy.profile.weapon`을 `EnemyWeapon::Unarmed`로 전환하고 경직 부여 및 `CombatEvent::PlayerDisarmResolved`·`EnemySnapshot.profile`에 기록한다. 실패(저항) 시 무장별 치명 위험에 따른 반격 피해(`chip_damage`)가 적용되며, 비활성(`Neutralized`) 대상이나 선딜 도중 사거리 이탈 시 `OutOfRange`로 안전하게 종료된다.
 
+### 7.7 지형·출구 모델 (`TerrainMap`) 및 공간 탈출·장기전 규칙 (Issue `#2`)
+- **지형 프리셋 (`TerrainPreset`):** `OpenField` (기본값, ±6.5m 개활지 — 기존 동작 100% 하위 호환), `RoomWithDoor` (4면 외벽·개방 문구간·실내 가구·`ExitKind::Door`), `AlleyDeadEnd` (양쪽 벽·막다른 벽·기둥/엄폐물·`ExitKind::StreetEnd`).
+- **장애물·출구 속성:** `ObstacleRect`는 `ObstacleKind` (`Wall` ~2.8m / `Pillar` ~2.4m / `Furniture` ~0.85~1.2m), `blocks_movement`, `blocks_los`를 제공하며, 순수 `std` 선분-AABB 교차(`has_line_of_sight`)와 원형-AABB 스윕 충돌(`move_with_terrain_collision`, `enforce_min_separation_in_terrain`)로 이동·접근·흘리기·반동·노크백 벽 트립(`COLLISION_TRIP_THRESHOLD_FACTOR`)을 통일 처리한다.
+- **출구 360° 시야 스캔 발견:** `update_exit_discovery()`는 출구가 `IN_FOV`(±55°)에 들어오고 `blocks_los` 장애물에 가려지지 않았을 때 `ExitZone.discovered = true`로 전환하고 `CombatEvent::ExitDiscovered`를 기록한다. 미발견 출구에는 `PlayerCommand::MoveTowardExit`를 사용할 수 없다.
+- **시야·총기 사선 및 적 몸체 경로 차단:** `blocks_los` 장애물은 플레이어의 적 시야/타겟팅 및 `Firearm` 사격 사선(LOF)을 차단한다(엄폐 뒤 사격은 `EnemyAttackOutcome::BlockedByCover`로 무효화되며 총기 적은 사선 확보를 위해 측면 이동). 출구 경로 위에 활동 중이고 `Knockdown`/`Neutralized` 또는 `stagger_remaining() >= 10`이 아닌 적이 있으면 `CombatEvent::ExitBlocked`로 차단되며, `PushKick`/`ParrySlip`/`GroinKick`·경직·무력화로 경로를 열어야 통과할 수 있다.
+- **지형별 승리 조건 및 장기전 부담 (`attrition_level`):** `OpenField`는 기존 `can_escape()`(4m/전원 경직)를 유지하고, 출구가 있는 지형(`RoomWithDoor`/`AlleyDeadEnd`)은 추상 4m 탈출을 비활성화해 발견된 출구 도달(`VictoryEscape`) 또는 전원 무력화(`VictoryAllNeutralized`)로 승리한다. 초반 `30틱` 이후 누적되는 `attrition_level`(0~4)은 플레이어 스태미나 회복 저하·추가 소모 및 주변 `Flanker`/`Circler` 포위·공격 템포 강화를 유발해 장기 소모전보다 출구 확보 탈출을 유도한다.
+
 ---
 
 ## 8. 권장 Rust 프로젝트 디렉토리 구조

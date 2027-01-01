@@ -239,6 +239,11 @@ pub enum PlayerState {
     },
     /// Selecting or switching primary target among `IN_FOV` enemies.
     TargetSelect,
+    /// Moving toward a discovered terrain exit zone (subject to obstacle & enemy path blocking).
+    MoveTowardExit {
+        exit_id: u32,
+        remaining_ticks: u64,
+    },
     /// Active engagement sub-states.
     Engaging(EngagingState),
     /// Post-action recovery (no defense/evasion allowed).
