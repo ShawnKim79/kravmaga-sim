@@ -3,10 +3,12 @@
 //! Pure `std` implementation (zero external dependencies) designed for deterministic
 //! invariant verification in `game_core` and downstream consumption by TUI/file loggers.
 
-use crate::combat::{GameOutcome, GrappleResolution, StrikeResolution, MIN_COMBAT_DISTANCE_M};
+use crate::combat::{
+    DisarmResolution, GameOutcome, GrappleResolution, StrikeResolution, MIN_COMBAT_DISTANCE_M,
+};
 use crate::state::{
-    DefenseState, Enemy, EnemyState, EngagingState, EntityId, OffenseState, PlayerState,
-    StrikeTechnique, StrikeZone, Tick, Vec2,
+    DefenseState, Enemy, EnemyProfile, EnemyState, EnemyWeapon, EngagingState, EntityId,
+    OffenseState, PlayerState, StrikeTechnique, StrikeZone, Tick, Vec2,
 };
 use crate::timeline::{DecisionPoint, PlayerCommand};
 use crate::SimulationWorld;
@@ -111,6 +113,10 @@ pub enum EnemyAttackOutcome {
         blind_spot: bool,
     },
     GuardedByPlayer,
+    /// Frontal guard partially mitigated a weapon strike (`Blunt`/`Bladed`), but chip damage penetrated.
+    GuardPenetrated {
+        chip_damage: i32,
+    },
     SlippedByPlayer {
         enemy_stagger_ticks: u64,
     },
@@ -123,6 +129,11 @@ pub enum CombatEvent {
     ScenarioInitialized {
         player_hp: i32,
         enemy_count: usize,
+    },
+    /// Records the combat style, skill tier, and weapon assigned to an enemy.
+    EnemyProfileAssigned {
+        enemy_id: EntityId,
+        profile: EnemyProfile,
     },
     CommandApplied {
         command: PlayerCommand,
@@ -165,6 +176,14 @@ pub enum CombatEvent {
         resolution: GrappleResolution,
         enemy_hp_before: Option<i32>,
         enemy_hp_after: Option<i32>,
+    },
+    PlayerDisarmResolved {
+        target_id: EntityId,
+        enemy_profile: EnemyProfile,
+        weapon_before: EnemyWeapon,
+        weapon_after: EnemyWeapon,
+        distance_m: Option<f32>,
+        resolution: DisarmResolution,
     },
     EnemyAttackResolved {
         enemy_id: EntityId,
@@ -215,7 +234,8 @@ impl CombatLogEntry {
     /// High-level category label suitable for filtering or UI badges.
     pub fn category(&self) -> &'static str {
         match &self.event {
-            CombatEvent::ScenarioInitialized { .. } => "INIT",
+            CombatEvent::ScenarioInitialized { .. }
+            | CombatEvent::EnemyProfileAssigned { .. } => "INIT",
             CombatEvent::CommandApplied { .. } => "COMMAND",
             CombatEvent::PlayerStateChanged { .. } | CombatEvent::EnemyStateChanged { .. } => {
                 "STATE"
@@ -223,6 +243,7 @@ impl CombatLogEntry {
             CombatEvent::PlayerStrikeResolved { .. }
             | CombatEvent::PlayerKravStrikeResolved { .. }
             | CombatEvent::PlayerGrappleResolved { .. }
+            | CombatEvent::PlayerDisarmResolved { .. }
             | CombatEvent::EnemyAttackResolved { .. } => "COMBAT",
             CombatEvent::DecisionPointTriggered { .. } => "DECISION",
             CombatEvent::OutcomeChanged { .. } => "OUTCOME",
@@ -244,6 +265,12 @@ impl CombatLogEntry {
                 player_hp,
                 enemy_count,
             } => format!("ScenarioInitialized hp={player_hp} enemies={enemy_count}"),
+            CombatEvent::EnemyProfileAssigned { enemy_id, profile } => format!(
+                "EnemyProfile #{enemy_id} style={} skill={} weapon={}",
+                profile.style.label(),
+                profile.skill.label(),
+                profile.weapon.label()
+            ),
             CombatEvent::CommandApplied {
                 command,
                 prev_player_state,
@@ -301,6 +328,21 @@ impl CombatLogEntry {
                 fmt_opt_dist(*distance_m),
                 enemy_hp_before,
                 enemy_hp_after
+            ),
+            CombatEvent::PlayerDisarmResolved {
+                target_id,
+                enemy_profile,
+                weapon_before,
+                weapon_after,
+                distance_m,
+                resolution,
+            } => format!(
+                "PlayerDisarm -> #{target_id} ({}/{}) weapon={}->{} dist={} res={resolution:?}",
+                enemy_profile.style.label(),
+                enemy_profile.skill.label(),
+                weapon_before.label(),
+                weapon_after.label(),
+                fmt_opt_dist(*distance_m),
             ),
             CombatEvent::EnemyAttackResolved {
                 enemy_id,
@@ -414,6 +456,7 @@ impl CombatHealthReport {
                 CombatEvent::PlayerStrikeResolved { .. }
                 | CombatEvent::PlayerKravStrikeResolved { .. }
                 | CombatEvent::PlayerGrappleResolved { .. }
+                | CombatEvent::PlayerDisarmResolved { .. }
                 | CombatEvent::EnemyAttackResolved { .. } => combat_resolutions += 1,
                 CombatEvent::PlayerStateChanged { .. } | CombatEvent::EnemyStateChanged { .. } => {
                     state_transitions += 1
@@ -500,6 +543,7 @@ pub fn player_state_label(state: &PlayerState) -> &'static str {
         })) => technique.state_label(),
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Feint { .. })) => "FEINT",
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Grapple { .. })) => "GRAPPLE",
+        PlayerState::Engaging(EngagingState::Offense(OffenseState::Disarm { .. })) => "DISARM",
         PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter { .. })) => {
             "GUARD_COUNTER"
         }

@@ -2,8 +2,8 @@
 
 use crate::fov::{classify_fov, FovVisibility};
 use crate::state::{
-    Enemy, EnemyState, HitReactionKind, ImpactPhysics, KnockbackSlide, Player, PlayerState,
-    StrikeTechnique, StrikeZone, Vec2,
+    CombatStyle, Enemy, EnemyProfile, EnemyState, EnemyWeapon, HitReactionKind, ImpactPhysics,
+    KnockbackSlide, Player, PlayerState, SkillTier, StrikeTechnique, StrikeZone, Vec2,
 };
 
 /// Minimum physical separation (meters) so entities never overlap (3D humanoid shoulder/torso clearance).
@@ -69,6 +69,17 @@ pub const GRAPPLE_WINDUP_TICKS: u64 = 4;
 pub const GRAPPLE_RECOVERY_TICKS: u64 = 5;
 pub const GRAPPLE_DAMAGE: i32 = 15;
 pub const GRAPPLE_STAGGER_TICKS: u64 = 24;
+
+/// Disarm frame data and stamina/stagger specs.
+pub const DISARM_WINDUP_TICKS: u64 = 4;
+pub const DISARM_RECOVERY_TICKS: u64 = 5;
+pub const DISARM_RESISTED_RECOVERY_TICKS: u64 = 6;
+pub const DISARM_SUCCESS_STAGGER_TICKS: u64 = 18;
+pub const DISARM_STAMINA_COST: u8 = 12;
+
+/// Ranged firearm engagement & maximum shot range in meters.
+pub const FIREARM_THREAT_RANGE_M: f32 = 5.0;
+pub const FIREARM_STRIKE_RANGE_M: f32 = 5.5;
 
 /// Simultaneous incapacitation duration required to unlock `ESCAPE` (2.0s at 10 ticks/s).
 pub const ESCAPE_TICKS: u64 = 20;
@@ -200,6 +211,282 @@ impl StrikeTechnique {
     }
 }
 
+/// Per-weapon reach, lethality, guard penetration, and disarm rules for [`EnemyWeapon`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponSpec {
+    /// Maximum distance (meters) at which the enemy's strike/shot connects.
+    pub attack_range_m: f32,
+    /// Distance (meters) at which the enemy starts `TELEGRAPH` and triggers threat pauses.
+    pub threat_engage_range_m: f32,
+    /// Preferred standoff distance (meters) when the enemy advances toward the player.
+    pub preferred_approach_dist_m: f32,
+    /// Base HP damage dealt on an unguarded hit.
+    pub strike_damage: i32,
+    /// Player stagger duration (ticks) on an unguarded hit.
+    pub player_hit_stagger_ticks: u64,
+    /// Damage bleeding through a bare-handed frontal `GuardCounter` (`0` for `Unarmed`).
+    pub guard_chip_damage: i32,
+    /// Whether bare-handed frontal `GuardCounter` can mitigate the attack (`false` for `Firearm`).
+    pub guardable: bool,
+    /// Relative lethality tier (`1` Unarmed .. `4` Firearm).
+    pub lethality_tier: u8,
+    /// Maximum distance (meters) from which the player can attempt `Disarm` (`0.0` for `Unarmed`).
+    pub disarm_range_m: f32,
+    /// Difficulty adjustment (percentage points) for `Disarm` success probability.
+    pub disarm_difficulty_penalty: f32,
+    /// Chip damage suffered by the player if a `Disarm` attempt is resisted.
+    pub disarm_resist_chip_damage: i32,
+}
+
+impl EnemyWeapon {
+    pub const fn spec(self) -> WeaponSpec {
+        match self {
+            EnemyWeapon::Unarmed => WeaponSpec {
+                attack_range_m: 1.6,
+                threat_engage_range_m: MELEE_RANGE_M,
+                preferred_approach_dist_m: ENEMY_MIN_APPROACH_DISTANCE_M,
+                strike_damage: 18,
+                player_hit_stagger_ticks: 5,
+                guard_chip_damage: 0,
+                guardable: true,
+                lethality_tier: 1,
+                disarm_range_m: 0.0,
+                disarm_difficulty_penalty: 0.0,
+                disarm_resist_chip_damage: 0,
+            },
+            EnemyWeapon::Blunt => WeaponSpec {
+                attack_range_m: 2.1,
+                threat_engage_range_m: 1.95,
+                preferred_approach_dist_m: 1.65,
+                strike_damage: 28,
+                player_hit_stagger_ticks: 8,
+                guard_chip_damage: 8,
+                guardable: true,
+                lethality_tier: 2,
+                disarm_range_m: 1.35,
+                disarm_difficulty_penalty: -4.0,
+                disarm_resist_chip_damage: 5,
+            },
+            EnemyWeapon::Bladed => WeaponSpec {
+                attack_range_m: 1.75,
+                threat_engage_range_m: 1.65,
+                preferred_approach_dist_m: 1.35,
+                strike_damage: 34,
+                player_hit_stagger_ticks: 6,
+                guard_chip_damage: 14,
+                guardable: true,
+                lethality_tier: 3,
+                disarm_range_m: 1.35,
+                disarm_difficulty_penalty: -14.0,
+                disarm_resist_chip_damage: 8,
+            },
+            EnemyWeapon::Firearm => WeaponSpec {
+                attack_range_m: FIREARM_STRIKE_RANGE_M,
+                threat_engage_range_m: FIREARM_THREAT_RANGE_M,
+                preferred_approach_dist_m: 3.20,
+                strike_damage: 45,
+                player_hit_stagger_ticks: 8,
+                guard_chip_damage: 45,
+                guardable: false,
+                lethality_tier: 4,
+                disarm_range_m: 1.45,
+                disarm_difficulty_penalty: -10.0,
+                disarm_resist_chip_damage: 6,
+            },
+        }
+    }
+}
+
+/// Player strike category used for [`EnemyProfile`] tactical matchup calculations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrikeMatchupKind {
+    High,
+    Mid,
+    Low,
+    PalmHeel,
+    PushKick,
+    GroinKick,
+    Elbow,
+    HammerFist,
+}
+
+impl From<StrikeZone> for StrikeMatchupKind {
+    fn from(zone: StrikeZone) -> Self {
+        match zone {
+            StrikeZone::High => Self::High,
+            StrikeZone::Mid => Self::Mid,
+            StrikeZone::Low => Self::Low,
+        }
+    }
+}
+
+impl From<StrikeTechnique> for StrikeMatchupKind {
+    fn from(tech: StrikeTechnique) -> Self {
+        match tech {
+            StrikeTechnique::PalmHeel => Self::PalmHeel,
+            StrikeTechnique::PushKick => Self::PushKick,
+            StrikeTechnique::GroinKick => Self::GroinKick,
+            StrikeTechnique::Elbow => Self::Elbow,
+            StrikeTechnique::HammerFist => Self::HammerFist,
+        }
+    }
+}
+
+/// Combat matchup multipliers derived from an enemy's [`EnemyProfile`] against a player strike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileMatchupModifiers {
+    /// Additive hit/success chance adjustment in percentage points.
+    pub hit_chance_delta: f32,
+    /// Multiplicative damage scale applied when the player's strike lands.
+    pub damage_mult: f32,
+    /// Multiplicative stagger duration scale applied when the player's strike lands.
+    pub stagger_mult: f32,
+    /// Multiplicative adjustment to guard stagger penetration (`1.0` baseline).
+    pub guard_penetration_mult: f32,
+}
+
+/// Computes tactical matchup modifiers for a player strike against `profile`.
+///
+/// Baseline (`Thug` / `Novice` / `Unarmed`) returns neutral `(0.0, 1.0, 1.0, 1.0)`.
+pub fn profile_strike_matchup(
+    profile: EnemyProfile,
+    kind: StrikeMatchupKind,
+) -> ProfileMatchupModifiers {
+    let (style_hit, style_dmg, style_stagger, style_pen) = match profile.style {
+        CombatStyle::Thug => (0.0, 1.0, 1.0, 1.0),
+        CombatStyle::Boxer => match kind {
+            // Tight high guard & head movement neutralize face/head shots, but bladed stance exposes legs.
+            StrikeMatchupKind::High | StrikeMatchupKind::PalmHeel => (-14.0, 0.88, 0.85, 0.70),
+            StrikeMatchupKind::Mid | StrikeMatchupKind::Elbow | StrikeMatchupKind::HammerFist => {
+                (-4.0, 0.96, 0.95, 0.90)
+            }
+            StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick | StrikeMatchupKind::PushKick => {
+                (8.0, 1.06, 1.12, 1.15)
+            }
+        },
+        CombatStyle::Kickboxer => match kind {
+            // Conditioned shin checks & teep defense blunt low/mid kicks.
+            StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick | StrikeMatchupKind::PushKick => {
+                (-12.0, 0.85, 0.85, 0.65)
+            }
+            StrikeMatchupKind::Mid => (-6.0, 0.92, 0.92, 0.90),
+            StrikeMatchupKind::High
+            | StrikeMatchupKind::PalmHeel
+            | StrikeMatchupKind::Elbow
+            | StrikeMatchupKind::HammerFist => (-3.0, 0.98, 0.98, 1.0),
+        },
+        CombatStyle::Grappler => match kind {
+            // Strong inside the pocket, more exposed to stand-up strikes/teeps on entry.
+            StrikeMatchupKind::Elbow | StrikeMatchupKind::HammerFist => (-6.0, 0.94, 0.92, 0.90),
+            StrikeMatchupKind::High | StrikeMatchupKind::PalmHeel | StrikeMatchupKind::PushKick => {
+                (6.0, 1.08, 1.06, 1.05)
+            }
+            StrikeMatchupKind::Mid | StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick => {
+                (0.0, 1.0, 1.0, 1.0)
+            }
+        },
+        CombatStyle::Mixed => (-6.0, 0.94, 0.92, 0.85),
+    };
+
+    let (skill_hit, skill_dmg, skill_stagger, skill_pen) = match profile.skill {
+        SkillTier::Untrained => (8.0, 1.10, 1.15, 1.15),
+        SkillTier::Novice => (0.0, 1.0, 1.0, 1.0),
+        SkillTier::Trained => (-6.0, 0.92, 0.90, 0.85),
+        SkillTier::Veteran => (-12.0, 0.85, 0.82, 0.70),
+    };
+
+    let (weapon_hit, weapon_dmg, weapon_stagger) = match profile.weapon {
+        EnemyWeapon::Unarmed => (0.0, 1.0, 1.0),
+        EnemyWeapon::Blunt => (-5.0, 1.0, 1.0),
+        EnemyWeapon::Bladed => (-6.0, 1.0, 1.0),
+        // Two-handed aiming grip leaves close-range striking defense exposed once inside melee range.
+        EnemyWeapon::Firearm => (6.0, 1.05, 1.10),
+    };
+
+    ProfileMatchupModifiers {
+        hit_chance_delta: style_hit + skill_hit + weapon_hit,
+        damage_mult: style_dmg * skill_dmg * weapon_dmg,
+        stagger_mult: style_stagger * skill_stagger * weapon_stagger,
+        guard_penetration_mult: style_pen * skill_pen,
+    }
+}
+
+/// Computes grapple matchup modifiers (`hit_delta`, `damage_mult`, `stagger_mult`) against `profile`.
+pub fn profile_grapple_matchup(profile: EnemyProfile) -> (f32, f32, f32) {
+    let (style_hit, style_dmg, style_stagger) = match profile.style {
+        CombatStyle::Thug => (0.0, 1.0, 1.0),
+        CombatStyle::Boxer => (6.0, 1.05, 1.10),
+        CombatStyle::Kickboxer => (3.0, 1.0, 1.0),
+        CombatStyle::Grappler => (-18.0, 0.80, 0.75),
+        CombatStyle::Mixed => (-8.0, 0.92, 0.90),
+    };
+    let (skill_hit, skill_dmg, skill_stagger) = match profile.skill {
+        SkillTier::Untrained => (8.0, 1.10, 1.15),
+        SkillTier::Novice => (0.0, 1.0, 1.0),
+        SkillTier::Trained => (-6.0, 0.92, 0.90),
+        SkillTier::Veteran => (-12.0, 0.85, 0.82),
+    };
+    let weapon_hit = match profile.weapon {
+        EnemyWeapon::Unarmed => 0.0,
+        EnemyWeapon::Blunt => -4.0,
+        EnemyWeapon::Bladed => -10.0,
+        EnemyWeapon::Firearm => 6.0,
+    };
+    (
+        style_hit + skill_hit + weapon_hit,
+        style_dmg * skill_dmg,
+        style_stagger * skill_stagger,
+    )
+}
+
+/// Computes outgoing strike/shot damage for `enemy`, incorporating weapon lethality, skill, and style.
+///
+/// Baseline (`Thug` / `Novice` / `Unarmed`) returns `18`.
+pub fn enemy_strike_damage(enemy: &Enemy) -> i32 {
+    let base = enemy.profile.weapon.spec().strike_damage;
+    if enemy.profile.weapon == EnemyWeapon::Firearm {
+        let skill_delta = match enemy.profile.skill {
+            SkillTier::Untrained => -5,
+            SkillTier::Novice => 0,
+            SkillTier::Trained => 5,
+            SkillTier::Veteran => 10,
+        };
+        return (base + skill_delta).max(15);
+    }
+    let skill_delta = match enemy.profile.skill {
+        SkillTier::Untrained => -3,
+        SkillTier::Novice => 0,
+        SkillTier::Trained => 3,
+        SkillTier::Veteran => 6,
+    };
+    let style_delta = match enemy.profile.style {
+        CombatStyle::Thug => 0,
+        CombatStyle::Boxer => 4,
+        CombatStyle::Kickboxer => 4,
+        CombatStyle::Grappler => -2,
+        CombatStyle::Mixed => 3,
+    };
+    (base + skill_delta + style_delta).max(6)
+}
+
+/// Computes outgoing close-quarters grapple damage for `enemy`.
+///
+/// Baseline (`Thug` / `Novice` / `Unarmed`) returns `12`.
+pub fn enemy_grapple_damage(enemy: &Enemy) -> i32 {
+    let skill_delta = match enemy.profile.skill {
+        SkillTier::Untrained => -2,
+        SkillTier::Novice => 0,
+        SkillTier::Trained => 2,
+        SkillTier::Veteran => 4,
+    };
+    let style_delta = match enemy.profile.style {
+        CombatStyle::Grappler => 6,
+        CombatStyle::Mixed => 3,
+        _ => 0,
+    };
+    (12 + skill_delta + style_delta).max(6)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameOutcome {
     Ongoing,
@@ -217,15 +504,17 @@ pub enum StrikeResolution {
     OutOfRange,
 }
 
-/// Computes strike success probability (`15..=98%`) from HP ratio, strength, physicality, stamina,
-/// enemy state, and multi-opponent pressure.
-pub fn strike_success_chance_pct(
+/// Computes strike success probability (`15..=98%`) for a specific [`StrikeMatchupKind`],
+/// incorporating HP ratio, stats, stamina, enemy state, multi-opponent pressure, and [`EnemyProfile`].
+pub fn strike_matchup_success_chance_pct(
     player: &Player,
     enemy: &Enemy,
     nearby_active_enemies: usize,
-    is_groin_kick: bool,
-    is_push_kick: bool,
+    kind: StrikeMatchupKind,
 ) -> u8 {
+    let is_groin_kick = matches!(kind, StrikeMatchupKind::Low | StrikeMatchupKind::GroinKick);
+    let is_push_kick = matches!(kind, StrikeMatchupKind::PushKick);
+
     let p_hp = (player.hp.max(0) as f32) / (player.max_hp.max(1) as f32);
     let e_hp = (enemy.hp.max(0) as f32) / (enemy.max_hp.max(1) as f32);
     let hp_delta = (p_hp - e_hp) * 14.0;
@@ -256,15 +545,63 @@ pub fn strike_success_chance_pct(
         _ => 0.0,
     };
 
+    let matchup = profile_strike_matchup(enemy.profile, kind);
     let feint_bonus = if player.feint_primed { 18.0 } else { 0.0 };
     let stamina_penalty = if player.stats.stamina < 30 { -12.0 } else { 0.0 };
     let crowd_penalty = -6.0 * (nearby_active_enemies.saturating_sub(1) as f32);
 
-    let raw = 78.0 + hp_delta + stat_bonus + state_bonus + feint_bonus + stamina_penalty + crowd_penalty;
+    let raw = 78.0
+        + hp_delta
+        + stat_bonus
+        + state_bonus
+        + matchup.hit_chance_delta
+        + feint_bonus
+        + stamina_penalty
+        + crowd_penalty;
     raw.round().clamp(15.0, 98.0) as u8
 }
 
-/// Computes grapple/clinch success probability (`15..=98%`); heavily weighted by strength & HP.
+/// Computes zone-specific strike success probability (`15..=98%`).
+pub fn strike_zone_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+    zone: StrikeZone,
+) -> u8 {
+    strike_matchup_success_chance_pct(player, enemy, nearby_active_enemies, zone.into())
+}
+
+/// Computes technique-specific Krav Maga strike success probability (`15..=98%`).
+pub fn krav_strike_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+    technique: StrikeTechnique,
+) -> u8 {
+    strike_matchup_success_chance_pct(player, enemy, nearby_active_enemies, technique.into())
+}
+
+/// Computes strike success probability (`15..=98%`) from HP ratio, strength, physicality, stamina,
+/// enemy state, enemy profile, and multi-opponent pressure.
+pub fn strike_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+    is_groin_kick: bool,
+    is_push_kick: bool,
+) -> u8 {
+    let kind = if is_groin_kick {
+        StrikeMatchupKind::GroinKick
+    } else if is_push_kick {
+        StrikeMatchupKind::PushKick
+    } else {
+        StrikeMatchupKind::Mid
+    };
+    strike_matchup_success_chance_pct(player, enemy, nearby_active_enemies, kind)
+}
+
+/// Computes grapple/clinch success probability (`15..=98%`); heavily weighted by strength, HP,
+/// and enemy [`CombatStyle`] / [`SkillTier`] / [`EnemyWeapon`].
 pub fn grapple_success_chance_pct(
     player: &Player,
     enemy: &Enemy,
@@ -283,14 +620,23 @@ pub fn grapple_success_chance_pct(
         EnemyState::Recover { .. } => 14.0,
         _ => 0.0,
     };
+    let (profile_delta, _, _) = profile_grapple_matchup(enemy.profile);
     let stamina_penalty = if player.stats.stamina < 30 { -15.0 } else { 0.0 };
     let crowd_penalty = -8.0 * (nearby_active_enemies.saturating_sub(1) as f32);
 
-    let raw = 68.0 + hp_delta + d_str * 0.80 + d_phy * 0.30 + state_bonus + stamina_penalty + crowd_penalty;
+    let raw = 68.0
+        + hp_delta
+        + d_str * 0.80
+        + d_phy * 0.30
+        + state_bonus
+        + profile_delta
+        + stamina_penalty
+        + crowd_penalty;
     raw.round().clamp(15.0, 98.0) as u8
 }
 
-/// Computes defensive counter/slip success probability (`20..=98%`).
+/// Computes defensive counter/slip success probability (`20..=98%`), penalized by enemy counter threat
+/// and weapon lethality.
 pub fn defense_success_chance_pct(
     player: &Player,
     enemy: &Enemy,
@@ -299,8 +645,73 @@ pub fn defense_success_chance_pct(
     let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
     let stamina_penalty = if player.stats.stamina < 25 { -10.0 } else { 0.0 };
     let crowd_penalty = -5.0 * (nearby_active_enemies.saturating_sub(1) as f32);
-    let raw = 84.0 + d_phy * 0.60 + stamina_penalty + crowd_penalty;
+    let counter_penalty = -(enemy.profile.counter_threat_bonus_pct() as f32);
+    let weapon_penalty = match enemy.profile.weapon {
+        EnemyWeapon::Unarmed => 0.0,
+        EnemyWeapon::Blunt => -8.0,
+        EnemyWeapon::Bladed => -12.0,
+        EnemyWeapon::Firearm => -18.0,
+    };
+    let raw =
+        84.0 + d_phy * 0.60 + stamina_penalty + crowd_penalty + counter_penalty + weapon_penalty;
     raw.round().clamp(20.0, 98.0) as u8
+}
+
+/// Computes close-quarters weapon disarm probability (`15..=95%`) against an armed enemy.
+pub fn disarm_success_chance_pct(
+    player: &Player,
+    enemy: &Enemy,
+    nearby_active_enemies: usize,
+    after_feint: bool,
+) -> u8 {
+    if !enemy.profile.weapon.is_armed() {
+        return 0;
+    }
+    let d_str = f32::from(player.stats.strength) - f32::from(enemy.stats.strength);
+    let d_phy = f32::from(player.stats.physical) - f32::from(enemy.stats.physical);
+
+    let state_bonus = match enemy.state {
+        EnemyState::Knockdown { .. } => 30.0,
+        EnemyState::Stagger { .. } => 26.0,
+        // Intercepting weapon extension / gun aim creates a prime Krav Maga redirect window.
+        EnemyState::Telegraph { .. } => 16.0,
+        EnemyState::Recover { .. } => 14.0,
+        EnemyState::Guard { .. } => -8.0,
+        _ => 0.0,
+    };
+    let weapon_penalty = enemy.profile.weapon.spec().disarm_difficulty_penalty;
+    let style_delta = match enemy.profile.style {
+        CombatStyle::Thug => 4.0,
+        CombatStyle::Boxer => 0.0,
+        CombatStyle::Kickboxer => -2.0,
+        CombatStyle::Grappler => -8.0,
+        CombatStyle::Mixed => -4.0,
+    };
+    let skill_delta = match enemy.profile.skill {
+        SkillTier::Untrained => 10.0,
+        SkillTier::Novice => 0.0,
+        SkillTier::Trained => -8.0,
+        SkillTier::Veteran => -15.0,
+    };
+    let feint_bonus = if after_feint || player.feint_primed {
+        14.0
+    } else {
+        0.0
+    };
+    let stamina_penalty = if player.stats.stamina < 30 { -12.0 } else { 0.0 };
+    let crowd_penalty = -7.0 * (nearby_active_enemies.saturating_sub(1) as f32);
+
+    let raw = 64.0
+        + d_phy * 0.65
+        + d_str * 0.35
+        + state_bonus
+        + weapon_penalty
+        + style_delta
+        + skill_delta
+        + feint_bonus
+        + stamina_penalty
+        + crowd_penalty;
+    raw.round().clamp(15.0, 95.0) as u8
 }
 
 /// Computes physical impact impulse, elevation factor, lateral rotational torque, and unit
@@ -432,6 +843,7 @@ pub fn resolve_player_strike(
         enemy,
         MELEE_RANGE_M,
         spec,
+        zone.into(),
         hit_reaction,
         0.0,
         base_impulse,
@@ -468,6 +880,7 @@ pub fn resolve_player_krav_strike(
         enemy,
         tech.range_m,
         spec,
+        technique.into(),
         tech.hit_reaction,
         tech.knockback_m,
         base_impulse,
@@ -483,6 +896,7 @@ fn resolve_strike_with_spec(
     enemy: &mut Enemy,
     range_m: f32,
     spec: StrikeSpec,
+    matchup_kind: StrikeMatchupKind,
     hit_reaction: HitReactionKind,
     knockback_m: f32,
     base_impulse: f32,
@@ -495,6 +909,13 @@ fn resolve_strike_with_spec(
     }
 
     let pre_hit_state = enemy.state.clone();
+    let mods = profile_strike_matchup(enemy.profile, matchup_kind);
+    let scaled_damage = ((spec.damage as f32) * mods.damage_mult).round().max(1.0) as i32;
+    let scaled_stagger = ((spec.stagger_ticks as f32) * mods.stagger_mult)
+        .round()
+        .max(1.0) as u64;
+    let scaled_penetration =
+        (spec.guard_stagger_penetration * mods.guard_penetration_mult).clamp(0.0, 1.0);
 
     match enemy.state {
         EnemyState::Recover { .. }
@@ -509,13 +930,13 @@ fn resolve_strike_with_spec(
                 intrinsic_torque,
                 mult,
             );
-            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+            apply_damage_and_stagger(enemy, scaled_damage, scaled_stagger, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
             register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::Hit {
-                damage: spec.damage,
-                stagger_ticks: spec.stagger_ticks,
+                damage: scaled_damage,
+                stagger_ticks: scaled_stagger,
             }
         }
         EnemyState::Telegraph { .. } => {
@@ -527,13 +948,13 @@ fn resolve_strike_with_spec(
                 intrinsic_torque,
                 1.25,
             );
-            let counter_stagger = (spec.stagger_ticks * 3) / 2;
-            apply_damage_and_stagger(enemy, spec.damage, counter_stagger, hit_reaction);
+            let counter_stagger = (scaled_stagger * 3) / 2;
+            apply_damage_and_stagger(enemy, scaled_damage, counter_stagger, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
             register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::CounterHit {
-                damage: spec.damage,
+                damage: scaled_damage,
                 stagger_ticks: counter_stagger,
             }
         }
@@ -550,17 +971,16 @@ fn resolve_strike_with_spec(
                     intrinsic_torque,
                     1.25,
                 );
-                apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+                apply_damage_and_stagger(enemy, scaled_damage, scaled_stagger, hit_reaction);
                 apply_knockback(player.pos, enemy, knockback_m);
                 apply_enemy_impact(enemy, impact);
                 register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
                 StrikeResolution::Hit {
-                    damage: spec.damage,
-                    stagger_ticks: spec.stagger_ticks,
+                    damage: scaled_damage,
+                    stagger_ticks: scaled_stagger,
                 }
             } else {
-                let penetrated =
-                    ((spec.stagger_ticks as f32) * spec.guard_stagger_penetration).round() as u64;
+                let penetrated = ((scaled_stagger as f32) * scaled_penetration).round() as u64;
                 if penetrated > 0 {
                     let guarded_impact = compute_impact_physics(
                         player,
@@ -591,13 +1011,13 @@ fn resolve_strike_with_spec(
                 intrinsic_torque,
                 mult,
             );
-            apply_damage_and_stagger(enemy, spec.damage, spec.stagger_ticks, hit_reaction);
+            apply_damage_and_stagger(enemy, scaled_damage, scaled_stagger, hit_reaction);
             apply_knockback(player.pos, enemy, knockback_m);
             apply_enemy_impact(enemy, impact);
             register_push_kick_slide(enemy, impact, &pre_hit_state, knockback_m, hit_reaction);
             StrikeResolution::Hit {
-                damage: spec.damage,
-                stagger_ticks: spec.stagger_ticks,
+                damage: scaled_damage,
+                stagger_ticks: scaled_stagger,
             }
         }
         EnemyState::Neutralized => StrikeResolution::OutOfRange,
@@ -664,23 +1084,81 @@ pub enum GrappleResolution {
     OutOfRange,
 }
 
-/// Resolves a close-quarters grapple (`<= 0.5m`), bypassing enemy guard stances.
+/// Resolves a close-quarters grapple (`<= GRAPPLE_RANGE_M`), bypassing enemy guard stances
+/// and scaling damage/stagger by [`EnemyProfile`].
 pub fn resolve_player_grapple(player: &Player, enemy: &mut Enemy) -> GrappleResolution {
     if !enemy.is_active() || player.pos.distance(enemy.pos) > GRAPPLE_RANGE_M {
         return GrappleResolution::OutOfRange;
     }
 
+    let (_, dmg_mult, stagger_mult) = profile_grapple_matchup(enemy.profile);
+    let damage = ((GRAPPLE_DAMAGE as f32) * dmg_mult).round().max(1.0) as i32;
+    let stagger_ticks = ((GRAPPLE_STAGGER_TICKS as f32) * stagger_mult)
+        .round()
+        .max(1.0) as u64;
+
     let impact = compute_impact_physics(player, enemy, 0.12, 0.0, 0.35, 1.0);
-    apply_damage_and_stagger(
-        enemy,
-        GRAPPLE_DAMAGE,
-        GRAPPLE_STAGGER_TICKS,
-        HitReactionKind::DoubleOver,
-    );
+    apply_damage_and_stagger(enemy, damage, stagger_ticks, HitReactionKind::DoubleOver);
     apply_enemy_impact(enemy, impact);
     GrappleResolution::Clinched {
-        damage: GRAPPLE_DAMAGE,
-        stagger_ticks: GRAPPLE_STAGGER_TICKS,
+        damage,
+        stagger_ticks,
+    }
+}
+
+/// Resolution result for a close-quarters weapon disarm attempt (`PlayerCommand::Disarm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisarmResolution {
+    Disarmed {
+        weapon: EnemyWeapon,
+        stagger_ticks: u64,
+    },
+    Resisted {
+        chip_damage: i32,
+    },
+    OutOfRange,
+    TargetUnarmed,
+}
+
+/// Returns `true` when `player` is close enough to attempt `Disarm` against an armed active `enemy`.
+pub fn can_attempt_disarm(player: &Player, enemy: &Enemy) -> bool {
+    enemy.is_active()
+        && enemy.profile.weapon.is_armed()
+        && player.pos.distance(enemy.pos) <= enemy.profile.weapon.spec().disarm_range_m
+}
+
+/// Resolves a completed `Disarm` attempt against `enemy`, stripping their weapon to
+/// [`EnemyWeapon::Unarmed`] and inflicting opening stagger.
+pub fn resolve_player_disarm(player: &Player, enemy: &mut Enemy) -> DisarmResolution {
+    if !enemy.is_active() {
+        return DisarmResolution::OutOfRange;
+    }
+    if !enemy.profile.weapon.is_armed() {
+        return DisarmResolution::TargetUnarmed;
+    }
+    let weapon = enemy.profile.weapon;
+    if player.pos.distance(enemy.pos) > weapon.spec().disarm_range_m {
+        return DisarmResolution::OutOfRange;
+    }
+
+    enemy.set_weapon(EnemyWeapon::Unarmed);
+    let skill_mult = match enemy.profile.skill {
+        SkillTier::Untrained => 1.15,
+        SkillTier::Novice => 1.0,
+        SkillTier::Trained => 0.90,
+        SkillTier::Veteran => 0.80,
+    };
+    let stagger_ticks = ((DISARM_SUCCESS_STAGGER_TICKS as f32) * skill_mult)
+        .round()
+        .max(10.0) as u64;
+
+    let impact = compute_impact_physics(player, enemy, 0.14, 0.0, 0.45, 1.0);
+    apply_damage_and_stagger(enemy, 0, stagger_ticks, HitReactionKind::DoubleOver);
+    apply_enemy_impact(enemy, impact);
+
+    DisarmResolution::Disarmed {
+        weapon,
+        stagger_ticks,
     }
 }
 
@@ -837,9 +1315,13 @@ pub fn enforce_min_separation(player_pos: &mut Vec2, enemies: &mut [Enemy]) {
     }
 }
 
-/// Checks whether `GUARD_COUNTER` can block an incoming strike from `attacker`.
+/// Checks whether bare-handed `GUARD_COUNTER` can block an incoming strike from `attacker`.
+///
+/// Requires the attacker to be inside the player's frontal FOV (`±55°`) and using a guardable
+/// attack (bullets from [`EnemyWeapon::Firearm`] cannot be blocked with bare hands).
 pub fn can_guard_attack(player: &Player, attacker: &Enemy) -> bool {
-    classify_fov(player.pos, player.look_angle_deg, attacker.pos) == FovVisibility::InFov
+    attacker.profile.weapon.spec().guardable
+        && classify_fov(player.pos, player.look_angle_deg, attacker.pos) == FovVisibility::InFov
 }
 
 /// Returns `true` when every active enemy (`HP > 0`) simultaneously satisfies
@@ -854,7 +1336,8 @@ pub fn can_escape(player: &Player, enemies: &[Enemy]) -> bool {
         let staggered_long = enemy.stagger_remaining() >= ESCAPE_TICKS;
         let knocked_down = matches!(enemy.state, EnemyState::Knockdown { .. });
         let blocked = matches!(enemy.state, EnemyState::Blocked);
-        let far_enough = player.pos.distance(enemy.pos) >= ESCAPE_DISTANCE_M;
+        let escape_dist = ESCAPE_DISTANCE_M.max(enemy.profile.weapon.spec().attack_range_m + 0.5);
+        let far_enough = player.pos.distance(enemy.pos) >= escape_dist;
         staggered_long || knocked_down || blocked || far_enough
     })
 }
@@ -878,4 +1361,242 @@ pub fn evaluate_outcome(player: &Player, enemies: &[Enemy]) -> GameOutcome {
     }
 
     GameOutcome::Ongoing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::EnemyRole;
+
+    fn duel_pair(profile: EnemyProfile, dist: f32) -> (Player, Enemy) {
+        let mut player = Player::new(Vec2::ZERO, 0.0, 100);
+        player.target_id = Some(1);
+        let enemy = Enemy::new_with_profile(
+            1,
+            "Target",
+            Vec2::new(dist, 0.0),
+            100,
+            EnemyRole::Engager,
+            profile,
+        );
+        (player, enemy)
+    }
+
+    #[test]
+    fn combat_style_and_skill_tier_modulate_hit_grapple_defense_damage_and_stagger() {
+        let (player, thug) = duel_pair(EnemyProfile::default(), 0.8);
+        let (_, boxer) = duel_pair(
+            EnemyProfile::new(CombatStyle::Boxer, SkillTier::Novice, EnemyWeapon::Unarmed),
+            0.8,
+        );
+        let (_, kickboxer) = duel_pair(
+            EnemyProfile::new(
+                CombatStyle::Kickboxer,
+                SkillTier::Novice,
+                EnemyWeapon::Unarmed,
+            ),
+            0.8,
+        );
+        let (_, grappler) = duel_pair(
+            EnemyProfile::new(
+                CombatStyle::Grappler,
+                SkillTier::Novice,
+                EnemyWeapon::Unarmed,
+            ),
+            0.8,
+        );
+        let (_, mixed) = duel_pair(
+            EnemyProfile::new(CombatStyle::Mixed, SkillTier::Novice, EnemyWeapon::Unarmed),
+            0.8,
+        );
+
+        // Boxer resists head strikes (High / PalmHeel) but is exposed to low kicks & grapples.
+        let high_vs_thug = strike_zone_success_chance_pct(&player, &thug, 1, StrikeZone::High);
+        let high_vs_boxer = strike_zone_success_chance_pct(&player, &boxer, 1, StrikeZone::High);
+        let low_vs_boxer = strike_zone_success_chance_pct(&player, &boxer, 1, StrikeZone::Low);
+        let palm_vs_boxer =
+            krav_strike_success_chance_pct(&player, &boxer, 1, StrikeTechnique::PalmHeel);
+        let groin_vs_boxer =
+            krav_strike_success_chance_pct(&player, &boxer, 1, StrikeTechnique::GroinKick);
+        assert!(high_vs_boxer < high_vs_thug);
+        assert!(low_vs_boxer > high_vs_boxer);
+        assert!(groin_vs_boxer > palm_vs_boxer);
+
+        // Kickboxer checks low/push kicks better than Boxer and Thug.
+        let groin_vs_kb =
+            krav_strike_success_chance_pct(&player, &kickboxer, 1, StrikeTechnique::GroinKick);
+        let push_vs_kb =
+            krav_strike_success_chance_pct(&player, &kickboxer, 1, StrikeTechnique::PushKick);
+        let push_vs_boxer =
+            krav_strike_success_chance_pct(&player, &boxer, 1, StrikeTechnique::PushKick);
+        assert!(groin_vs_kb < groin_vs_boxer);
+        assert!(push_vs_kb < push_vs_boxer);
+
+        // Grappler strongly resists grapple while being more open to stand-up strikes.
+        let grapple_vs_thug = grapple_success_chance_pct(&player, &thug, 1);
+        let grapple_vs_boxer = grapple_success_chance_pct(&player, &boxer, 1);
+        let grapple_vs_grappler = grapple_success_chance_pct(&player, &grappler, 1);
+        assert!(grapple_vs_grappler < grapple_vs_thug);
+        assert!(grapple_vs_grappler < grapple_vs_boxer);
+
+        // Mixed reduces both striking and grappling openings relative to Thug.
+        assert!(
+            strike_zone_success_chance_pct(&player, &mixed, 1, StrikeZone::Mid)
+                < strike_zone_success_chance_pct(&player, &thug, 1, StrikeZone::Mid)
+        );
+        assert!(grapple_success_chance_pct(&player, &mixed, 1) < grapple_vs_thug);
+
+        // SkillTier monotonically lowers player strike, grapple, and defense probabilities.
+        let skill_enemies: Vec<Enemy> = SkillTier::ALL
+            .iter()
+            .map(|&skill| {
+                duel_pair(
+                    EnemyProfile::new(CombatStyle::Thug, skill, EnemyWeapon::Unarmed),
+                    0.8,
+                )
+                .1
+            })
+            .collect();
+        for pair in skill_enemies.windows(2) {
+            assert!(
+                strike_zone_success_chance_pct(&player, &pair[1], 1, StrikeZone::Mid)
+                    < strike_zone_success_chance_pct(&player, &pair[0], 1, StrikeZone::Mid)
+            );
+            assert!(
+                grapple_success_chance_pct(&player, &pair[1], 1)
+                    < grapple_success_chance_pct(&player, &pair[0], 1)
+            );
+            assert!(
+                defense_success_chance_pct(&player, &pair[1], 1)
+                    < defense_success_chance_pct(&player, &pair[0], 1)
+            );
+        }
+
+        // Damage & stagger weighting: Boxer rolls High better than Veteran/Untrained scaling;
+        // Grappler mitigates grapple damage/stagger; Kickboxer reduces GroinKick guard penetration.
+        let mut boxer_rec = boxer.clone();
+        boxer_rec.state = EnemyState::Recover { remaining_ticks: 5 };
+        let mut thug_rec = thug.clone();
+        thug_rec.state = EnemyState::Recover { remaining_ticks: 5 };
+
+        let res_high_boxer = resolve_player_strike(&player, &mut boxer_rec, StrikeZone::High, false);
+        let res_high_thug = resolve_player_strike(&player, &mut thug_rec, StrikeZone::High, false);
+        match (res_high_boxer, res_high_thug) {
+            (
+                StrikeResolution::Hit {
+                    damage: d_b,
+                    stagger_ticks: s_b,
+                },
+                StrikeResolution::Hit {
+                    damage: d_t,
+                    stagger_ticks: s_t,
+                },
+            ) => {
+                assert!(d_b < d_t, "Boxer must mitigate head strike damage");
+                assert!(s_b < s_t, "Boxer must mitigate head strike stagger");
+            }
+            other => panic!("expected Hit resolutions, got {other:?}"),
+        }
+
+        let mut grappler_g = grappler.clone();
+        let mut boxer_g = boxer.clone();
+        match (
+            resolve_player_grapple(&player, &mut grappler_g),
+            resolve_player_grapple(&player, &mut boxer_g),
+        ) {
+            (
+                GrappleResolution::Clinched {
+                    damage: d_g,
+                    stagger_ticks: s_g,
+                },
+                GrappleResolution::Clinched {
+                    damage: d_b,
+                    stagger_ticks: s_b,
+                },
+            ) => {
+                assert!(d_g < d_b && s_g < s_b);
+            }
+            other => panic!("expected Clinched resolutions, got {other:?}"),
+        }
+
+        let mut kb_guard = kickboxer.clone();
+        kb_guard.state = EnemyState::Guard { remaining_ticks: 5 };
+        let mut boxer_guard = boxer.clone();
+        boxer_guard.state = EnemyState::Guard { remaining_ticks: 5 };
+        match (
+            resolve_player_krav_strike(&player, &mut kb_guard, StrikeTechnique::GroinKick, false),
+            resolve_player_krav_strike(&player, &mut boxer_guard, StrikeTechnique::GroinKick, false),
+        ) {
+            (
+                StrikeResolution::Guarded {
+                    penetrated_stagger: pen_kb,
+                },
+                StrikeResolution::Guarded {
+                    penetrated_stagger: pen_bx,
+                },
+            ) => {
+                assert!(pen_kb > 0 && pen_bx > pen_kb);
+            }
+            other => panic!("expected Guarded resolutions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn weapon_specs_defense_and_disarm_rules_match_armament_tiers() {
+        let unarmed = EnemyWeapon::Unarmed.spec();
+        let blunt = EnemyWeapon::Blunt.spec();
+        let bladed = EnemyWeapon::Bladed.spec();
+        let firearm = EnemyWeapon::Firearm.spec();
+
+        assert!(firearm.attack_range_m > blunt.attack_range_m);
+        assert!(blunt.attack_range_m > bladed.attack_range_m);
+        assert!(bladed.attack_range_m > unarmed.attack_range_m);
+        assert!(firearm.strike_damage > bladed.strike_damage);
+        assert!(bladed.strike_damage > blunt.strike_damage);
+        assert!(blunt.strike_damage > unarmed.strike_damage);
+        assert!(unarmed.guardable && unarmed.guard_chip_damage == 0);
+        assert!(blunt.guardable && blunt.guard_chip_damage > 0);
+        assert!(bladed.guardable && bladed.guard_chip_damage > blunt.guard_chip_damage);
+        assert!(!firearm.guardable);
+
+        let (player, gunman) = duel_pair(
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+            1.2,
+        );
+        let (_, unarmed_enemy) = duel_pair(EnemyProfile::default(), 1.2);
+        assert!(can_guard_attack(&player, &unarmed_enemy));
+        assert!(!can_guard_attack(&player, &gunman));
+        assert!(can_attempt_disarm(&player, &gunman));
+        assert!(!can_attempt_disarm(&player, &unarmed_enemy));
+
+        // Defense against armed enemies is harder than unarmed.
+        assert!(
+            defense_success_chance_pct(&player, &gunman, 1)
+                < defense_success_chance_pct(&player, &unarmed_enemy, 1)
+        );
+
+        // Disarming a telegraphing or feinted enemy yields a higher success probability.
+        let base_disarm = disarm_success_chance_pct(&player, &gunman, 1, false);
+        let feint_disarm = disarm_success_chance_pct(&player, &gunman, 1, true);
+        let mut tele_gunman = gunman.clone();
+        tele_gunman.state = EnemyState::Telegraph { remaining_ticks: 4 };
+        let tele_disarm = disarm_success_chance_pct(&player, &tele_gunman, 1, false);
+        assert!(feint_disarm > base_disarm);
+        assert!(tele_disarm > base_disarm);
+
+        // Successful disarm switches enemy weapon to Unarmed and applies opening stagger.
+        let res = resolve_player_disarm(&player, &mut tele_gunman);
+        assert!(matches!(
+            res,
+            DisarmResolution::Disarmed {
+                weapon: EnemyWeapon::Firearm,
+                stagger_ticks
+            } if stagger_ticks >= 10
+        ));
+        assert_eq!(tele_gunman.profile.weapon, EnemyWeapon::Unarmed);
+        assert_eq!(
+            resolve_player_disarm(&player, &mut tele_gunman),
+            DisarmResolution::TargetUnarmed
+        );
+    }
 }

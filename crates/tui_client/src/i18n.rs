@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::Path;
 
-use game_core::combat::{GameOutcome, GrappleResolution, StrikeResolution};
+use game_core::combat::{DisarmResolution, GameOutcome, GrappleResolution, StrikeResolution};
 use game_core::log::{
     AnomalyKind, CombatEvent, CombatLogEntry, EnemyAttackKind, EnemyAttackOutcome,
 };
 use game_core::state::{
-    DefenseState, Direction, EnemyRole, EnemyState, EngagingState, OffenseState, PlayerState,
-    StrikeTechnique, StrikeZone,
+    CombatStyle, DefenseState, Direction, EnemyRole, EnemyState, EnemyWeapon, EngagingState,
+    OffenseState, PlayerState, SkillTier, StrikeTechnique, StrikeZone,
 };
 use game_core::timeline::{DecisionPoint, PlayerCommand};
 use serde::Deserialize;
@@ -291,6 +291,10 @@ impl I18n {
             PlayerCommand::Grapple { target_id } => {
                 s.cmd_grapple.replace("{id}", &target_id.to_string())
             }
+            PlayerCommand::Disarm { target_id } => match self.locale {
+                Locale::Ko => format!("무장 해제 (Disarm) -> 적 #{target_id}"),
+                Locale::En => format!("Disarm Weapon -> Enemy #{target_id}"),
+            },
             PlayerCommand::GuardCounter => s.cmd_guard_counter.clone(),
             PlayerCommand::ParrySlip { dir } => {
                 s.cmd_parry_slip.replace("{dir}", self.fmt_direction(*dir))
@@ -387,6 +391,13 @@ impl I18n {
             })) => s
                 .player_grapple
                 .replace("{ticks}", &remaining_ticks.to_string()),
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Disarm {
+                remaining_ticks,
+                ..
+            })) => match self.locale {
+                Locale::Ko => format!("무장 해제 ({remaining_ticks}틱)"),
+                Locale::En => format!("DISARM ({remaining_ticks}t)"),
+            },
             PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
                 remaining_ticks,
                 ..
@@ -429,6 +440,10 @@ impl I18n {
             "STRIKE_ELBOW" => &s.state_code_elbow,
             "FEINT" => &s.state_code_feint,
             "GRAPPLE" => &s.state_code_grapple,
+            "DISARM" => match self.locale {
+                Locale::Ko => "무장 해제",
+                Locale::En => "DISARM",
+            },
             "GUARD_COUNTER" => &s.state_code_guard_counter,
             "PARRY_SLIP" => &s.state_code_parry_slip,
             "INTERCEPT_REACT" => &s.state_code_intercept_react,
@@ -508,6 +523,20 @@ impl I18n {
                 .replace("{tick}", &tick_str)
                 .replace("{hp}", &player_hp.to_string())
                 .replace("{enemies}", &enemy_count.to_string()),
+            CombatEvent::EnemyProfileAssigned { enemy_id, profile } => match self.locale {
+                Locale::Ko => format!(
+                    "[T{tick_str}] 적 #{enemy_id} 속성: {} / {} / {}",
+                    self.fmt_combat_style(profile.style),
+                    self.fmt_skill_tier(profile.skill),
+                    self.fmt_enemy_weapon(profile.weapon),
+                ),
+                Locale::En => format!(
+                    "[T{tick_str}] Enemy #{enemy_id} profile: {} / {} / {}",
+                    self.fmt_combat_style(profile.style),
+                    self.fmt_skill_tier(profile.skill),
+                    self.fmt_enemy_weapon(profile.weapon),
+                ),
+            },
             CombatEvent::CommandApplied {
                 command,
                 prev_player_state,
@@ -569,6 +598,23 @@ impl I18n {
                 .replace("{tick}", &tick_str)
                 .replace("{id}", &target_id.to_string())
                 .replace("{res}", &self.fmt_grapple_resolution(*resolution)),
+            CombatEvent::PlayerDisarmResolved {
+                target_id,
+                weapon_before,
+                resolution,
+                ..
+            } => match self.locale {
+                Locale::Ko => format!(
+                    "[T{tick_str}] 무장 해제 -> 적 #{target_id} [{}]: {}",
+                    self.fmt_enemy_weapon(*weapon_before),
+                    self.fmt_disarm_resolution(*resolution),
+                ),
+                Locale::En => format!(
+                    "[T{tick_str}] Disarm -> Enemy #{target_id} [{}]: {}",
+                    self.fmt_enemy_weapon(*weapon_before),
+                    self.fmt_disarm_resolution(*resolution),
+                ),
+            },
             CombatEvent::EnemyAttackResolved {
                 enemy_id,
                 kind,
@@ -657,6 +703,75 @@ impl I18n {
         }
     }
 
+    pub fn fmt_combat_style(&self, style: CombatStyle) -> &'static str {
+        match (self.locale, style) {
+            (Locale::Ko, CombatStyle::Thug) => "불량배",
+            (Locale::Ko, CombatStyle::Boxer) => "복서",
+            (Locale::Ko, CombatStyle::Kickboxer) => "킥복서",
+            (Locale::Ko, CombatStyle::Grappler) => "그래플러",
+            (Locale::Ko, CombatStyle::Mixed) => "MMA",
+            (Locale::En, CombatStyle::Thug) => "Thug",
+            (Locale::En, CombatStyle::Boxer) => "Boxer",
+            (Locale::En, CombatStyle::Kickboxer) => "Kickboxer",
+            (Locale::En, CombatStyle::Grappler) => "Grappler",
+            (Locale::En, CombatStyle::Mixed) => "Mixed",
+        }
+    }
+
+    pub fn fmt_skill_tier(&self, skill: SkillTier) -> &'static str {
+        match (self.locale, skill) {
+            (Locale::Ko, SkillTier::Untrained) => "비수련",
+            (Locale::Ko, SkillTier::Novice) => "초급",
+            (Locale::Ko, SkillTier::Trained) => "숙련",
+            (Locale::Ko, SkillTier::Veteran) => "베테랑",
+            (Locale::En, SkillTier::Untrained) => "Untrained",
+            (Locale::En, SkillTier::Novice) => "Novice",
+            (Locale::En, SkillTier::Trained) => "Trained",
+            (Locale::En, SkillTier::Veteran) => "Veteran",
+        }
+    }
+
+    pub fn fmt_enemy_weapon(&self, weapon: EnemyWeapon) -> &'static str {
+        match (self.locale, weapon) {
+            (Locale::Ko, EnemyWeapon::Unarmed) => "맨손",
+            (Locale::Ko, EnemyWeapon::Blunt) => "둔기",
+            (Locale::Ko, EnemyWeapon::Bladed) => "흉기",
+            (Locale::Ko, EnemyWeapon::Firearm) => "총기",
+            (Locale::En, EnemyWeapon::Unarmed) => "Unarmed",
+            (Locale::En, EnemyWeapon::Blunt) => "Blunt",
+            (Locale::En, EnemyWeapon::Bladed) => "Bladed",
+            (Locale::En, EnemyWeapon::Firearm) => "Firearm",
+        }
+    }
+
+    fn fmt_disarm_resolution(&self, res: DisarmResolution) -> String {
+        let s = self.s();
+        match res {
+            DisarmResolution::Disarmed {
+                weapon,
+                stagger_ticks,
+            } => match self.locale {
+                Locale::Ko => format!(
+                    "{} 해제 성공 (경직 {stagger_ticks}틱)",
+                    self.fmt_enemy_weapon(weapon)
+                ),
+                Locale::En => format!(
+                    "Disarmed {} (stagger {stagger_ticks}t)",
+                    self.fmt_enemy_weapon(weapon)
+                ),
+            },
+            DisarmResolution::Resisted { chip_damage } => match self.locale {
+                Locale::Ko => format!("저항됨 (피해 -{chip_damage} HP)"),
+                Locale::En => format!("Resisted (-{chip_damage} HP)"),
+            },
+            DisarmResolution::TargetUnarmed => match self.locale {
+                Locale::Ko => "비무장 대상".to_string(),
+                Locale::En => "Target unarmed".to_string(),
+            },
+            DisarmResolution::OutOfRange => s.res_out_of_range.clone(),
+        }
+    }
+
     fn fmt_enemy_attack_kind(&self, kind: EnemyAttackKind) -> &str {
         let s = self.s();
         match kind {
@@ -677,6 +792,10 @@ impl I18n {
                 blind_spot: false,
             } => s.enemy_res_hit.replace("{dmg}", &damage.to_string()),
             EnemyAttackOutcome::GuardedByPlayer => s.enemy_res_guarded.clone(),
+            EnemyAttackOutcome::GuardPenetrated { chip_damage } => match self.locale {
+                Locale::Ko => format!("가드 관통 피해 (-{chip_damage} HP)"),
+                Locale::En => format!("Guard penetrated (-{chip_damage} HP)"),
+            },
             EnemyAttackOutcome::SlippedByPlayer {
                 enemy_stagger_ticks,
             } => s
@@ -846,6 +965,14 @@ mod tests {
                 player_hp: 100,
                 enemy_count: 3,
             },
+            CombatEvent::EnemyProfileAssigned {
+                enemy_id: 1,
+                profile: game_core::state::EnemyProfile::new(
+                    CombatStyle::Boxer,
+                    SkillTier::Trained,
+                    EnemyWeapon::Firearm,
+                ),
+            },
             CombatEvent::CommandApplied {
                 command: PlayerCommand::Approach { target_id: 1 },
                 prev_player_state: "OBSERVE".to_string(),
@@ -895,6 +1022,29 @@ mod tests {
                 },
                 enemy_hp_before: Some(80),
                 enemy_hp_after: Some(65),
+            },
+            CombatEvent::PlayerDisarmResolved {
+                target_id: 1,
+                enemy_profile: game_core::state::EnemyProfile::new(
+                    CombatStyle::Thug,
+                    SkillTier::Novice,
+                    EnemyWeapon::Unarmed,
+                ),
+                weapon_before: EnemyWeapon::Firearm,
+                weapon_after: EnemyWeapon::Unarmed,
+                distance_m: Some(1.2),
+                resolution: DisarmResolution::Disarmed {
+                    weapon: EnemyWeapon::Firearm,
+                    stagger_ticks: 18,
+                },
+            },
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 2,
+                kind: EnemyAttackKind::Strike,
+                distance_m: 1.5,
+                outcome: EnemyAttackOutcome::GuardPenetrated { chip_damage: 14 },
+                player_hp_before: 100,
+                player_hp_after: 86,
             },
             CombatEvent::EnemyAttackResolved {
                 enemy_id: 2,
