@@ -9,8 +9,8 @@ use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSect
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
 use game_core::state::{
-    Direction, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone,
-    Vec2 as SimVec2,
+    CombatStyle, Direction, EnemyProfile, EnemyRole, EnemyState, EnemyWeapon, EntityId, Player,
+    PlayerState, SkillTier, StrikeTechnique, StrikeZone, Vec2 as SimVec2,
 };
 use game_core::timeline::{DecisionPoint, PlayerCommand, TICKS_PER_SECOND};
 use game_core::SimulationWorld;
@@ -767,6 +767,27 @@ impl ClientState {
 
     /// Normalized `[0.0, 1.0]` action progress for a live enemy state during RTS playback.
     pub fn live_enemy_action_phase(&self, state: &EnemyState) -> Option<f32> {
+        self.live_enemy_action_phase_with_profile(state, EnemyProfile::default(), false)
+    }
+
+    /// Profile- and range-aware normalized `[0.0, 1.0]` action progress for a live [`game_core::state::Enemy`],
+    /// using [`EnemyProfile::telegraph_ticks`], [`EnemyProfile::guard_duration_ticks`], and
+    /// [`EnemyProfile::recover_ticks`] so longer/shorter profiled durations animate without stalling.
+    pub fn live_enemy_action_phase_for_enemy(
+        &self,
+        enemy: &game_core::state::Enemy,
+    ) -> Option<f32> {
+        let close_range = self.world.player.pos.distance(enemy.pos)
+            <= game_core::combat::CLOSE_COMBAT_RANGE_M;
+        self.live_enemy_action_phase_with_profile(&enemy.state, enemy.profile, close_range)
+    }
+
+    fn live_enemy_action_phase_with_profile(
+        &self,
+        state: &EnemyState,
+        profile: EnemyProfile,
+        close_range: bool,
+    ) -> Option<f32> {
         let sub = if self.rts_paused {
             0.0
         } else {
@@ -774,13 +795,20 @@ impl ClientState {
         };
         let (rem, total) = match state {
             EnemyState::Advance { remaining_ticks } => (*remaining_ticks, 4),
-            EnemyState::Guard { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(8)),
-            EnemyState::Telegraph { remaining_ticks } => (*remaining_ticks, 5),
+            EnemyState::Guard { remaining_ticks } => (
+                *remaining_ticks,
+                profile.guard_duration_ticks().max(*remaining_ticks),
+            ),
+            EnemyState::Telegraph { remaining_ticks } => (
+                *remaining_ticks,
+                profile.telegraph_ticks(close_range).max(*remaining_ticks),
+            ),
             EnemyState::Strike { remaining_ticks } => (*remaining_ticks, (*remaining_ticks).max(3)),
             EnemyState::Grapple { remaining_ticks } => (*remaining_ticks, 4),
-            EnemyState::Recover { remaining_ticks } => {
-                (*remaining_ticks, (*remaining_ticks).max(6))
-            }
+            EnemyState::Recover { remaining_ticks } => (
+                *remaining_ticks,
+                profile.recover_ticks().max(*remaining_ticks),
+            ),
             EnemyState::Stagger {
                 remaining_ticks, ..
             } => (*remaining_ticks, (*remaining_ticks).max(24)),
@@ -846,6 +874,7 @@ pub struct VisibleEnemySummary {
     pub id: EntityId,
     pub name: String,
     pub role: EnemyRole,
+    pub profile: EnemyProfile,
     pub distance_m: f32,
     pub bearing_deg: f32,
     pub hp: i32,
@@ -885,6 +914,7 @@ impl HudSnapshot {
                         id: enemy.id,
                         name: enemy.name.clone(),
                         role: enemy.role,
+                        profile: enemy.profile,
                         distance_m: world.player.pos.distance(enemy.pos),
                         bearing_deg: relative_bearing_deg(
                             world.player.pos,
@@ -945,6 +975,83 @@ impl HudSnapshot {
             visible_enemies: visible,
             recent_logs,
         }
+    }
+}
+
+pub fn format_combat_style(style: CombatStyle, locale: UiLocale) -> &'static str {
+    match (locale, style) {
+        (UiLocale::Ko, CombatStyle::Thug) => "불량배",
+        (UiLocale::Ko, CombatStyle::Boxer) => "복서",
+        (UiLocale::Ko, CombatStyle::Kickboxer) => "킥복서",
+        (UiLocale::Ko, CombatStyle::Grappler) => "그래플러",
+        (UiLocale::Ko, CombatStyle::Mixed) => "종합격투",
+        (UiLocale::En, CombatStyle::Thug) => "Thug",
+        (UiLocale::En, CombatStyle::Boxer) => "Boxer",
+        (UiLocale::En, CombatStyle::Kickboxer) => "Kickboxer",
+        (UiLocale::En, CombatStyle::Grappler) => "Grappler",
+        (UiLocale::En, CombatStyle::Mixed) => "Mixed",
+    }
+}
+
+pub fn format_skill_tier(skill: SkillTier, locale: UiLocale) -> &'static str {
+    match (locale, skill) {
+        (UiLocale::Ko, SkillTier::Untrained) => "미숙련",
+        (UiLocale::Ko, SkillTier::Novice) => "초급",
+        (UiLocale::Ko, SkillTier::Trained) => "숙련",
+        (UiLocale::Ko, SkillTier::Veteran) => "베테랑",
+        (UiLocale::En, SkillTier::Untrained) => "Untrained",
+        (UiLocale::En, SkillTier::Novice) => "Novice",
+        (UiLocale::En, SkillTier::Trained) => "Trained",
+        (UiLocale::En, SkillTier::Veteran) => "Veteran",
+    }
+}
+
+pub fn format_enemy_weapon(weapon: EnemyWeapon, locale: UiLocale) -> &'static str {
+    match (locale, weapon) {
+        (UiLocale::Ko, EnemyWeapon::Unarmed) => "맨손",
+        (UiLocale::Ko, EnemyWeapon::Blunt) => "둔기",
+        (UiLocale::Ko, EnemyWeapon::Bladed) => "나이프",
+        (UiLocale::Ko, EnemyWeapon::Firearm) => "권총",
+        (UiLocale::En, EnemyWeapon::Unarmed) => "Unarmed",
+        (UiLocale::En, EnemyWeapon::Blunt) => "Blunt",
+        (UiLocale::En, EnemyWeapon::Bladed) => "Knife",
+        (UiLocale::En, EnemyWeapon::Firearm) => "Gun",
+    }
+}
+
+/// Formats an enemy's full combat profile (`style · skill · weapon`) in Korean or English.
+pub fn format_enemy_profile(profile: EnemyProfile, locale: UiLocale) -> String {
+    format!(
+        "{}·{}·{}",
+        format_combat_style(profile.style, locale),
+        format_skill_tier(profile.skill, locale),
+        format_enemy_weapon(profile.weapon, locale),
+    )
+}
+
+/// Formats an enemy's 3D overhead tag. Preserves concise `#N` / `★ #N` labels for the
+/// baseline (`Thug` / `Novice` / `Unarmed`) profile while showing style, skill, and weapon
+/// status for profiled or armed enemies.
+pub fn format_enemy_overhead_tag(
+    enemy_id: EntityId,
+    profile: EnemyProfile,
+    is_target: bool,
+    locale: UiLocale,
+) -> String {
+    let prefix = if is_target {
+        format!("★ #{enemy_id}")
+    } else {
+        format!("#{enemy_id}")
+    };
+    if profile.is_default_baseline() {
+        prefix
+    } else {
+        format!(
+            "{prefix} {}·{} [{}]",
+            format_combat_style(profile.style, locale),
+            format_skill_tier(profile.skill, locale),
+            format_enemy_weapon(profile.weapon, locale),
+        )
     }
 }
 

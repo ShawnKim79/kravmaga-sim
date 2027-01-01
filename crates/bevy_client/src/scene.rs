@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use game_core::combat::{CLOSE_COMBAT_RANGE_M, ESCAPE_DISTANCE_M, GRAPPLE_RANGE_M, MELEE_RANGE_M};
 use game_core::fov::FOV_HALF_ANGLE_DEG;
-use game_core::state::{Enemy, EntityId, ImpactPhysics, Vec2 as SimVec2};
+use game_core::state::{Enemy, EnemyProfile, EnemyWeapon, EntityId, ImpactPhysics, Vec2 as SimVec2};
 
 use crate::coords::{
     facing_quat_from_sim, first_person_camera_transform, forward_dir_from_look_deg,
@@ -21,15 +21,17 @@ use crate::coords::{
 };
 use crate::model::{
     apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
-    collapse_pose_for_progress, enemy_hand_shape_for_state_label, enemy_pose_for_action_phase,
-    getup_pose_for_progress, player_hand_shape_for_state_label, player_pose_for_state_label,
-    player_state_color_from_label, pose_and_style_for_enemy_state,
-    pose_and_style_for_state_label, pose_for_action_phase, spawn_enemy_humanoid,
-    spawn_player_humanoid, EnemyAnkleJoint, EnemyArmJoint, EnemyElbowJoint, EnemyHandVisual,
-    EnemyHeadJoint, EnemyHipJoint, EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight,
-    EnemyTorsoJoint, EnemyVisualRoot, EnemyVisualSpec, HumanoidMeshAssets, PlayerAnkleJoint,
-    PlayerArmJoint, PlayerElbowJoint, PlayerHandVisual, PlayerHeadJoint, PlayerHipJoint,
-    PlayerKneeJoint, PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
+    collapse_pose_for_progress, enemy_hand_shape_for_profile_state_label,
+    enemy_pose_for_profile_action_phase, getup_pose_for_progress,
+    player_hand_shape_for_state_label, player_pose_for_state_label,
+    player_state_color_from_label, pose_and_style_for_enemy_profile_state,
+    pose_and_style_for_profile_state_label, pose_and_style_for_state_label,
+    pose_for_action_phase, spawn_enemy_humanoid, spawn_player_humanoid, EnemyAnkleJoint,
+    EnemyArmJoint, EnemyElbowJoint, EnemyHandVisual, EnemyHeadJoint, EnemyHipJoint,
+    EnemyKneeJoint, EnemyPosePivot, EnemyTargetHighlight, EnemyTorsoJoint, EnemyVisualRoot,
+    EnemyVisualSpec, EnemyWeaponVisual, HumanoidMeshAssets, PlayerAnkleJoint, PlayerArmJoint,
+    PlayerElbowJoint, PlayerHandVisual, PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint,
+    PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
 };
 use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
 
@@ -267,6 +269,7 @@ pub fn sync_camera_projection_fov(
 struct ActiveEnemyTarget {
     id: EntityId,
     pos: SimVec2,
+    profile: EnemyProfile,
     spec: EnemyVisualSpec,
     action_phase: Option<f32>,
     last_impact: Option<ImpactPhysics>,
@@ -341,6 +344,7 @@ fn compute_player_body_facing_deg(
             "APPROACH"
                 | "FEINT"
                 | "GRAPPLE"
+                | "DISARM"
                 | "GUARD_COUNTER"
                 | "PARRY_SLIP"
                 | "PARRY_SLIP_LEFT"
@@ -446,6 +450,7 @@ pub fn sync_3d_world_visuals(
             Without<PlayerVisualRoot>,
             Without<PlayerHandVisual>,
             Without<EnemyHandVisual>,
+            Without<EnemyWeaponVisual>,
         ),
     >,
     mut player_hands: Query<
@@ -454,6 +459,7 @@ pub fn sync_3d_world_visuals(
             Without<PlayerVisualRoot>,
             Without<EnemyTargetHighlight>,
             Without<EnemyHandVisual>,
+            Without<EnemyWeaponVisual>,
         ),
     >,
     mut enemy_hands: Query<
@@ -462,6 +468,16 @@ pub fn sync_3d_world_visuals(
             Without<PlayerVisualRoot>,
             Without<EnemyTargetHighlight>,
             Without<PlayerHandVisual>,
+            Without<EnemyWeaponVisual>,
+        ),
+    >,
+    mut enemy_weapons: Query<
+        (&EnemyWeaponVisual, &mut Visibility),
+        (
+            Without<PlayerVisualRoot>,
+            Without<EnemyTargetHighlight>,
+            Without<PlayerHandVisual>,
+            Without<EnemyHandVisual>,
         ),
     >,
 ) {
@@ -539,7 +555,7 @@ pub fn sync_3d_world_visuals(
                     let spec = if snap_e.hp <= 0 {
                         pose_and_style_for_state_label("NEUTRALIZED")
                     } else {
-                        pose_and_style_for_state_label(&snap_e.state_label)
+                        pose_and_style_for_profile_state_label(&snap_e.state_label, snap_e.profile)
                     };
                     let interp_e_pos = next_frame
                         .and_then(|nf| nf.enemies.iter().find(|ne| ne.id == snap_e.id))
@@ -561,10 +577,15 @@ pub fn sync_3d_world_visuals(
                         .enemies
                         .iter()
                         .find(|w_e| w_e.id == snap_e.id)
-                        .cloned();
+                        .cloned()
+                        .map(|mut w_e| {
+                            w_e.profile = snap_e.profile;
+                            w_e
+                        });
                     ActiveEnemyTarget {
                         id: snap_e.id,
                         pos: interp_e_pos,
+                        profile: snap_e.profile,
                         spec,
                         action_phase: e_phase,
                         last_impact: snap_e.last_impact,
@@ -635,11 +656,12 @@ pub fn sync_3d_world_visuals(
                 ActiveEnemyTarget {
                     id: e.id,
                     pos: interp_e_pos,
-                    spec: pose_and_style_for_enemy_state(&e.state),
+                    profile: e.profile,
+                    spec: pose_and_style_for_enemy_profile_state(&e.state, e.profile),
                     action_phase: if snap {
                         None
                     } else {
-                        client.live_enemy_action_phase(&e.state)
+                        client.live_enemy_action_phase_for_enemy(e)
                     },
                     last_impact: e.last_impact,
                     is_selected_target: client.world.player.target_id == Some(e.id) && e.is_active(),
@@ -687,6 +709,7 @@ pub fn sync_3d_world_visuals(
         1.0
     } else if player_pose_code.starts_with("STRIKE")
         || player_pose_code == "GRAPPLE"
+        || player_pose_code == "DISARM"
         || player_pose_code == "FEINT"
     {
         exp_smoothing_alpha(26.0, dt)
@@ -812,6 +835,7 @@ pub fn sync_3d_world_visuals(
     let mut interpolated_poses = std::collections::HashMap::new();
     for (_, mut root, mut tf) in &mut enemy_roots {
         if let Some(target) = enemy_targets.iter().find(|t| t.id == root.enemy_id) {
+            root.profile = target.profile;
             let desired_pos = sim_to_world_3d(target.pos, 0.0);
             let is_downed = matches!(target.spec.state_code, "NEUTRALIZED" | "KNOCKDOWN");
 
@@ -866,7 +890,11 @@ pub fn sync_3d_world_visuals(
                     root.current_pose = if target.spec.state_code == "KNOCKDOWN" {
                         if let Some(phase_t) = target.action_phase {
                             if phase_t >= 0.76 {
-                                let recover_pose = pose_and_style_for_state_label("RECOVER").pose;
+                                let recover_pose = pose_and_style_for_profile_state_label(
+                                    "RECOVER",
+                                    target.profile,
+                                )
+                                .pose;
                                 let u = ((phase_t - 0.76) / 0.24).clamp(0.0, 1.0);
                                 getup_pose_for_progress(collapsed, recover_pose, u)
                             } else {
@@ -883,9 +911,10 @@ pub fn sync_3d_world_visuals(
                     root.was_downed = false;
                     root.downed_progress = 0.0;
                     let mut phased_target = match target.action_phase {
-                        Some(phase_t) => enemy_pose_for_action_phase(
+                        Some(phase_t) => enemy_pose_for_profile_action_phase(
                             target.spec.state_code,
                             target.spec.pose,
+                            target.profile,
                             phase_t,
                         ),
                         None => target.spec.pose,
@@ -1083,9 +1112,30 @@ pub fn sync_3d_world_visuals(
         let desired_enemy_hand = enemy_targets
             .iter()
             .find(|t| t.id == hand.enemy_id)
-            .map(|t| enemy_hand_shape_for_state_label(t.spec.state_code))
+            .map(|t| {
+                enemy_hand_shape_for_profile_state_label(
+                    t.spec.state_code,
+                    t.profile,
+                    hand.is_left,
+                )
+            })
             .unwrap_or(crate::model::HandShape::Fist);
         vis.set_if_neq(if hand.shape == desired_enemy_hand {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+
+    // 7. Synchronize right-hand 3D weapon visibility with live/replay EnemyProfile.weapon
+    //    (disarming to EnemyWeapon::Unarmed hides all weapon assemblies immediately).
+    for (weapon_vis, mut vis) in &mut enemy_weapons {
+        let active_weapon = enemy_targets
+            .iter()
+            .find(|t| t.id == weapon_vis.enemy_id)
+            .map(|t| t.profile.weapon)
+            .unwrap_or(EnemyWeapon::Unarmed);
+        vis.set_if_neq(if active_weapon == weapon_vis.weapon {
             Visibility::Inherited
         } else {
             Visibility::Hidden

@@ -1443,6 +1443,7 @@ fn player_poses_pass_biomechanics_and_articulate_in_headless_app() {
         "STRIKE_ELBOW",
         "FEINT",
         "GRAPPLE",
+        "DISARM",
         "GUARD_COUNTER",
         "PARRY_SLIP",
         "RECOVERY",
@@ -1511,6 +1512,14 @@ fn player_poses_pass_biomechanics_and_articulate_in_headless_app() {
             PlayerState::Engaging(EngagingState::Defense(DefenseState::GuardCounter {
                 remaining_ticks: 4,
                 counter_ready: false,
+            })),
+        ),
+        (
+            "DISARM",
+            PlayerState::Engaging(EngagingState::Offense(OffenseState::Disarm {
+                target_id: 1,
+                remaining_ticks: 3,
+                after_feint: false,
             })),
         ),
         (
@@ -3049,5 +3058,773 @@ fn fixed_biomechanics_grounding_uppercut_elbow_clutch_and_getup_pass_physics_aud
         validate_pose_biomechanics("STRIKE_HAMMER_FIST", &p, false)
             .unwrap_or_else(|e| panic!("HammerFist ROM failed @{phase_t:.2}: {e}"));
         let _ = eval_rig(&mut app, &format!("AUDIT_HAMMER@{phase_t:.2}"), p, true);
+    }
+}
+
+#[test]
+fn combat_style_skill_and_weapon_poses_and_lerps_pass_rom_and_headless_fk() {
+    use crate::model::{
+        enemy_hand_shape_for_profile_state_label, enemy_pose_for_profile_action_phase,
+        pose_and_style_for_enemy_profile_state, pose_and_style_for_profile_state_label, HandShape,
+    };
+    use game_core::state::{CombatStyle, EnemyProfile, EnemyWeapon, SkillTier};
+
+    let standing_states = [
+        ("STALK", EnemyState::Stalk),
+        ("ADVANCE", EnemyState::Advance { remaining_ticks: 3 }),
+        ("GUARD", EnemyState::Guard { remaining_ticks: 5 }),
+        ("TELEGRAPH", EnemyState::Telegraph { remaining_ticks: 4 }),
+        ("STRIKE", EnemyState::Strike { remaining_ticks: 2 }),
+        ("GRAPPLE", EnemyState::Grapple { remaining_ticks: 3 }),
+        ("RECOVER", EnemyState::Recover { remaining_ticks: 5 }),
+    ];
+    let transitions = [
+        ("STALK", "GUARD"),
+        ("STALK", "TELEGRAPH"),
+        ("TELEGRAPH", "STRIKE"),
+        ("STRIKE", "RECOVER"),
+        ("RECOVER", "STALK"),
+        ("ADVANCE", "GRAPPLE"),
+        ("GRAPPLE", "RECOVER"),
+        ("STALK", "STAGGER_SNAP_BACK"),
+        ("STALK", "STAGGER_DOUBLE_OVER"),
+        ("STALK", "STAGGER_GROIN_CLUTCH"),
+        ("STALK", "STAGGER_KNOCKBACK"),
+        ("GUARD", "STAGGER_SNAP_BACK"),
+        ("GUARD", "STAGGER_DOUBLE_OVER"),
+        ("GUARD", "STAGGER_GROIN_CLUTCH"),
+        ("GUARD", "STAGGER_GUARD_FLINCH"),
+        ("TELEGRAPH", "STAGGER_SNAP_BACK"),
+        ("TELEGRAPH", "STAGGER_DOUBLE_OVER"),
+        ("TELEGRAPH", "STAGGER_GROIN_CLUTCH"),
+        ("STRIKE", "STAGGER_SNAP_BACK"),
+        ("STRIKE", "STAGGER_DOUBLE_OVER"),
+        ("STRIKE", "STAGGER_GROIN_CLUTCH"),
+        ("STRIKE", "STAGGER_KNOCKBACK"),
+    ];
+
+    let mut player = Player::new(SimVec2::ZERO, 0.0, 100);
+    player.target_id = Some(1);
+    let enemy = Enemy::new(1, "ProfileRig", SimVec2::new(1.2, 0.0), 80, EnemyRole::Engager);
+    let world = SimulationWorld::new(player, vec![enemy]);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<TestPoseOverride>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(
+            Update,
+            apply_test_pose_override.after(ClientSystemSet::SyncScene),
+        );
+    app.update();
+
+    let eval_fk = |app: &mut App,
+                   tag: &str,
+                   pose: EnemyPoseSpec|
+     -> Result<(RigKinematicsMetrics, Vec3, Vec3, Vec3, Vec3), String> {
+        validate_pose_biomechanics(tag, &pose, false)?;
+        app.world_mut().resource_mut::<TestPoseOverride>().0 = Some(pose);
+        app.update();
+        let w = app.world_mut();
+        let torso_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyTorsoJoint>>()
+            .single(w);
+        let head_gtf = *w
+            .query_filtered::<&GlobalTransform, With<EnemyHeadJoint>>()
+            .single(w);
+        let (mut l_el, mut r_el) = (None, None);
+        for (el, gtf) in w.query::<(&EnemyElbowJoint, &GlobalTransform)>().iter(w) {
+            if el.is_left {
+                l_el = Some(*gtf);
+            } else {
+                r_el = Some(*gtf);
+            }
+        }
+        let (mut l_kn, mut r_kn) = (None, None);
+        for (kn, gtf) in w.query::<(&EnemyKneeJoint, &GlobalTransform)>().iter(w) {
+            if kn.is_left {
+                l_kn = Some(*gtf);
+            } else {
+                r_kn = Some(*gtf);
+            }
+        }
+        let l_kn_g = l_kn.expect("left knee");
+        let r_kn_g = r_kn.expect("right knee");
+        let metrics = validate_rig_global_transforms(
+            tag,
+            &torso_gtf,
+            &head_gtf,
+            &l_el.expect("left elbow"),
+            &r_el.expect("right elbow"),
+            &l_kn_g,
+            &r_kn_g,
+            true,
+        )?;
+        Ok((
+            metrics,
+            torso_gtf.translation(),
+            head_gtf.translation(),
+            l_kn_g.translation(),
+            r_kn_g.translation(),
+        ))
+    };
+
+    let mut errors = Vec::new();
+
+    // 1. Sweep all 5 CombatStyle x 4 SkillTier (unarmed) across standing states, lerp transitions, and action phases
+    let mut guard_sigs = std::collections::HashMap::new();
+    let mut strike_sigs = std::collections::HashMap::new();
+
+    for style in CombatStyle::ALL {
+        for skill in SkillTier::ALL {
+            let profile = EnemyProfile::new(style, skill, EnemyWeapon::Unarmed);
+            for (label, state) in &standing_states {
+                let live_spec = pose_and_style_for_enemy_profile_state(state, profile);
+                let replay_spec = pose_and_style_for_profile_state_label(label, profile);
+                let canonical = pose_and_style_for_state_label(label);
+                assert_eq!(
+                    live_spec, replay_spec,
+                    "Live and replay specs must match for {style:?}/{skill:?}/{label}"
+                );
+                assert_eq!(
+                    live_spec.base_srgb, canonical.base_srgb,
+                    "Profile pose must preserve canonical state color for {label}"
+                );
+                let tag = format!("{style:?}_{skill:?}_{label}");
+                match eval_fk(&mut app, &tag, live_spec.pose) {
+                    Ok(sig) => {
+                        if skill == SkillTier::Trained {
+                            if *label == "GUARD" {
+                                guard_sigs.insert(style.label(), sig);
+                            } else if *label == "STRIKE" {
+                                strike_sigs.insert(style.label(), sig);
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+
+            // Verify combat transition lerps (0.25 / 0.50 / 0.75) for every style & skill tier
+            for (from_l, to_l) in transitions {
+                let p_from = pose_and_style_for_profile_state_label(from_l, profile).pose;
+                let p_to = pose_and_style_for_profile_state_label(to_l, profile).pose;
+                for &t in &[0.25_f32, 0.50, 0.75] {
+                    let mid = p_from.lerp(p_to, t);
+                    let tag = format!("{style:?}_{skill:?}_{from_l}->{to_l}@t={t:.2}");
+                    if let Err(e) = eval_fk(&mut app, &tag, mid) {
+                        errors.push(e);
+                    }
+                }
+            }
+
+            // Verify multi-phase action curves for STRIKE and TELEGRAPH
+            for action in ["TELEGRAPH", "STRIKE"] {
+                let base = pose_and_style_for_profile_state_label(action, profile).pose;
+                for &phase_t in &[0.0_f32, 0.25, 0.50, 0.75, 1.0] {
+                    let p = enemy_pose_for_profile_action_phase(action, base, profile, phase_t);
+                    let tag = format!("{style:?}_{skill:?}_PHASE_{action}@{phase_t:.2}");
+                    if let Err(e) = eval_fk(&mut app, &tag, p) {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sweep all 3 armed EnemyWeapons (Blunt, Bladed, Firearm) x 4 SkillTier across states, lerps, and action phases
+    let mut weapon_sigs = std::collections::HashMap::new();
+    for weapon in [EnemyWeapon::Blunt, EnemyWeapon::Bladed, EnemyWeapon::Firearm] {
+        for skill in SkillTier::ALL {
+            let profile = EnemyProfile::new(CombatStyle::Thug, skill, weapon);
+            for (label, state) in &standing_states {
+                let live_spec = pose_and_style_for_enemy_profile_state(state, profile);
+                let replay_spec = pose_and_style_for_profile_state_label(label, profile);
+                assert_eq!(live_spec, replay_spec);
+                let tag = format!("{weapon:?}_{skill:?}_{label}");
+                match eval_fk(&mut app, &tag, live_spec.pose) {
+                    Ok(sig) => {
+                        if skill == SkillTier::Novice {
+                            weapon_sigs.insert((weapon.label(), *label), sig);
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+
+            for (from_l, to_l) in transitions {
+                let p_from = pose_and_style_for_profile_state_label(from_l, profile).pose;
+                let p_to = pose_and_style_for_profile_state_label(to_l, profile).pose;
+                for &t in &[0.25_f32, 0.50, 0.75] {
+                    let mid = p_from.lerp(p_to, t);
+                    let tag = format!("{weapon:?}_{skill:?}_{from_l}->{to_l}@t={t:.2}");
+                    if let Err(e) = eval_fk(&mut app, &tag, mid) {
+                        errors.push(e);
+                    }
+                }
+            }
+
+            for action in ["TELEGRAPH", "STRIKE"] {
+                let base = pose_and_style_for_profile_state_label(action, profile).pose;
+                for &phase_t in &[0.0_f32, 0.25, 0.50, 0.75, 1.0] {
+                    let p = enemy_pose_for_profile_action_phase(action, base, profile, phase_t);
+                    let tag = format!("{weapon:?}_{skill:?}_PHASE_{action}@{phase_t:.2}");
+                    if let Err(e) = eval_fk(&mut app, &tag, p) {
+                        errors.push(e);
+                    }
+                }
+            }
+
+            // Verify Armed -> Unarmed disarm transitions across all 5 underlying CombatStyles
+            for style in CombatStyle::ALL {
+                let unarmed = EnemyProfile::new(style, skill, EnemyWeapon::Unarmed);
+                for from_l in ["STALK", "GUARD", "TELEGRAPH", "STRIKE"] {
+                    let p_from = pose_and_style_for_profile_state_label(from_l, profile).pose;
+                    for to_l in ["STAGGER_DOUBLE_OVER", "RECOVER", "STALK"] {
+                        let p_to = pose_and_style_for_profile_state_label(to_l, unarmed).pose;
+                        for &t in &[0.25_f32, 0.50, 0.75] {
+                            let mid = p_from.lerp(p_to, t);
+                            let tag = format!(
+                                "DISARM_{weapon:?}_{skill:?}_{from_l}->{style:?}_{to_l}@t={t:.2}"
+                            );
+                            if let Err(e) = eval_fk(&mut app, &tag, mid) {
+                                errors.push(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify downed transitions from profile poses pass downed ROM limits
+    for profile in [
+        EnemyProfile::new(CombatStyle::Boxer, SkillTier::Trained, EnemyWeapon::Unarmed),
+        EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Blunt),
+        EnemyProfile::new(CombatStyle::Mixed, SkillTier::Veteran, EnemyWeapon::Firearm),
+    ] {
+        let p_stagger = pose_and_style_for_profile_state_label("STAGGER_SNAP_BACK", profile).pose;
+        let p_neut = pose_and_style_for_profile_state_label("NEUTRALIZED", profile).pose;
+        let p_kd = pose_and_style_for_profile_state_label("KNOCKDOWN", profile).pose;
+        let p_rec = pose_and_style_for_profile_state_label("RECOVER", profile).pose;
+        for &t in &[0.25_f32, 0.50, 0.75] {
+            if let Err(e) = validate_pose_biomechanics(
+                "PROFILE_STAGGER->NEUTRALIZED",
+                &p_stagger.lerp(p_neut, t),
+                true,
+            ) {
+                errors.push(e);
+            }
+            if let Err(e) = validate_pose_biomechanics(
+                "PROFILE_KNOCKDOWN->RECOVER",
+                &p_kd.lerp(p_rec, t),
+                true,
+            ) {
+                errors.push(e);
+            }
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "Style/Skill/Weapon ROM & FK violations ({}):\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+
+    // 3. Silhouette separation across all 5 CombatStyles in both GUARD and STRIKE
+    let styles = CombatStyle::ALL;
+    for (mode_name, sig_map) in [("GUARD", &guard_sigs), ("STRIKE", &strike_sigs)] {
+        for i in 0..styles.len() {
+            for j in (i + 1)..styles.len() {
+                let sa = styles[i];
+                let sb = styles[j];
+                let (ma, ta, ha, lka, rka) = sig_map[sa.label()];
+                let (mb, tb, hb, lkb, rkb) = sig_map[sb.label()];
+                let delta = (ma.left_fist_world - mb.left_fist_world).length()
+                    + (ma.right_fist_world - mb.right_fist_world).length()
+                    + (ta - tb).length()
+                    + (ha - hb).length()
+                    + (lka - lkb).length()
+                    + (rka - rkb).length();
+                assert!(
+                    delta >= 0.25,
+                    "{mode_name}: styles {sa:?} and {sb:?} lack silhouette separation (delta={delta:.3}m)"
+                );
+            }
+        }
+    }
+
+    // 4. Semantic posture checks for styles, skill tiers, weapons, and hand shapes
+    // Kickboxer GUARD raises lead knee high for shin-check; Grappler GUARD lowers torso well below Kickboxer
+    let (_, kb_torso, _, kb_lk, _) = guard_sigs[CombatStyle::Kickboxer.label()];
+    let (_, gr_torso, _, gr_lk, _) = guard_sigs[CombatStyle::Grappler.label()];
+    assert!(
+        kb_lk.y > gr_lk.y + 0.18,
+        "Kickboxer shin-check knee ({:.3}m) must sit well above Grappler knee ({:.3}m)",
+        kb_lk.y,
+        gr_lk.y
+    );
+    assert!(
+        gr_torso.y < kb_torso.y - 0.12,
+        "Grappler low guard torso ({:.3}m) must crouch clearly below Kickboxer ({:.3}m)",
+        gr_torso.y,
+        kb_torso.y
+    );
+
+    // Kickboxer STRIKE lifts kicking foot high; Grappler uses OpenPalm unarmed, Fist on weapon hand when armed
+    let (kb_strike_m, _, _, _, _) = strike_sigs[CombatStyle::Kickboxer.label()];
+    assert!(
+        kb_strike_m.right_ankle_y > 0.85,
+        "Kickboxer STRIKE must execute an elevated kick (right_ankle_y={:.3}m)",
+        kb_strike_m.right_ankle_y
+    );
+    assert_eq!(
+        enemy_hand_shape_for_profile_state_label(
+            "GUARD",
+            EnemyProfile::new(CombatStyle::Grappler, SkillTier::Trained, EnemyWeapon::Unarmed),
+            false
+        ),
+        HandShape::OpenPalm
+    );
+    assert_eq!(
+        enemy_hand_shape_for_profile_state_label(
+            "GUARD",
+            EnemyProfile::new(CombatStyle::Grappler, SkillTier::Trained, EnemyWeapon::Bladed),
+            false
+        ),
+        HandShape::Fist
+    );
+
+    // Weapon semantic poses: Blunt backswing rises high; Bladed thrust drives forward; Firearm recoil kicks upward
+    let (blunt_tele_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Blunt.label(), "TELEGRAPH")];
+    let (blunt_strike_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Blunt.label(), "STRIKE")];
+    assert!(
+        blunt_tele_m.right_fist_world.y > 1.35 && blunt_strike_m.right_fist_world.x < blunt_tele_m.right_fist_world.x - 0.35,
+        "Blunt TELEGRAPH must wind up high over shoulder and STRIKE must drive forward"
+    );
+
+    let (blade_tele_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Bladed.label(), "TELEGRAPH")];
+    let (blade_strike_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Bladed.label(), "STRIKE")];
+    assert!(
+        blade_strike_m.right_fist_world.x < blade_tele_m.right_fist_world.x - 0.45,
+        "Bladed STRIKE must thrust knife hand sharply forward toward player"
+    );
+
+    let (gun_aim_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Firearm.label(), "TELEGRAPH")];
+    let (gun_recoil_m, _, _, _, _) = weapon_sigs[&(EnemyWeapon::Firearm.label(), "STRIKE")];
+    let gun_aim_sep = (gun_aim_m.left_fist_world - gun_aim_m.right_fist_world).length();
+    assert!(
+        (0.08..=0.22).contains(&gun_aim_sep),
+        "Firearm two-handed aim must keep hands closely paired without colliding (sep={gun_aim_sep:.3}m)"
+    );
+    assert!(
+        gun_recoil_m.right_fist_world.y > gun_aim_m.right_fist_world.y + 0.12
+            && gun_recoil_m.left_fist_world.y > gun_aim_m.left_fist_world.y + 0.12,
+        "Firearm STRIKE must kick both hands upward in firing recoil"
+    );
+
+    // SkillTier posture difference: Veteran tucks chin tighter than Untrained in GUARD
+    let untrained_guard = pose_and_style_for_profile_state_label(
+        "GUARD",
+        EnemyProfile::new(CombatStyle::Boxer, SkillTier::Untrained, EnemyWeapon::Unarmed),
+    )
+    .pose;
+    let veteran_guard = pose_and_style_for_profile_state_label(
+        "GUARD",
+        EnemyProfile::new(CombatStyle::Boxer, SkillTier::Veteran, EnemyWeapon::Unarmed),
+    )
+    .pose;
+    assert!(
+        veteran_guard.head_euler[0] < untrained_guard.head_euler[0] - 0.08,
+        "Veteran must tuck chin tighter than Untrained"
+    );
+}
+
+#[test]
+fn procedural_weapon_meshes_are_flat_shaded_and_sync_with_live_replay_and_disarm() {
+    use crate::model::EnemyWeaponVisual;
+    use game_core::state::{CombatStyle, EnemyProfile, EnemyWeapon, SkillTier};
+
+    // 1. Verify all procedural 3D weapon meshes use flat-shaded duplicated vertices and outward normals
+    let mut meshes = Assets::<Mesh>::default();
+    let mut materials = Assets::<StandardMaterial>::default();
+    let assets = HumanoidMeshAssets::new(&mut meshes, &mut materials);
+
+    let weapon_parts = [
+        ("weapon_blunt_grip", &assets.weapon_blunt_grip_mesh),
+        ("weapon_blunt_barrel", &assets.weapon_blunt_barrel_mesh),
+        ("weapon_bladed_handle", &assets.weapon_bladed_handle_mesh),
+        ("weapon_bladed_guard", &assets.weapon_bladed_guard_mesh),
+        ("weapon_bladed_blade", &assets.weapon_bladed_blade_mesh),
+        ("weapon_firearm_grip", &assets.weapon_firearm_grip_mesh),
+        ("weapon_firearm_slide", &assets.weapon_firearm_slide_mesh),
+    ];
+
+    for (name, handle) in weapon_parts {
+        let mesh = meshes.get(handle).expect("weapon mesh must exist");
+        assert!(
+            mesh.indices().is_none(),
+            "{name} must use duplicated non-indexed vertices for flat shading"
+        );
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions");
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("flat normals");
+        assert_eq!(positions.len(), normals.len());
+        assert!(positions.len() >= 12 && positions.len() % 3 == 0);
+        let centroid = positions
+            .iter()
+            .fold(Vec3::ZERO, |acc, &p| acc + Vec3::from(p))
+            / (positions.len() as f32);
+        for tri in 0..(positions.len() / 3) {
+            let b = tri * 3;
+            let n0 = Vec3::from(normals[b]);
+            let n1 = Vec3::from(normals[b + 1]);
+            let n2 = Vec3::from(normals[b + 2]);
+            assert!((n0.length() - 1.0).abs() < 1e-4);
+            assert!((n0 - n1).length() < 1e-4 && (n0 - n2).length() < 1e-4);
+            let center =
+                (Vec3::from(positions[b]) + Vec3::from(positions[b + 1]) + Vec3::from(positions[b + 2]))
+                    / 3.0;
+            assert!(
+                n0.dot(center - centroid) > 0.0,
+                "{name} triangle {tri} normal points inward"
+            );
+        }
+    }
+
+    // Verify Firearm grip transform seats grip top into slide underside without piercing slide top,
+    // and extends grip bottom downward (+Z) and ergonomically backward (+Y) through the clenched fist.
+    let grip_tf = crate::model::firearm_grip_local_transform();
+    let slide_tf = crate::model::firearm_slide_local_transform();
+    let grip_top = grip_tf.transform_point(Vec3::new(0.0, 0.025, 0.0));
+    let grip_bottom = grip_tf.transform_point(Vec3::new(0.0, -0.095, 0.0));
+    let slide_top_z = slide_tf.translation.z - 0.026;
+    assert!(
+        grip_top.z > slide_top_z + 0.01 && grip_top.z < 0.0,
+        "Firearm grip top ({grip_top:?}) must seat below slide top (z={slide_top_z:.3}) without piercing through slide"
+    );
+    assert!(
+        grip_bottom.z > 0.05 && grip_bottom.y > 0.0,
+        "Firearm grip bottom ({grip_bottom:?}) must extend downward (+Z) and backward (+Y) from fist"
+    );
+
+    // Armed downed enemy keeps right weapon hand clenched (Fist) to avoid OpenPalm-weapon overlap,
+    // while unarmed downed enemy opens both palms naturally.
+    assert_eq!(
+        crate::model::enemy_hand_shape_for_profile_state_label(
+            "NEUTRALIZED",
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+            false
+        ),
+        crate::model::HandShape::Fist
+    );
+    assert_eq!(
+        crate::model::enemy_hand_shape_for_profile_state_label(
+            "NEUTRALIZED",
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Firearm),
+            true
+        ),
+        crate::model::HandShape::OpenPalm
+    );
+    assert_eq!(
+        crate::model::enemy_hand_shape_for_profile_state_label(
+            "NEUTRALIZED",
+            EnemyProfile::new(CombatStyle::Thug, SkillTier::Novice, EnemyWeapon::Unarmed),
+            false
+        ),
+        crate::model::HandShape::OpenPalm
+    );
+
+    // Profiled enemy Telegraph action phase uses profile.telegraph_ticks() so Untrained+Firearm (8t)
+    // progresses monotonically from tick 8 -> 7 -> 6 without stalling at 0.0.
+    let slow_profile =
+        EnemyProfile::new(CombatStyle::Thug, SkillTier::Untrained, EnemyWeapon::Firearm);
+    let mut slow_client = ClientState::from_world(SimulationWorld::profiled_duel(slow_profile, 2.5));
+    slow_client.rts_paused = true;
+    slow_client.world.enemies[0].state = EnemyState::Telegraph { remaining_ticks: 8 };
+    let t8 = slow_client
+        .live_enemy_action_phase_for_enemy(&slow_client.world.enemies[0])
+        .unwrap();
+    slow_client.world.enemies[0].state = EnemyState::Telegraph { remaining_ticks: 7 };
+    let t7 = slow_client
+        .live_enemy_action_phase_for_enemy(&slow_client.world.enemies[0])
+        .unwrap();
+    slow_client.world.enemies[0].state = EnemyState::Telegraph { remaining_ticks: 6 };
+    let t6 = slow_client
+        .live_enemy_action_phase_for_enemy(&slow_client.world.enemies[0])
+        .unwrap();
+    assert!(
+        t8 < t7 && t7 < t6,
+        "Untrained+Firearm telegraph phase must progress from the first tick without stalling: t8={t8:.3}, t7={t7:.3}, t6={t6:.3}"
+    );
+
+    // 2. Verify live & replay weapon visibility synchronization and immediate hiding upon Disarm
+    let armed_profile = EnemyProfile::new(CombatStyle::Boxer, SkillTier::Trained, EnemyWeapon::Firearm);
+    let world = SimulationWorld::profiled_duel(armed_profile, 1.1);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin);
+    app.update();
+
+    // Rig invariants remain intact: 1 pivot, 2 arms, 3 weapon visual slots per enemy
+    assert_eq!(app.world_mut().query::<&EnemyPosePivot>().iter(app.world()).count(), 1);
+    assert_eq!(app.world_mut().query::<&EnemyArmJoint>().iter(app.world()).count(), 2);
+    assert_eq!(app.world_mut().query::<&EnemyWeaponVisual>().iter(app.world()).count(), 3);
+
+    let visible_weapons = |app: &mut App| -> Vec<EnemyWeapon> {
+        app.world_mut()
+            .query::<(&EnemyWeaponVisual, &Visibility)>()
+            .iter(app.world())
+            .filter(|(_, v)| **v == Visibility::Inherited)
+            .map(|(w, _)| w.weapon)
+            .collect()
+    };
+
+    // Initial live Firearm is visible; Blunt & Bladed are hidden
+    assert_eq!(visible_weapons(&mut app), vec![EnemyWeapon::Firearm]);
+
+    // Switching weapon to Blunt and Bladed toggles 3D weapon visibility cleanly
+    for weapon in [EnemyWeapon::Blunt, EnemyWeapon::Bladed] {
+        {
+            let mut client = app.world_mut().resource_mut::<ClientState>();
+            client.world.enemies[0].set_weapon(weapon);
+            client.snap_visuals = true;
+        }
+        app.update();
+        assert_eq!(visible_weapons(&mut app), vec![weapon]);
+    }
+
+    // Disarming to Unarmed hides all 3D weapons immediately in live mode and records post-disarm replay frame
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        let w = &mut client.world;
+        w.enemies[0].set_weapon(EnemyWeapon::Unarmed);
+        w.tick += 1;
+        w.replay.record(w.tick, &w.player, &w.enemies);
+        client.snap_visuals = true;
+    }
+    app.update();
+    assert!(
+        visible_weapons(&mut app).is_empty(),
+        "Disarming to Unarmed must immediately hide all 3D weapon visuals"
+    );
+
+    // Replay mode: frame 0 has Firearm visible, frame 1 (post-disarm) hides all weapons
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.world.outcome = GameOutcome::VictoryEscape;
+        client.replay.playing = false;
+        client.replay.cursor = 0;
+        client.snap_visuals = true;
+    }
+    app.update();
+    assert_eq!(
+        visible_weapons(&mut app),
+        vec![EnemyWeapon::Firearm],
+        "Pre-disarm replay frame must restore Firearm 3D weapon visual"
+    );
+
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.replay.cursor = 1;
+        client.snap_visuals = true;
+    }
+    app.update();
+    assert!(
+        visible_weapons(&mut app).is_empty(),
+        "Post-disarm replay frame must hide 3D weapon visual"
+    );
+}
+
+#[test]
+fn hud_and_overhead_tags_display_enemy_profile_and_disarm_in_ko_and_en() {
+    use crate::hud::{
+        setup_hud, sync_command_menu_buttons, sync_enemy_overhead_tags, sync_hud_panels,
+        CommandButtonItem, CommandMenuCache, EnemyOverheadTagText, HudTextSlot, UiFontHandle,
+    };
+    use crate::state::{format_enemy_overhead_tag, format_enemy_profile};
+    use game_core::state::{CombatStyle, EnemyProfile, EnemyWeapon, SkillTier};
+
+    let profile = EnemyProfile::new(CombatStyle::Boxer, SkillTier::Trained, EnemyWeapon::Firearm);
+    assert_eq!(format_enemy_profile(profile, UiLocale::Ko), "복서·숙련·권총");
+    assert_eq!(format_enemy_profile(profile, UiLocale::En), "Boxer·Trained·Gun");
+    assert_eq!(
+        format_enemy_overhead_tag(1, EnemyProfile::default(), true, UiLocale::Ko),
+        "★ #1"
+    );
+    assert_eq!(
+        format_enemy_overhead_tag(1, profile, true, UiLocale::Ko),
+        "★ #1 복서·숙련 [권총]"
+    );
+    assert_eq!(
+        format_enemy_overhead_tag(1, profile, false, UiLocale::En),
+        "#1 Boxer·Trained [Gun]"
+    );
+
+    let world = SimulationWorld::profiled_duel(profile, 1.2);
+    let snap = HudSnapshot::from_world(&world, UiLocale::Ko);
+    assert_eq!(snap.visible_enemies.len(), 1);
+    assert_eq!(snap.visible_enemies[0].profile, profile);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<Font>>()
+        .init_resource::<CommandMenuCache>()
+        .insert_resource(UiFontHandle {
+            font: Handle::default(),
+            supports_korean: true,
+        })
+        .insert_resource(ClientState::from_world(world))
+        .add_plugins(CoreScenePlugin)
+        .add_systems(Startup, setup_hud)
+        .add_systems(
+            Update,
+            (sync_command_menu_buttons, sync_hud_panels, sync_enemy_overhead_tags)
+                .chain()
+                .after(ClientSystemSet::SyncScene),
+        );
+
+    app.update();
+    app.update();
+
+    // 1. Verify Korean HUD target summary, visible threats, overhead tag, and Disarm command button
+    {
+        let summary = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::PlayerStateSummary)
+            .map(|(_, t)| t.0.clone())
+            .expect("PlayerStateSummary");
+        assert!(
+            summary.contains("복서·숙련·권총"),
+            "Target summary must show enemy profile in Ko, got: {summary}"
+        );
+
+        let threats = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::VisibleThreatsBody)
+            .map(|(_, t)| t.0.clone())
+            .expect("VisibleThreatsBody");
+        assert!(
+            threats.contains("복서·숙련·권총"),
+            "VisibleThreatsBody must show enemy profile in Ko, got: {threats}"
+        );
+
+        let tag = app
+            .world_mut()
+            .query::<(&EnemyOverheadTagText, &Text)>()
+            .single(app.world())
+            .1
+            .0
+            .clone();
+        assert_eq!(tag, "★ #1 복서·숙련 [권총]");
+
+        let disarm_idx = app
+            .world()
+            .resource::<CommandMenuCache>()
+            .commands
+            .iter()
+            .position(|c| matches!(c, PlayerCommand::Disarm { target_id: 1 }))
+            .expect("Disarm command must appear in HUD menu against armed enemy");
+        let has_disarm_btn = app
+            .world_mut()
+            .query::<&CommandButtonItem>()
+            .iter(app.world())
+            .any(|b| b.index == disarm_idx);
+        assert!(has_disarm_btn, "Disarm command must have a clickable HUD button");
+    }
+
+    // 2. Switch locale to English & disarm weapon -> HUD and overhead tag update cleanly
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.locale = UiLocale::En;
+        let w = &mut client.world;
+        w.enemies[0].set_weapon(EnemyWeapon::Unarmed);
+        w.tick += 1;
+        w.replay.record(w.tick, &w.player, &w.enemies);
+    }
+    app.update();
+    app.update();
+
+    {
+        let tag = app
+            .world_mut()
+            .query::<(&EnemyOverheadTagText, &Text)>()
+            .single(app.world())
+            .1
+            .0
+            .clone();
+        assert_eq!(tag, "★ #1 Boxer·Trained [Unarmed]");
+
+        let summary = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::PlayerStateSummary)
+            .map(|(_, t)| t.0.clone())
+            .expect("PlayerStateSummary");
+        assert!(summary.contains("Boxer·Trained·Unarmed"));
+    }
+
+    // 3. In 3D Replay mode, PlayerStateSummary tracks the active replay frame's weapon profile
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.world.outcome = GameOutcome::VictoryEscape;
+        client.replay.playing = false;
+        client.replay.cursor = 0;
+        client.snap_visuals = true;
+    }
+    app.update();
+    app.update();
+    {
+        let summary_f0 = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::PlayerStateSummary)
+            .map(|(_, t)| t.0.clone())
+            .expect("PlayerStateSummary");
+        assert!(
+            summary_f0.contains("Boxer·Trained·Gun"),
+            "Replay frame 0 PlayerStateSummary must show pre-disarm Gun profile, got: {summary_f0}"
+        );
+    }
+    {
+        let mut client = app.world_mut().resource_mut::<ClientState>();
+        client.replay.cursor = 1;
+        client.snap_visuals = true;
+    }
+    app.update();
+    app.update();
+    {
+        let summary_f1 = app
+            .world_mut()
+            .query::<(&HudTextSlot, &Text)>()
+            .iter(app.world())
+            .find(|(s, _)| **s == HudTextSlot::PlayerStateSummary)
+            .map(|(_, t)| t.0.clone())
+            .expect("PlayerStateSummary");
+        assert!(
+            summary_f1.contains("Boxer·Trained·Unarmed"),
+            "Replay frame 1 PlayerStateSummary must show post-disarm Unarmed profile, got: {summary_f1}"
+        );
     }
 }
