@@ -9,15 +9,17 @@ pub mod fov;
 pub mod log;
 pub mod replay;
 pub mod state;
+pub mod terrain;
 pub mod timeline;
 
 use combat::{
-    can_escape, defense_success_chance_pct, disarm_success_chance_pct, enforce_min_separation,
-    evaluate_outcome, grapple_success_chance_pct, guard_success_chance_pct,
-    krav_strike_success_chance_pct, strike_zone_success_chance_pct, DisarmResolution, GameOutcome,
-    GrappleResolution, StrikeResolution,
+    can_escape_in_terrain, compute_attrition_level, defense_success_chance_pct,
+    disarm_success_chance_pct, enforce_min_separation_in_terrain, evaluate_outcome_in_terrain,
+    grapple_success_chance_pct, guard_success_chance_pct, krav_strike_success_chance_pct,
+    strike_zone_success_chance_pct, DisarmResolution, GameOutcome, GrappleResolution,
+    StrikeResolution,
 };
-use fov::{classify_fov, is_body_blocked, BlindSpotCue, FovVisibility};
+use fov::{classify_fov, classify_fov_with_los, is_body_blocked, BlindSpotCue, FovVisibility};
 pub use log::{AnomalyKind, CombatEvent, CombatHealthReport, CombatLogEntry};
 use log::{
     enemy_state_label, inspect_world_anomalies, player_state_label, snapshot_enemy_distances,
@@ -28,17 +30,21 @@ use state::{
     Enemy, EnemyRole, EnemyState, EntityId, Player, PlayerState, StrikeTechnique, StrikeZone, Tick,
     Vec2,
 };
+pub use terrain::{ExitKind, ExitZone, ObstacleKind, ObstacleRect, TerrainMap, TerrainPreset};
 use timeline::{PlayerCommand, TickStepResult};
 
 /// Default occlusion half-angle (degrees) used for the Body Block rule.
 pub const BODY_BLOCK_HALF_ANGLE_DEG: f32 = 15.0;
 
-/// Root simulation state containing the player, enemies, tick clock, replay log, and structured combat log.
+/// Root simulation state containing the player, enemies, terrain, tick clock, replay log, and structured combat log.
 #[derive(Debug, Clone)]
 pub struct SimulationWorld {
     pub tick: Tick,
     pub player: Player,
     pub enemies: Vec<Enemy>,
+    pub terrain: TerrainMap,
+    /// Cumulative protracted-fight attrition pressure (`0..=4`), escalating after `ATTRITION_GRACE_TICKS`.
+    pub attrition_level: u8,
     pub replay: ReplayBuffer,
     pub combat_logs: Vec<CombatLogEntry>,
     pub pending_cues: Vec<BlindSpotCue>,
@@ -48,20 +54,31 @@ pub struct SimulationWorld {
 }
 
 impl SimulationWorld {
-    /// Creates a new scenario with the given player and enemy initial states.
-    pub fn new(mut player: Player, mut enemies: Vec<Enemy>) -> Self {
-        enforce_min_separation(&mut player.pos, &mut enemies);
+    /// Creates a new open-field scenario with the given player and enemy initial states.
+    pub fn new(player: Player, enemies: Vec<Enemy>) -> Self {
+        Self::new_with_terrain(player, enemies, TerrainMap::from_preset(TerrainPreset::OpenField))
+    }
+
+    /// Creates a new scenario with an explicit [`TerrainMap`], resolving initial terrain/entity
+    /// clearances and running an initial exit-discovery scan.
+    pub fn new_with_terrain(
+        mut player: Player,
+        mut enemies: Vec<Enemy>,
+        terrain: TerrainMap,
+    ) -> Self {
+        enforce_min_separation_in_terrain(&mut player.pos, &mut enemies, &terrain);
         let mut world = Self {
             tick: 0,
             player,
             enemies,
+            terrain,
+            attrition_level: 0,
             replay: ReplayBuffer::new(),
             combat_logs: Vec::new(),
             pending_cues: Vec::new(),
             outcome: GameOutcome::Ongoing,
             rng_state: 0x4B52_4156_2026_0001,
         };
-        world.replay.record(world.tick, &world.player, &world.enemies);
         world.push_log(CombatEvent::ScenarioInitialized {
             player_hp: world.player.hp,
             enemy_count: world.enemies.len(),
@@ -74,6 +91,14 @@ impl SimulationWorld {
         for (enemy_id, profile) in initial_profiles {
             world.push_log(CombatEvent::EnemyProfileAssigned { enemy_id, profile });
         }
+        world.update_exit_discovery();
+        world.replay.record_with_terrain(
+            world.tick,
+            &world.player,
+            &world.enemies,
+            &world.terrain,
+            world.attrition_level,
+        );
         world.audit_anomalies();
         world
     }
@@ -94,44 +119,81 @@ impl SimulationWorld {
         Self::new(player, vec![enemy])
     }
 
-    /// Creates a preset 1v1, 1v2, or 1v3 Krav Maga scenario (count clamped to `1..=3`).
+    /// Creates a preset 1v1, 1v2, or 1v3 Krav Maga scenario in [`TerrainPreset::OpenField`]
+    /// (count clamped to `1..=3`).
     pub fn preset_scenario(enemy_count: usize) -> Self {
+        Self::preset_scenario_with_terrain(enemy_count, TerrainPreset::OpenField)
+    }
+
+    /// Creates a preset 1v1, 1v2, or 1v3 Krav Maga scenario on the given [`TerrainPreset`]
+    /// with collision-free player and enemy spawns.
+    pub fn preset_scenario_with_terrain(enemy_count: usize, preset: TerrainPreset) -> Self {
         let count = enemy_count.clamp(1, 3);
-        let mut player = Player::new(Vec2::new(0.0, 0.0), 0.0, 100);
+        let terrain = TerrainMap::from_preset(preset);
+        let mut player = Player::new(
+            terrain.default_player_pos,
+            terrain.default_player_look_deg,
+            100,
+        );
         if count <= 2 {
             player.target_id = Some(1);
         }
-        let mut enemies = vec![Enemy::new(
-            1,
-            "Engager",
-            Vec2::new(2.2, 0.2),
-            80,
-            EnemyRole::Engager,
-        )];
-        if count >= 2 {
-            enemies.push(Enemy::new(
-                2,
-                "Flanker",
-                Vec2::new(1.5, 2.4),
-                70,
-                EnemyRole::Flanker,
-            ));
-        }
-        if count >= 3 {
-            enemies.push(Enemy::new(
-                3,
-                "Circler",
-                Vec2::new(3.2, -1.8),
-                75,
-                EnemyRole::Circler,
-            ));
-        }
-        Self::new(player, enemies)
+        let enemies = terrain
+            .preset_enemy_spawns(count)
+            .into_iter()
+            .map(|(id, name, pos, hp, role)| Enemy::new(id, name, pos, hp, role))
+            .collect();
+        Self::new_with_terrain(player, enemies, terrain)
     }
 
     /// Creates a default 1v3 Krav Maga prototype scenario for quick testing.
     pub fn default_1v3_scenario() -> Self {
         Self::preset_scenario(3)
+    }
+
+    /// Returns current protracted-fight attrition pressure (`0..=4`).
+    pub fn protracted_pressure(&self) -> u8 {
+        self.attrition_level
+    }
+
+    /// Scans all undiscovered terrain exits against the player's `±55°` forward FOV and
+    /// terrain line-of-sight (`blocks_los`). Newly spotted exits are marked `discovered = true`
+    /// and emit [`CombatEvent::ExitDiscovered`]. Returns the IDs newly discovered on this call.
+    pub fn update_exit_discovery(&mut self) -> Vec<u32> {
+        let player_pos = self.player.pos;
+        let look_deg = self.player.look_angle_deg;
+
+        let mut newly_discovered: Vec<(u32, String, ExitKind, f32)> = Vec::new();
+        for exit in &self.terrain.exits {
+            if exit.discovered {
+                continue;
+            }
+            if classify_fov(player_pos, look_deg, exit.center) == FovVisibility::InFov
+                && self.terrain.has_line_of_sight(player_pos, exit.center)
+            {
+                newly_discovered.push((
+                    exit.id,
+                    exit.label.clone(),
+                    exit.kind,
+                    exit.distance_to(player_pos),
+                ));
+            }
+        }
+
+        let mut ids = Vec::with_capacity(newly_discovered.len());
+        for (exit_id, label, kind, distance_m) in newly_discovered {
+            if let Some(exit) = self.terrain.exits.iter_mut().find(|e| e.id == exit_id) {
+                exit.discovered = true;
+            }
+            ids.push(exit_id);
+            self.push_log(CombatEvent::ExitDiscovered {
+                exit_id,
+                label,
+                kind,
+                distance_m,
+            });
+        }
+        ids
     }
 
     /// Appends a structured [`CombatEvent`] to `combat_logs` with live distance snapshots.
@@ -234,11 +296,12 @@ impl SimulationWorld {
                         StrikeZone::Low => 0.35,
                     };
                     let obstacles: Vec<Vec2> = self.enemies.iter().map(|e| e.pos).collect();
-                    recoil_m = combat::apply_player_recoil(
+                    recoil_m = combat::apply_player_recoil_in_terrain(
                         &mut self.player.pos,
                         impact,
                         recoil_scale,
                         &obstacles,
+                        &self.terrain,
                     );
                 }
             }
@@ -265,7 +328,11 @@ impl SimulationWorld {
             }
 
             if recoil_m > 0.0 {
-                enforce_min_separation(&mut self.player.pos, &mut self.enemies);
+                enforce_min_separation_in_terrain(
+                    &mut self.player.pos,
+                    &mut self.enemies,
+                    &self.terrain,
+                );
                 self.update_body_blocks();
             }
             res
@@ -314,11 +381,12 @@ impl SimulationWorld {
                     .filter(|(i, _)| *i != idx)
                     .map(|(_, e)| e.pos)
                     .collect();
-                self.enemies[idx].pos = combat::move_with_collision(
+                self.enemies[idx].pos = combat::move_with_terrain_collision(
                     pos_before,
                     self.enemies[idx].pos,
                     &obstacles,
                     combat::MIN_COMBAT_DISTANCE_M,
+                    &self.terrain,
                 );
             }
             let knockback_m = pos_before.distance(self.enemies[idx].pos);
@@ -341,11 +409,12 @@ impl SimulationWorld {
                         StrikeTechnique::HammerFist => 0.15,
                     };
                     let obstacles: Vec<Vec2> = self.enemies.iter().map(|e| e.pos).collect();
-                    recoil_m = combat::apply_player_recoil(
+                    recoil_m = combat::apply_player_recoil_in_terrain(
                         &mut self.player.pos,
                         impact,
                         recoil_scale,
                         &obstacles,
+                        &self.terrain,
                     );
                 }
             }
@@ -374,7 +443,11 @@ impl SimulationWorld {
             }
 
             if knockback_m > 0.0 || recoil_m > 0.0 {
-                enforce_min_separation(&mut self.player.pos, &mut self.enemies);
+                enforce_min_separation_in_terrain(
+                    &mut self.player.pos,
+                    &mut self.enemies,
+                    &self.terrain,
+                );
                 self.update_body_blocks();
             }
             res
@@ -767,14 +840,25 @@ impl SimulationWorld {
         self.resolve_player_disarm(target_id)
     }
 
-    /// Returns whether the `ESCAPE` action is currently unlocked.
+    /// Returns whether the `ESCAPE` action is currently unlocked for the active terrain.
     pub fn is_escape_unlocked(&self) -> bool {
-        can_escape(&self.player, &self.enemies)
+        can_escape_in_terrain(&self.player, &self.enemies, &self.terrain)
     }
 
-    /// Returns the visibility classification (`InFov` or `OutOfFov`) for a given enemy.
+    /// Returns whether the player has an unobstructed terrain line of sight (`blocks_los`) to `pos`.
+    pub fn has_line_of_sight_to(&self, pos: Vec2) -> bool {
+        self.terrain.has_line_of_sight(self.player.pos, pos)
+    }
+
+    /// Returns the visibility classification (`InFov` or `OutOfFov`) for a given enemy,
+    /// accounting for both `±55°` forward FOV and terrain `blocks_los` occlusion.
     pub fn enemy_visibility(&self, enemy: &Enemy) -> FovVisibility {
-        classify_fov(self.player.pos, self.player.look_angle_deg, enemy.pos)
+        classify_fov_with_los(
+            self.player.pos,
+            self.player.look_angle_deg,
+            enemy.pos,
+            &self.terrain,
+        )
     }
 
     /// Recomputes `Body Block` status for active enemies relative to the player.
@@ -848,14 +932,17 @@ impl SimulationWorld {
         }
 
         self.tick += 1;
+        let active_before = self.enemies.iter().filter(|e| e.is_active()).count();
+        self.attrition_level = compute_attrition_level(self.tick, active_before);
         self.audit_anomalies();
 
         self.pending_cues.clear();
         self.update_body_blocks();
 
         let paused_at = timeline::advance_one_tick(self);
+        self.update_exit_discovery();
         let prev_outcome = self.outcome;
-        self.outcome = evaluate_outcome(&self.player, &self.enemies);
+        self.outcome = evaluate_outcome_in_terrain(&self.player, &self.enemies, &self.terrain);
 
         if self.outcome != prev_outcome {
             self.push_log(CombatEvent::OutcomeChanged {
@@ -882,7 +969,13 @@ impl SimulationWorld {
         });
 
         self.audit_anomalies();
-        self.replay.record(self.tick, &self.player, &self.enemies);
+        self.replay.record_with_terrain(
+            self.tick,
+            &self.player,
+            &self.enemies,
+            &self.terrain,
+            self.attrition_level,
+        );
 
         TickStepResult {
             tick: self.tick,
@@ -1071,5 +1164,46 @@ mod tests {
         let log_jsonl = world.combat_logs_jsonl();
         assert_eq!(log_jsonl.lines().count(), world.combat_logs.len());
         assert!(log_jsonl.contains("EnemyProfile #1 style=BOXER skill=VETERAN weapon=BLADED"));
+    }
+
+    #[test]
+    fn terrain_presets_1v1_1v2_1v3_initialize_healthy_and_populate_replay_and_logs() {
+        for preset in TerrainPreset::ALL {
+            for count in 1..=3 {
+                let world = SimulationWorld::preset_scenario_with_terrain(count, preset);
+                assert_eq!(world.terrain.preset, preset);
+                assert_eq!(world.enemies.len(), count);
+                assert_eq!(world.attrition_level, 0);
+                assert_eq!(world.protracted_pressure(), 0);
+                assert!(
+                    world.is_healthy(),
+                    "preset {preset:?} ({count} enemies) must initialize healthy, got {:?}",
+                    world.anomalies()
+                );
+
+                let frame0 = &world.replay.frames()[0];
+                assert_eq!(frame0.terrain_preset, preset);
+                assert_eq!(frame0.attrition_level, 0);
+
+                let replay_jsonl = world.replay.to_json_lines();
+                assert!(replay_jsonl.contains(&format!("\"terrain\":\"{}\"", preset.label())));
+                assert!(replay_jsonl.contains("\"discovered_exits\":["));
+                assert!(replay_jsonl.contains("\"attrition_level\":0"));
+
+                if preset == TerrainPreset::OpenField {
+                    assert!(world.terrain.obstacles.is_empty());
+                    assert!(world.terrain.exits.is_empty());
+                } else {
+                    assert!(!world.terrain.obstacles.is_empty());
+                    assert!(!world.terrain.exits.is_empty());
+                    // Initial look direction intentionally faces away from the exit to require scanning.
+                    assert!(
+                        world.terrain.exits.iter().all(|e| !e.discovered),
+                        "preset {preset:?} exits must start undiscovered before scanning"
+                    );
+                    assert!(frame0.discovered_exit_ids.is_empty());
+                }
+            }
+        }
     }
 }

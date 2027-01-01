@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use game_core::combat::GameOutcome;
-use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSector, BlindSpotCue, FovVisibility};
+use game_core::fov::{audio_sector, relative_bearing_deg, AudioSector, BlindSpotCue, FovVisibility};
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
 use game_core::state::{
@@ -719,6 +719,9 @@ impl ClientState {
             PlayerState::TurnHead {
                 remaining_ticks, ..
             } => (*remaining_ticks, 3),
+            PlayerState::MoveTowardExit {
+                remaining_ticks, ..
+            } => (*remaining_ticks, 4),
             PlayerState::Engaging(EngagingState::Approach {
                 remaining_ticks, ..
             }) => (*remaining_ticks, 4),
@@ -908,7 +911,7 @@ impl HudSnapshot {
             if !enemy.is_active() {
                 continue;
             }
-            match classify_fov(world.player.pos, world.player.look_angle_deg, enemy.pos) {
+            match world.enemy_visibility(enemy) {
                 FovVisibility::InFov => {
                     visible.push(VisibleEnemySummary {
                         id: enemy.id,
@@ -1159,6 +1162,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         }
         (UiLocale::Ko, PlayerCommand::CommitOriginal) => "원래 타겟 행동 강행".to_string(),
         (UiLocale::Ko, PlayerCommand::Disengage) => "후방 스텝 이탈 (1.0m)".to_string(),
+        (UiLocale::Ko, PlayerCommand::MoveTowardExit { exit_id }) => {
+            format!("출구 이동 (Exit #{exit_id})")
+        }
         (UiLocale::Ko, PlayerCommand::Escape) => "★ 전투 이탈 탈출 (ESCAPE 승리)".to_string(),
 
         (UiLocale::En, PlayerCommand::Continue) => "Continue Action".to_string(),
@@ -1207,6 +1213,9 @@ pub fn format_command(cmd: &PlayerCommand, locale: UiLocale) -> String {
         }
         (UiLocale::En, PlayerCommand::CommitOriginal) => "Commit Original Action".to_string(),
         (UiLocale::En, PlayerCommand::Disengage) => "Disengage Backstep (1.0m)".to_string(),
+        (UiLocale::En, PlayerCommand::MoveTowardExit { exit_id }) => {
+            format!("Move Toward Exit #{exit_id}")
+        }
         (UiLocale::En, PlayerCommand::Escape) => "★ ESCAPE (Tactical Victory)".to_string(),
     }
 }
@@ -1217,6 +1226,7 @@ pub fn format_player_state(state: &PlayerState, locale: UiLocale) -> String {
         (UiLocale::Ko, "OBSERVE") => "관찰/대기 (OBSERVE)".to_string(),
         (UiLocale::Ko, "TURN_HEAD") => "시선 회전 중 (TURN_HEAD)".to_string(),
         (UiLocale::Ko, "TARGET_SELECT") => "타겟 지정 (TARGET_SELECT)".to_string(),
+        (UiLocale::Ko, "MOVE_TOWARD_EXIT") => "출구 이동 중 (MOVE_TOWARD_EXIT)".to_string(),
         (UiLocale::Ko, "APPROACH") => "접근 중 (APPROACH)".to_string(),
         (UiLocale::Ko, "STRIKE") => "타격 발동 (STRIKE)".to_string(),
         (UiLocale::Ko, "STRIKE_PALM_HEEL") => "장저 타격 (PALM HEEL)".to_string(),
@@ -1428,6 +1438,29 @@ mod tests {
 
         client.world.apply_command(disarm_cmd);
         assert!(format_player_state(&client.world.player.state, UiLocale::Ko).contains("DISARM"));
+        assert!(client.live_player_action_phase().is_some());
+    }
+
+    #[test]
+    fn formats_move_toward_exit_and_tracks_live_action_phase() {
+        let mut world = SimulationWorld::preset_scenario_with_terrain(
+            1,
+            game_core::TerrainPreset::RoomWithDoor,
+        );
+        world.player.look_angle_deg = 180.0;
+        world.update_exit_discovery();
+        let mut client = ClientState::from_world(world);
+
+        let move_cmd = PlayerCommand::MoveTowardExit { exit_id: 1 };
+        assert!(client.world.available_commands().contains(&move_cmd));
+        assert!(format_command(&move_cmd, UiLocale::Ko).contains("출구 이동"));
+        assert!(format_command(&move_cmd, UiLocale::En).contains("Move Toward Exit"));
+
+        client.world.apply_command(move_cmd);
+        assert!(
+            format_player_state(&client.world.player.state, UiLocale::Ko)
+                .contains("MOVE_TOWARD_EXIT")
+        );
         assert!(client.live_player_action_phase().is_some());
     }
 }

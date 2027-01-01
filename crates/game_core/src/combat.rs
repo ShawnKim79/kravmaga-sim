@@ -2,9 +2,11 @@
 
 use crate::fov::{classify_fov, FovVisibility};
 use crate::state::{
-    CombatStyle, Enemy, EnemyProfile, EnemyState, EnemyWeapon, HitReactionKind, ImpactPhysics,
-    KnockbackSlide, Player, PlayerState, SkillTier, StrikeTechnique, StrikeZone, Vec2,
+    CombatStyle, Enemy, EnemyProfile, EnemyState, EnemyWeapon, EntityId, HitReactionKind,
+    ImpactPhysics, KnockbackSlide, Player, PlayerState, SkillTier, StrikeTechnique, StrikeZone,
+    Tick, Vec2,
 };
+use crate::terrain::{ExitZone, TerrainMap, ENTITY_COLLISION_RADIUS_M};
 
 /// Minimum physical separation (meters) so entities never overlap (3D humanoid shoulder/torso clearance).
 pub const MIN_COMBAT_DISTANCE_M: f32 = 0.60;
@@ -86,6 +88,27 @@ pub const ESCAPE_TICKS: u64 = 20;
 
 /// Minimum separation distance (meters) counting as escaped/disengaged for an enemy.
 pub const ESCAPE_DISTANCE_M: f32 = 4.0;
+
+/// Minimum stagger duration (ticks) an active enemy must have before the player can slip past
+/// their body along an exit path (`Knockdown` / `Neutralized` enemies also do not block exits).
+pub const EXIT_BYPASS_STAGGER_TICKS: u64 = 10;
+
+/// Corridor clearance radius (meters) within which an active, non-staggered enemy blocks
+/// movement toward or entry into an [`ExitZone`].
+pub const EXIT_PATH_BLOCK_RADIUS_M: f32 = 0.85;
+
+/// Distance (meters) from a discovered [`ExitZone`] within which `PlayerCommand::Escape` unlocks
+/// on exit-based terrains (`RoomWithDoor`, `AlleyDeadEnd`).
+pub const EXIT_ENTRY_TOLERANCE_M: f32 = 0.35;
+
+/// Initial combat ticks with zero protracted-fight attrition (`0..=30` preserves baseline short-fight tests).
+pub const ATTRITION_GRACE_TICKS: u64 = 30;
+
+/// Ticks per escalation step of protracted-fight attrition after [`ATTRITION_GRACE_TICKS`].
+pub const ATTRITION_STEP_TICKS: u64 = 20;
+
+/// Maximum protracted-fight attrition level (`0..=4`).
+pub const MAX_ATTRITION_LEVEL: u8 = 4;
 
 /// Step distance (meters) on successful `PARRY_SLIP`.
 pub const PARRY_SLIP_DISTANCE_M: f32 = 1.2;
@@ -822,13 +845,37 @@ pub fn apply_player_recoil(
     recoil_scale: f32,
     obstacles: &[Vec2],
 ) -> f32 {
+    apply_player_recoil_in_terrain(
+        player_pos,
+        impact,
+        recoil_scale,
+        obstacles,
+        &TerrainMap::default(),
+    )
+}
+
+/// Terrain-aware variant of [`apply_player_recoil`] that also collides with static `blocks_movement`
+/// obstacles and clamps to `terrain` bounds.
+pub fn apply_player_recoil_in_terrain(
+    player_pos: &mut Vec2,
+    impact: ImpactPhysics,
+    recoil_scale: f32,
+    obstacles: &[Vec2],
+    terrain: &TerrainMap,
+) -> f32 {
     let recoil_dist = (impact.impulse * PLAYER_RECOIL_FACTOR * recoil_scale).max(0.0);
     if recoil_dist <= 1e-5 {
         return 0.0;
     }
     let start = *player_pos;
     let desired = start - impact.dir_world * recoil_dist;
-    *player_pos = move_with_collision(start, desired, obstacles, MIN_COMBAT_DISTANCE_M);
+    *player_pos = move_with_terrain_collision(
+        start,
+        desired,
+        obstacles,
+        MIN_COMBAT_DISTANCE_M,
+        terrain,
+    );
     start.distance(*player_pos)
 }
 
@@ -1184,25 +1231,38 @@ pub fn clamp_to_arena(pos: Vec2) -> Vec2 {
 }
 
 /// Moves a circle from `start` toward `desired_end` using small sub-steps so it cannot tunnel
-/// through any obstacle in `obstacles`, sliding along obstacle surfaces on glancing contact and
-/// stopping cleanly on head-on contact. Always clamps to arena bounds.
+/// through any entity obstacle in `obstacles`, sliding along obstacle surfaces on glancing contact
+/// and stopping cleanly on head-on contact. Always clamps to open-field arena bounds.
 pub fn move_with_collision(
     start: Vec2,
     desired_end: Vec2,
     obstacles: &[Vec2],
     min_sep: f32,
 ) -> Vec2 {
+    move_with_terrain_collision(start, desired_end, obstacles, min_sep, &TerrainMap::default())
+}
+
+/// Terrain-aware swept circle collision against both fighter bodies (`obstacles`, separated by
+/// `min_sep`) and static `blocks_movement` terrain obstacles (`ENTITY_COLLISION_RADIUS_M`),
+/// clamped to `terrain` bounds.
+pub fn move_with_terrain_collision(
+    start: Vec2,
+    desired_end: Vec2,
+    obstacles: &[Vec2],
+    min_sep: f32,
+    terrain: &TerrainMap,
+) -> Vec2 {
     let total_dx = desired_end.x - start.x;
     let total_dy = desired_end.y - start.y;
     let total_dist = (total_dx * total_dx + total_dy * total_dy).sqrt();
     if total_dist <= f32::EPSILON {
-        return clamp_to_arena(start);
+        return terrain.push_out_of_obstacles(start, ENTITY_COLLISION_RADIUS_M);
     }
 
     let dir_x = total_dx / total_dist;
     let dir_y = total_dy / total_dist;
 
-    // Sub-step size much smaller than min_sep prevents tunneling through obstacles.
+    // Sub-step size much smaller than min_sep / ENTITY_COLLISION_RADIUS_M prevents tunneling.
     const MAX_SUBSTEP_M: f32 = 0.04;
     let steps = ((total_dist / MAX_SUBSTEP_M).ceil() as usize).max(1);
     let step_len = total_dist / (steps as f32);
@@ -1211,8 +1271,8 @@ pub fn move_with_collision(
     for _ in 0..steps {
         let mut next = Vec2::new(cur.x + dir_x * step_len, cur.y + dir_y * step_len);
 
-        // Resolve overlaps against all obstacles (2 passes handle corner wedges cleanly).
-        for _ in 0..2 {
+        // Resolve overlaps against fighter bodies and static terrain obstacles (3 passes handle corners).
+        for _ in 0..3 {
             for &obs in obstacles {
                 let ox = next.x - obs.x;
                 let oy = next.y - obs.y;
@@ -1226,9 +1286,13 @@ pub fn move_with_collision(
                     next = Vec2::new(obs.x + nx * min_sep, obs.y + ny * min_sep);
                 }
             }
+            for rect in &terrain.obstacles {
+                if rect.blocks_movement {
+                    next = rect.push_out_circle(next, ENTITY_COLLISION_RADIUS_M);
+                }
+            }
+            next = terrain.clamp_to_bounds(next);
         }
-
-        next = clamp_to_arena(next);
 
         // If blocked head-on (no forward progress along intended direction), stop moving.
         let moved_x = next.x - cur.x;
@@ -1245,15 +1309,25 @@ pub fn move_with_collision(
 
 /// Enforces `MIN_COMBAT_DISTANCE_M` between the player and every enemy (including `Neutralized`
 /// enemies so fallen bodies remain impassable) as well as between pairs of enemies, clamping all
-/// resulting positions inside the arena bounds.
+/// resulting positions inside open-field arena bounds.
 pub fn enforce_min_separation(player_pos: &mut Vec2, enemies: &mut [Enemy]) {
-    *player_pos = clamp_to_arena(*player_pos);
+    enforce_min_separation_in_terrain(player_pos, enemies, &TerrainMap::default());
+}
+
+/// Terrain-aware variant of [`enforce_min_separation`] that also resolves `blocks_movement`
+/// obstacle overlaps (`ENTITY_COLLISION_RADIUS_M`) and clamps entities to `terrain` bounds.
+pub fn enforce_min_separation_in_terrain(
+    player_pos: &mut Vec2,
+    enemies: &mut [Enemy],
+    terrain: &TerrainMap,
+) {
+    *player_pos = terrain.push_out_of_obstacles(*player_pos, ENTITY_COLLISION_RADIUS_M);
     for e in enemies.iter_mut() {
-        e.pos = clamp_to_arena(e.pos);
+        e.pos = terrain.push_out_of_obstacles(e.pos, ENTITY_COLLISION_RADIUS_M);
     }
 
-    // Multiple relaxation passes resolve multi-body chains cleanly.
-    for _ in 0..4 {
+    // Multiple relaxation passes resolve multi-body chains and wall corners cleanly.
+    for _ in 0..6 {
         // 1. Player vs every enemy (active and neutralized)
         for enemy in enemies.iter_mut() {
             let dx = enemy.pos.x - player_pos.x;
@@ -1267,16 +1341,28 @@ pub fn enforce_min_separation(player_pos: &mut Vec2, enemies: &mut [Enemy]) {
                 };
                 let push = MIN_COMBAT_DISTANCE_M - dist;
                 if enemy.is_active() {
-                    enemy.pos = clamp_to_arena(Vec2::new(
-                        enemy.pos.x + nx * push,
-                        enemy.pos.y + ny * push,
-                    ));
+                    let candidate = terrain.push_out_of_obstacles(
+                        Vec2::new(enemy.pos.x + nx * push, enemy.pos.y + ny * push),
+                        ENTITY_COLLISION_RADIUS_M,
+                    );
+                    enemy.pos = candidate;
+                    // If the enemy was pinned against a wall/obstacle, push the player back to preserve clearance.
+                    let remaining = MIN_COMBAT_DISTANCE_M - player_pos.distance(enemy.pos);
+                    if remaining > 1e-4 {
+                        *player_pos = terrain.push_out_of_obstacles(
+                            Vec2::new(
+                                player_pos.x - nx * remaining,
+                                player_pos.y - ny * remaining,
+                            ),
+                            ENTITY_COLLISION_RADIUS_M,
+                        );
+                    }
                 } else {
                     // Fallen enemy stays put; push the player out instead.
-                    *player_pos = clamp_to_arena(Vec2::new(
-                        player_pos.x - nx * push,
-                        player_pos.y - ny * push,
-                    ));
+                    *player_pos = terrain.push_out_of_obstacles(
+                        Vec2::new(player_pos.x - nx * push, player_pos.y - ny * push),
+                        ENTITY_COLLISION_RADIUS_M,
+                    );
                 }
             }
         }
@@ -1299,31 +1385,37 @@ pub fn enforce_min_separation(player_pos: &mut Vec2, enemies: &mut [Enemy]) {
                     let j_active = enemies[j].is_active();
                     match (i_active, j_active) {
                         (true, false) => {
-                            enemies[i].pos = clamp_to_arena(Vec2::new(
-                                enemies[i].pos.x - nx * push,
-                                enemies[i].pos.y - ny * push,
-                            ));
+                            enemies[i].pos = terrain.push_out_of_obstacles(
+                                Vec2::new(enemies[i].pos.x - nx * push, enemies[i].pos.y - ny * push),
+                                ENTITY_COLLISION_RADIUS_M,
+                            );
                         }
                         (false, true) => {
-                            enemies[j].pos = clamp_to_arena(Vec2::new(
-                                enemies[j].pos.x + nx * push,
-                                enemies[j].pos.y + ny * push,
-                            ));
+                            enemies[j].pos = terrain.push_out_of_obstacles(
+                                Vec2::new(enemies[j].pos.x + nx * push, enemies[j].pos.y + ny * push),
+                                ENTITY_COLLISION_RADIUS_M,
+                            );
                         }
                         _ => {
                             let half = push * 0.5;
-                            enemies[i].pos = clamp_to_arena(Vec2::new(
-                                enemies[i].pos.x - nx * half,
-                                enemies[i].pos.y - ny * half,
-                            ));
-                            enemies[j].pos = clamp_to_arena(Vec2::new(
-                                enemies[j].pos.x + nx * half,
-                                enemies[j].pos.y + ny * half,
-                            ));
+                            enemies[i].pos = terrain.push_out_of_obstacles(
+                                Vec2::new(enemies[i].pos.x - nx * half, enemies[i].pos.y - ny * half),
+                                ENTITY_COLLISION_RADIUS_M,
+                            );
+                            enemies[j].pos = terrain.push_out_of_obstacles(
+                                Vec2::new(enemies[j].pos.x + nx * half, enemies[j].pos.y + ny * half),
+                                ENTITY_COLLISION_RADIUS_M,
+                            );
                         }
                     }
                 }
             }
+        }
+
+        // 3. Ensure terrain obstacle clearance & bounds remain satisfied.
+        *player_pos = terrain.push_out_of_obstacles(*player_pos, ENTITY_COLLISION_RADIUS_M);
+        for e in enemies.iter_mut() {
+            e.pos = terrain.push_out_of_obstacles(e.pos, ENTITY_COLLISION_RADIUS_M);
         }
     }
 }
@@ -1355,8 +1447,112 @@ pub fn can_escape(player: &Player, enemies: &[Enemy]) -> bool {
     })
 }
 
+/// Computes deterministic protracted-fight attrition pressure (`0..=MAX_ATTRITION_LEVEL`).
+///
+/// Returns `0` for `tick <= ATTRITION_GRACE_TICKS` (preserving short-fight balance), then escalates
+/// every `ATTRITION_STEP_TICKS` (accelerating 1.5× when outnumbered by 2+ active opponents).
+pub fn compute_attrition_level(tick: Tick, active_enemy_count: usize) -> u8 {
+    if tick <= ATTRITION_GRACE_TICKS || active_enemy_count == 0 {
+        return 0;
+    }
+    let elapsed = tick - ATTRITION_GRACE_TICKS;
+    let effective = if active_enemy_count >= 2 {
+        elapsed + elapsed / 2
+    } else {
+        elapsed
+    };
+    let level = 1 + (effective / ATTRITION_STEP_TICKS);
+    level.min(u64::from(MAX_ATTRITION_LEVEL)) as u8
+}
+
+/// Returns `true` when `enemy` is active and sufficiently upright/composed to physically block
+/// an escape route (`Knockdown`, `Neutralized`, or `Stagger >= EXIT_BYPASS_STAGGER_TICKS` can be bypassed).
+pub fn enemy_can_block_exit_path(enemy: &Enemy) -> bool {
+    enemy.is_active()
+        && !matches!(
+            enemy.state,
+            EnemyState::Knockdown { .. } | EnemyState::Neutralized
+        )
+        && enemy.stagger_remaining() < EXIT_BYPASS_STAGGER_TICKS
+}
+
+/// Checks whether any active, non-staggered enemy physically obstructs the player's corridor
+/// toward `exit` or guards the exit threshold directly. Returns the nearest blocking enemy's ID.
+pub fn find_exit_blocking_enemy(
+    player_pos: Vec2,
+    enemies: &[Enemy],
+    exit: &ExitZone,
+) -> Option<EntityId> {
+    let seg = exit.center - player_pos;
+    let len_sq = seg.x * seg.x + seg.y * seg.y;
+
+    enemies
+        .iter()
+        .filter(|enemy| {
+            if !enemy_can_block_exit_path(enemy) {
+                return false;
+            }
+            // Directly guarding/occupying the exit doorway itself.
+            if exit.distance_to(enemy.pos) <= EXIT_PATH_BLOCK_RADIUS_M {
+                return true;
+            }
+            // Standing in the forward corridor between player and exit.
+            if len_sq > 1e-6 {
+                let rel = enemy.pos - player_pos;
+                let t_raw = (rel.x * seg.x + rel.y * seg.y) / len_sq;
+                if t_raw > 0.05 && t_raw <= 1.05 {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let closest = player_pos + seg * t;
+                    return enemy.pos.distance(closest) <= EXIT_PATH_BLOCK_RADIUS_M;
+                }
+            }
+            false
+        })
+        .min_by(|a, b| {
+            let da = player_pos.distance(a.pos);
+            let db = player_pos.distance(b.pos);
+            da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|e| e.id)
+}
+
+/// Returns `true` when `player` has physically entered a discovered [`ExitZone`] with no active
+/// enemy obstructing the exit.
+pub fn has_reached_clear_exit(player: &Player, enemies: &[Enemy], terrain: &TerrainMap) -> bool {
+    terrain.exits.iter().any(|exit| {
+        exit.discovered
+            && exit.contains(player.pos)
+            && find_exit_blocking_enemy(player.pos, enemies, exit).is_none()
+    })
+}
+
+/// Terrain-aware escape unlock check:
+/// - On `OpenField` (no spatial exits): retains the legacy simultaneous incapacitation / 4.0m distance rule.
+/// - On terrains with exits (`RoomWithDoor`, `AlleyDeadEnd`): requires reaching a discovered exit
+///   without an active enemy obstructing it (abstract 4m distance escape is disabled).
+pub fn can_escape_in_terrain(player: &Player, enemies: &[Enemy], terrain: &TerrainMap) -> bool {
+    if !terrain.has_exits() {
+        return can_escape(player, enemies);
+    }
+    terrain.exits.iter().any(|exit| {
+        exit.discovered
+            && exit.distance_to(player.pos) <= EXIT_ENTRY_TOLERANCE_M
+            && find_exit_blocking_enemy(player.pos, enemies, exit).is_none()
+    })
+}
+
 /// Evaluates immediate win/loss conditions (excluding explicit `ESCAPE` execution).
 pub fn evaluate_outcome(player: &Player, enemies: &[Enemy]) -> GameOutcome {
+    evaluate_outcome_in_terrain(player, enemies, &TerrainMap::default())
+}
+
+/// Terrain-aware win/loss evaluation: on exit-bearing terrains, reaching a discovered, unobstructed
+/// [`ExitZone`] immediately achieves [`GameOutcome::VictoryEscape`].
+pub fn evaluate_outcome_in_terrain(
+    player: &Player,
+    enemies: &[Enemy],
+    terrain: &TerrainMap,
+) -> GameOutcome {
     if player.hp <= 0 {
         return GameOutcome::DefeatPlayerSubdued;
     }
@@ -1371,6 +1567,10 @@ pub fn evaluate_outcome(player: &Player, enemies: &[Enemy]) -> GameOutcome {
 
     if enemies.iter().all(|e| !e.is_active()) {
         return GameOutcome::VictoryAllNeutralized;
+    }
+
+    if terrain.has_exits() && has_reached_clear_exit(player, enemies, terrain) {
+        return GameOutcome::VictoryEscape;
     }
 
     GameOutcome::Ongoing

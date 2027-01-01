@@ -304,6 +304,10 @@ impl I18n {
                 .replace("{id}", &intruder_id.to_string()),
             PlayerCommand::CommitOriginal => s.cmd_commit_original.clone(),
             PlayerCommand::Disengage => s.cmd_disengage.clone(),
+            PlayerCommand::MoveTowardExit { exit_id } => match self.locale {
+                Locale::Ko => format!("출구 방향으로 이동 (출구 #{exit_id})"),
+                Locale::En => format!("Move Toward Exit #{exit_id}"),
+            },
             PlayerCommand::Escape => s.cmd_escape.clone(),
         }
     }
@@ -355,6 +359,13 @@ impl I18n {
                 .replace("{dir}", self.fmt_direction(*dir))
                 .replace("{ticks}", &remaining_ticks.to_string()),
             PlayerState::TargetSelect => s.player_target_select.clone(),
+            PlayerState::MoveTowardExit {
+                exit_id,
+                remaining_ticks,
+            } => match self.locale {
+                Locale::Ko => format!("출구 #{exit_id} 이동 ({remaining_ticks}틱)"),
+                Locale::En => format!("MOVE TO EXIT #{exit_id} ({remaining_ticks}t)"),
+            },
             PlayerState::Engaging(EngagingState::Approach {
                 target_id,
                 remaining_ticks,
@@ -432,6 +443,10 @@ impl I18n {
             "OBSERVE" => &s.player_observe,
             "TURN_HEAD" => &s.state_code_turn_head,
             "TARGET_SELECT" => &s.player_target_select,
+            "MOVE_TOWARD_EXIT" => match self.locale {
+                Locale::Ko => "출구 이동",
+                Locale::En => "MOVE_TOWARD_EXIT",
+            },
             "APPROACH" => &s.state_code_approach,
             "STRIKE" => &s.state_code_strike,
             "STRIKE_PALM_HEEL" => &s.state_code_palm_heel,
@@ -507,6 +522,37 @@ impl I18n {
                 .replace("{id}", &enemy_id.to_string())
                 .replace("{state}", self.fmt_state_code(state_label))
                 .replace("{hp}", &hp.to_string()),
+            AnomalyKind::OutOfTerrainBounds { entity_id, pos } => match (self.locale, entity_id) {
+                (Locale::Ko, Some(id)) => {
+                    format!("적 #{id} 지형 경계 이탈 ({:.2},{:.2})", pos.x, pos.y)
+                }
+                (Locale::Ko, None) => {
+                    format!("플레이어 지형 경계 이탈 ({:.2},{:.2})", pos.x, pos.y)
+                }
+                (Locale::En, Some(id)) => {
+                    format!("Enemy #{id} out of terrain bounds ({:.2},{:.2})", pos.x, pos.y)
+                }
+                (Locale::En, None) => {
+                    format!("Player out of terrain bounds ({:.2},{:.2})", pos.x, pos.y)
+                }
+            },
+            AnomalyKind::ObstaclePenetration {
+                entity_id,
+                obstacle_id,
+            } => match (self.locale, entity_id) {
+                (Locale::Ko, Some(id)) => {
+                    format!("적 #{id} 장애물 #{obstacle_id} 내부 침투")
+                }
+                (Locale::Ko, None) => {
+                    format!("플레이어 장애물 #{obstacle_id} 내부 침투")
+                }
+                (Locale::En, Some(id)) => {
+                    format!("Enemy #{id} penetrated obstacle #{obstacle_id}")
+                }
+                (Locale::En, None) => {
+                    format!("Player penetrated obstacle #{obstacle_id}")
+                }
+            },
         }
     }
 
@@ -630,6 +676,37 @@ impl I18n {
                 .replace("{res}", &self.fmt_enemy_attack_outcome(*outcome))
                 .replace("{before}", &player_hp_before.to_string())
                 .replace("{after}", &player_hp_after.to_string()),
+            CombatEvent::ExitDiscovered {
+                exit_id,
+                label,
+                distance_m,
+                ..
+            } => match self.locale {
+                Locale::Ko => {
+                    format!("[T{tick_str}] 출구 발견: #{exit_id} {label} ({distance_m:.1}m)")
+                }
+                Locale::En => {
+                    format!("[T{tick_str}] Exit discovered: #{exit_id} {label} ({distance_m:.1}m)")
+                }
+            },
+            CombatEvent::ExitBlocked {
+                exit_id,
+                blocker_enemy_id,
+                distance_m,
+            } => match (self.locale, blocker_enemy_id) {
+                (Locale::Ko, Some(id)) => format!(
+                    "[T{tick_str}] 출구 #{exit_id} 경로 차단 (적 #{id}, 출구 거리 {distance_m:.1}m)"
+                ),
+                (Locale::Ko, None) => format!(
+                    "[T{tick_str}] 출구 #{exit_id} 장애물 차단 (출구 거리 {distance_m:.1}m)"
+                ),
+                (Locale::En, Some(id)) => format!(
+                    "[T{tick_str}] Exit #{exit_id} blocked by Enemy #{id} ({distance_m:.1}m)"
+                ),
+                (Locale::En, None) => format!(
+                    "[T{tick_str}] Exit #{exit_id} blocked by obstacle ({distance_m:.1}m)"
+                ),
+            },
             CombatEvent::DecisionPointTriggered { reason } => s
                 .log_decision
                 .replace("{tick}", &tick_str)
@@ -801,6 +878,10 @@ impl I18n {
             } => s
                 .enemy_res_slipped
                 .replace("{stagger}", &enemy_stagger_ticks.to_string()),
+            EnemyAttackOutcome::BlockedByCover => match self.locale {
+                Locale::Ko => "엄폐물 차단 (사선 가림)".to_string(),
+                Locale::En => "Blocked by cover".to_string(),
+            },
             EnemyAttackOutcome::MissedOutOfRange => s.res_out_of_range.clone(),
         }
     }
@@ -958,6 +1039,22 @@ mod tests {
                 hp: 0,
                 state_label: "STALK".to_string(),
             },
+            AnomalyKind::OutOfTerrainBounds {
+                entity_id: None,
+                pos: Vec2::new(7.5, 0.0),
+            },
+            AnomalyKind::OutOfTerrainBounds {
+                entity_id: Some(2),
+                pos: Vec2::new(-7.5, 1.0),
+            },
+            AnomalyKind::ObstaclePenetration {
+                entity_id: None,
+                obstacle_id: 10,
+            },
+            AnomalyKind::ObstaclePenetration {
+                entity_id: Some(1),
+                obstacle_id: 11,
+            },
         ];
 
         let sample_events = vec![
@@ -1066,6 +1163,30 @@ mod tests {
                 },
                 player_hp_before: 82,
                 player_hp_after: 82,
+            },
+            CombatEvent::EnemyAttackResolved {
+                enemy_id: 3,
+                kind: EnemyAttackKind::Strike,
+                distance_m: 3.5,
+                outcome: EnemyAttackOutcome::BlockedByCover,
+                player_hp_before: 82,
+                player_hp_after: 82,
+            },
+            CombatEvent::ExitDiscovered {
+                exit_id: 1,
+                label: "Exit Door".to_string(),
+                kind: game_core::terrain::ExitKind::Door,
+                distance_m: 3.2,
+            },
+            CombatEvent::ExitBlocked {
+                exit_id: 1,
+                blocker_enemy_id: Some(2),
+                distance_m: 2.1,
+            },
+            CombatEvent::ExitBlocked {
+                exit_id: 1,
+                blocker_enemy_id: None,
+                distance_m: 1.5,
             },
             CombatEvent::DecisionPointTriggered {
                 reason: DecisionPoint::ThirdPartyIntercept { intruder_id: 2 },

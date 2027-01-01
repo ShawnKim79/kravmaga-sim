@@ -1,6 +1,7 @@
 //! Field of View (`±55°`), Blind Spot audio cues, and Body Block occlusion logic.
 
 use crate::state::{EntityId, Vec2};
+use crate::terrain::TerrainMap;
 
 /// Player forward FOV half-angle in degrees (`±55°`, total `110°`).
 pub const FOV_HALF_ANGLE_DEG: f32 = 55.0;
@@ -61,6 +62,22 @@ pub fn classify_fov(player_pos: Vec2, look_angle_deg: f32, target_pos: Vec2) -> 
     }
 }
 
+/// Classifies visibility combining the `±55°` forward FOV cone with terrain line-of-sight (`blocks_los`).
+pub fn classify_fov_with_los(
+    player_pos: Vec2,
+    look_angle_deg: f32,
+    target_pos: Vec2,
+    terrain: &TerrainMap,
+) -> FovVisibility {
+    if classify_fov(player_pos, look_angle_deg, target_pos) == FovVisibility::InFov
+        && terrain.has_line_of_sight(player_pos, target_pos)
+    {
+        FovVisibility::InFov
+    } else {
+        FovVisibility::OutOfFov
+    }
+}
+
 /// Maps an `OUT_OF_FOV` enemy's bearing to Left, Right, or Rear audio sector.
 pub fn audio_sector(player_pos: Vec2, look_angle_deg: f32, target_pos: Vec2) -> AudioSector {
     let bearing = relative_bearing_deg(player_pos, look_angle_deg, target_pos);
@@ -113,5 +130,54 @@ mod tests {
         let b = Vec2::new(3.0, 0.1);
         assert!(is_body_blocked(p, a, b, 15.0));
         assert!(!is_body_blocked(p, b, a, 15.0));
+    }
+
+    #[test]
+    fn classify_fov_with_los_blocks_sight_behind_tall_obstacle_but_not_low_furniture() {
+        use crate::terrain::{ObstacleKind, ObstacleRect, TerrainPreset};
+
+        let pillar = ObstacleRect::new(
+            1,
+            "Pillar",
+            ObstacleKind::Pillar,
+            Vec2::new(1.0, -0.4),
+            Vec2::new(1.8, 0.4),
+            2.4,
+            true,
+            true,
+        );
+        let table = ObstacleRect::new(
+            2,
+            "Table",
+            ObstacleKind::Furniture,
+            Vec2::new(1.0, -0.4),
+            Vec2::new(1.8, 0.4),
+            0.85,
+            true,
+            false,
+        );
+
+        let map_pillar = TerrainMap {
+            preset: TerrainPreset::AlleyDeadEnd,
+            bounds_min: Vec2::new(-5.0, -5.0),
+            bounds_max: Vec2::new(5.0, 5.0),
+            obstacles: vec![pillar],
+            exits: Vec::new(),
+            default_player_pos: Vec2::ZERO,
+            default_player_look_deg: 0.0,
+        };
+        assert_eq!(
+            classify_fov_with_los(Vec2::ZERO, 0.0, Vec2::new(3.0, 0.0), &map_pillar),
+            FovVisibility::OutOfFov
+        );
+
+        let map_table = TerrainMap {
+            obstacles: vec![table],
+            ..map_pillar
+        };
+        assert_eq!(
+            classify_fov_with_los(Vec2::ZERO, 0.0, Vec2::new(3.0, 0.0), &map_table),
+            FovVisibility::InFov
+        );
     }
 }

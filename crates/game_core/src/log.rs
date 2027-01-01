@@ -10,12 +10,17 @@ use crate::state::{
     DefenseState, Enemy, EnemyProfile, EnemyState, EnemyWeapon, EngagingState, EntityId,
     OffenseState, PlayerState, StrikeTechnique, StrikeZone, Tick, Vec2,
 };
+use crate::terrain::{ExitKind, ENTITY_COLLISION_RADIUS_M};
 use crate::timeline::{DecisionPoint, PlayerCommand};
 use crate::SimulationWorld;
 
 /// Floating-point tolerance when checking `MIN_COMBAT_DISTANCE_M` so IEEE-754 rounding
 /// in `enforce_min_separation` does not cause false-positive distance violations.
 pub const MIN_DISTANCE_EPSILON_M: f32 = 1e-4;
+
+/// Floating-point tolerance for terrain bounds and obstacle penetration invariant checks.
+pub const TERRAIN_BOUNDS_EPSILON_M: f32 = 1e-3;
+pub const OBSTACLE_PENETRATION_EPSILON_M: f32 = 0.02;
 
 /// Simulation invariant violations detected before, during, or after a tick/command.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +49,16 @@ pub enum AnomalyKind {
         hp: i32,
         state_label: String,
     },
+    /// Player (`None`) or enemy (`Some(id)`) lies outside the active terrain's `[bounds_min, bounds_max]`.
+    OutOfTerrainBounds {
+        entity_id: Option<EntityId>,
+        pos: Vec2,
+    },
+    /// Player (`None`) or enemy (`Some(id)`) penetrated a solid `blocks_movement` terrain obstacle.
+    ObstaclePenetration {
+        entity_id: Option<EntityId>,
+        obstacle_id: u32,
+    },
 }
 
 impl AnomalyKind {
@@ -55,6 +70,8 @@ impl AnomalyKind {
             AnomalyKind::InvalidHpRange { .. } => "INVALID_HP_RANGE",
             AnomalyKind::NonFiniteSpatialState { .. } => "NON_FINITE_SPATIAL_STATE",
             AnomalyKind::InconsistentNeutralizedState { .. } => "INCONSISTENT_NEUTRALIZED_STATE",
+            AnomalyKind::OutOfTerrainBounds { .. } => "OUT_OF_TERRAIN_BOUNDS",
+            AnomalyKind::ObstaclePenetration { .. } => "OBSTACLE_PENETRATION",
         }
     }
 
@@ -94,6 +111,22 @@ impl AnomalyKind {
             } => format!(
                 "enemy #{enemy_id} state {state_label} inconsistent with HP {hp}"
             ),
+            AnomalyKind::OutOfTerrainBounds {
+                entity_id: Some(id),
+                pos,
+            } => format!("enemy #{id} out of terrain bounds at ({:.2},{:.2})", pos.x, pos.y),
+            AnomalyKind::OutOfTerrainBounds {
+                entity_id: None,
+                pos,
+            } => format!("player out of terrain bounds at ({:.2},{:.2})", pos.x, pos.y),
+            AnomalyKind::ObstaclePenetration {
+                entity_id: Some(id),
+                obstacle_id,
+            } => format!("enemy #{id} penetrated obstacle #{obstacle_id}"),
+            AnomalyKind::ObstaclePenetration {
+                entity_id: None,
+                obstacle_id,
+            } => format!("player penetrated obstacle #{obstacle_id}"),
         }
     }
 }
@@ -120,6 +153,8 @@ pub enum EnemyAttackOutcome {
     SlippedByPlayer {
         enemy_stagger_ticks: u64,
     },
+    /// Ranged firearm line of fire was intercepted by a `blocks_los` terrain obstacle.
+    BlockedByCover,
     MissedOutOfRange,
 }
 
@@ -193,6 +228,19 @@ pub enum CombatEvent {
         player_hp_before: i32,
         player_hp_after: i32,
     },
+    /// Player visually discovered a spatial exit (`IN_FOV` + clear terrain LOS).
+    ExitDiscovered {
+        exit_id: u32,
+        label: String,
+        kind: ExitKind,
+        distance_m: f32,
+    },
+    /// Player's attempt to move toward or enter an exit was blocked by an active enemy or obstacle.
+    ExitBlocked {
+        exit_id: u32,
+        blocker_enemy_id: Option<EntityId>,
+        distance_m: f32,
+    },
     DecisionPointTriggered {
         reason: DecisionPoint,
     },
@@ -245,6 +293,7 @@ impl CombatLogEntry {
             | CombatEvent::PlayerGrappleResolved { .. }
             | CombatEvent::PlayerDisarmResolved { .. }
             | CombatEvent::EnemyAttackResolved { .. } => "COMBAT",
+            CombatEvent::ExitDiscovered { .. } | CombatEvent::ExitBlocked { .. } => "TERRAIN",
             CombatEvent::DecisionPointTriggered { .. } => "DECISION",
             CombatEvent::OutcomeChanged { .. } => "OUTCOME",
             CombatEvent::TickStepped { .. } => "TICK",
@@ -354,6 +403,25 @@ impl CombatLogEntry {
             } => format!(
                 "Enemy{kind:?} #{enemy_id} dist={distance_m:.2}m -> {outcome:?} player_hp={player_hp_before}->{player_hp_after}"
             ),
+            CombatEvent::ExitDiscovered {
+                exit_id,
+                label,
+                kind,
+                distance_m,
+            } => format!(
+                "ExitDiscovered #{exit_id} '{label}' ({}) dist={distance_m:.2}m",
+                kind.label()
+            ),
+            CombatEvent::ExitBlocked {
+                exit_id,
+                blocker_enemy_id,
+                distance_m,
+            } => match blocker_enemy_id {
+                Some(id) => {
+                    format!("ExitBlocked #{exit_id} by enemy #{id} (exit_dist={distance_m:.2}m)")
+                }
+                None => format!("ExitBlocked #{exit_id} by obstacle (exit_dist={distance_m:.2}m)"),
+            },
             CombatEvent::DecisionPointTriggered { reason } => {
                 format!("DecisionPoint {reason:?}")
             }
@@ -536,6 +604,7 @@ pub fn player_state_label(state: &PlayerState) -> &'static str {
         PlayerState::Observe => "OBSERVE",
         PlayerState::TurnHead { .. } => "TURN_HEAD",
         PlayerState::TargetSelect => "TARGET_SELECT",
+        PlayerState::MoveTowardExit { .. } => "MOVE_TOWARD_EXIT",
         PlayerState::Engaging(EngagingState::Approach { .. }) => "APPROACH",
         PlayerState::Engaging(EngagingState::Offense(OffenseState::Strike { .. })) => "STRIKE",
         PlayerState::Engaging(EngagingState::Offense(OffenseState::KravStrike {
@@ -609,6 +678,30 @@ pub fn inspect_world_anomalies(world: &SimulationWorld) -> Vec<AnomalyKind> {
         && world.player.look_angle_deg.is_finite();
     if !player_pos_finite {
         found.push(AnomalyKind::NonFiniteSpatialState { entity_id: None });
+    } else {
+        if !world
+            .terrain
+            .contains_bounds_with_eps(world.player.pos, TERRAIN_BOUNDS_EPSILON_M)
+        {
+            found.push(AnomalyKind::OutOfTerrainBounds {
+                entity_id: None,
+                pos: world.player.pos,
+            });
+        }
+        for obs in &world.terrain.obstacles {
+            if obs.blocks_movement
+                && obs.penetrates_body(
+                    world.player.pos,
+                    ENTITY_COLLISION_RADIUS_M,
+                    OBSTACLE_PENETRATION_EPSILON_M,
+                )
+            {
+                found.push(AnomalyKind::ObstaclePenetration {
+                    entity_id: None,
+                    obstacle_id: obs.id,
+                });
+            }
+        }
     }
 
     if world.player.max_hp <= 0 || world.player.hp < 0 || world.player.hp > world.player.max_hp {
@@ -625,6 +718,30 @@ pub fn inspect_world_anomalies(world: &SimulationWorld) -> Vec<AnomalyKind> {
             found.push(AnomalyKind::NonFiniteSpatialState {
                 entity_id: Some(enemy.id),
             });
+        } else {
+            if !world
+                .terrain
+                .contains_bounds_with_eps(enemy.pos, TERRAIN_BOUNDS_EPSILON_M)
+            {
+                found.push(AnomalyKind::OutOfTerrainBounds {
+                    entity_id: Some(enemy.id),
+                    pos: enemy.pos,
+                });
+            }
+            for obs in &world.terrain.obstacles {
+                if obs.blocks_movement
+                    && obs.penetrates_body(
+                        enemy.pos,
+                        ENTITY_COLLISION_RADIUS_M,
+                        OBSTACLE_PENETRATION_EPSILON_M,
+                    )
+                {
+                    found.push(AnomalyKind::ObstaclePenetration {
+                        entity_id: Some(enemy.id),
+                        obstacle_id: obs.id,
+                    });
+                }
+            }
         }
 
         if enemy.max_hp <= 0 || enemy.hp < 0 || enemy.hp > enemy.max_hp {
@@ -1021,5 +1138,40 @@ mod tests {
         assert!(!jsonl.contains(":NaN"));
         let report_json = world.health_report().to_json();
         assert!(report_json.contains("\"is_healthy\":false"));
+    }
+
+    #[test]
+    fn detects_out_of_terrain_bounds_and_obstacle_penetration_anomalies() {
+        use crate::terrain::TerrainPreset;
+
+        let mut world = SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::RoomWithDoor);
+        assert!(world.is_healthy());
+
+        // Move player outside room bounds (`x > 4.5`) and enemy inside the Dining Table (`0.4..2.2, 1.35..2.35`).
+        world.player.pos = Vec2::new(5.5, 0.0);
+        world.enemies[0].pos = Vec2::new(1.2, 1.8);
+
+        let recorded = world.audit_anomalies();
+        assert!(!recorded.is_empty());
+        assert!(!world.is_healthy());
+
+        assert!(world.anomalies().iter().any(|e| matches!(
+            e.anomaly,
+            Some(AnomalyKind::OutOfTerrainBounds {
+                entity_id: None,
+                ..
+            })
+        )));
+        assert!(world.anomalies().iter().any(|e| matches!(
+            e.anomaly,
+            Some(AnomalyKind::ObstaclePenetration {
+                entity_id: Some(1),
+                obstacle_id: 10,
+            })
+        )));
+
+        let jsonl = world.combat_logs_jsonl();
+        assert!(jsonl.contains("OUT_OF_TERRAIN_BOUNDS"));
+        assert!(jsonl.contains("OBSTACLE_PENETRATION"));
     }
 }

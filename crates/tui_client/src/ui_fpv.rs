@@ -1,7 +1,7 @@
 //! First-person view (`IN_FOV` threats + `OUT_OF_FOV` blind-spot audio radar),
 //! recent combat event & anomaly monitor panel, timeline bar, and branching action menu rendering.
 
-use game_core::fov::{audio_sector, classify_fov, relative_bearing_deg, AudioSector, FovVisibility};
+use game_core::fov::{audio_sector, relative_bearing_deg, AudioSector, FovVisibility};
 use game_core::log::{CombatEvent, CombatLogEntry};
 use game_core::timeline::PlayerCommand;
 use game_core::SimulationWorld;
@@ -195,6 +195,8 @@ pub fn render_log_panel(
                     | CombatEvent::PlayerGrappleResolved { .. }
                     | CombatEvent::PlayerDisarmResolved { .. }
                     | CombatEvent::EnemyAttackResolved { .. }
+                    | CombatEvent::ExitDiscovered { .. }
+                    | CombatEvent::ExitBlocked { .. }
                     | CombatEvent::OutcomeChanged { .. }
             ) {
                 Style::default().fg(Color::Yellow)
@@ -255,7 +257,7 @@ fn build_fpv_summary(world: &SimulationWorld, i18n: &I18n) -> String {
         if !enemy.is_active() {
             continue;
         }
-        match classify_fov(world.player.pos, world.player.look_angle_deg, enemy.pos) {
+        match world.enemy_visibility(enemy) {
             FovVisibility::InFov => {
                 let dist = world.player.pos.distance(enemy.pos);
                 let bearing =
