@@ -1,8 +1,10 @@
 //! First-person view (`IN_FOV` threats + `OUT_OF_FOV` blind-spot audio radar),
 //! recent combat event & anomaly monitor panel, timeline bar, and branching action menu rendering.
 
+use game_core::combat::find_exit_blocking_enemy;
 use game_core::fov::{audio_sector, relative_bearing_deg, AudioSector, FovVisibility};
 use game_core::log::{CombatEvent, CombatLogEntry};
+use game_core::state::Direction as SimDirection;
 use game_core::timeline::PlayerCommand;
 use game_core::SimulationWorld;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -245,6 +247,18 @@ pub fn select_recent_entries(world: &SimulationWorld, limit: usize) -> Vec<&Comb
     source[start..].to_vec()
 }
 
+fn bearing_to_sim_direction(bearing_deg: f32) -> SimDirection {
+    if bearing_deg.abs() <= 45.0 {
+        SimDirection::Front
+    } else if bearing_deg > 45.0 && bearing_deg <= 135.0 {
+        SimDirection::Left
+    } else if bearing_deg < -45.0 && bearing_deg >= -135.0 {
+        SimDirection::Right
+    } else {
+        SimDirection::Back
+    }
+}
+
 fn build_fpv_summary(world: &SimulationWorld, i18n: &I18n) -> String {
     let s = i18n.s();
     let mut lines = Vec::new();
@@ -252,6 +266,52 @@ fn build_fpv_summary(world: &SimulationWorld, i18n: &I18n) -> String {
     let mut right_cues = 0;
     let mut rear_cues = 0;
 
+    // Terrain name, obstacle count, attrition pressure, and exit discovery status
+    lines.push(
+        s.terrain_status_line
+            .replace("{terrain}", i18n.fmt_terrain(world.terrain.preset))
+            .replace("{obstacles}", &world.terrain.obstacles.len().to_string())
+            .replace("{attrition}", &world.attrition_level.to_string()),
+    );
+
+    if !world.terrain.has_exits() {
+        lines.push(s.exit_none.clone());
+    } else {
+        let discovered: Vec<_> = world.terrain.exits.iter().filter(|e| e.discovered).collect();
+        if discovered.is_empty() {
+            // Do not leak exit bearing/distance before visual discovery.
+            lines.push(s.exit_undiscovered.clone());
+        } else {
+            for exit in discovered {
+                let bearing =
+                    relative_bearing_deg(world.player.pos, world.player.look_angle_deg, exit.center);
+                let dir_str = i18n.fmt_direction(bearing_to_sim_direction(bearing));
+                let dist = exit.distance_to(world.player.pos);
+                let kind_str = i18n.fmt_exit_kind(exit.kind);
+                let blocker =
+                    find_exit_blocking_enemy(world.player.pos, &world.enemies, exit, &world.terrain);
+                let line = if let Some(blocker_id) = blocker {
+                    s.exit_discovered_blocked
+                        .replace("{id}", &exit.id.to_string())
+                        .replace("{kind}", kind_str)
+                        .replace("{dir}", dir_str)
+                        .replace("{bearing}", &format!("{bearing:+.0}"))
+                        .replace("{dist}", &format!("{dist:.1}"))
+                        .replace("{blocker}", &blocker_id.to_string())
+                } else {
+                    s.exit_discovered_clear
+                        .replace("{id}", &exit.id.to_string())
+                        .replace("{kind}", kind_str)
+                        .replace("{dir}", dir_str)
+                        .replace("{bearing}", &format!("{bearing:+.0}"))
+                        .replace("{dist}", &format!("{dist:.1}"))
+                };
+                lines.push(line);
+            }
+        }
+    }
+
+    lines.push(String::new());
     lines.push(s.in_fov_header.clone());
     for enemy in &world.enemies {
         if !enemy.is_active() {
@@ -383,5 +443,48 @@ mod tests {
         assert!(en_screen.contains("ANOMALY DETECTED"));
         assert!(en_screen.contains("Min combat distance violation"));
         assert!(en_screen.contains("logs/combat_anomaly.jsonl"));
+    }
+
+    #[test]
+    fn fpv_renders_terrain_exit_discovery_blocking_and_attrition_in_ko_and_en() {
+        use game_core::terrain::TerrainPreset;
+
+        // 1. RoomWithDoor before discovery: shows terrain name & undiscovered prompt without bearing
+        let mut room = SimulationWorld::preset_scenario_with_terrain(2, TerrainPreset::RoomWithDoor);
+        let ko_pre = render_screen_text(&room, Locale::Ko, "logs/room.jsonl");
+        assert!(ko_pre.contains("문이 있는 방"));
+        assert!(ko_pre.contains("출구 미발견"));
+        assert!(!ko_pre.contains("출구 발견"));
+
+        let en_pre = render_screen_text(&room, Locale::En, "logs/room.jsonl");
+        assert!(en_pre.contains("Room with Door"));
+        assert!(en_pre.contains("Undiscovered"));
+        assert!(!en_pre.contains("Exit Found"));
+
+        // 2. Discover exit while clear
+        room.player.look_angle_deg = 180.0;
+        room.enemies[1].pos = Vec2::new(2.0, -1.2);
+        room.update_exit_discovery();
+        let ko_clear = render_screen_text(&room, Locale::Ko, "logs/room.jsonl");
+        assert!(ko_clear.contains("출구 발견") && ko_clear.contains("경로 열림"));
+        let en_clear = render_screen_text(&room, Locale::En, "logs/room.jsonl");
+        assert!(en_clear.contains("Exit Found") && en_clear.contains("Path Clear"));
+
+        // 3. AlleyDeadEnd with enemy blocking + attrition Lv.3
+        let mut alley = SimulationWorld::preset_scenario_with_terrain(2, TerrainPreset::AlleyDeadEnd);
+        alley.player.pos = Vec2::new(-3.0, 0.0);
+        alley.player.look_angle_deg = 0.0;
+        alley.enemies[0].pos = Vec2::new(0.5, 0.0);
+        alley.attrition_level = 3;
+        alley.update_exit_discovery();
+        let ko_blk = render_screen_text(&alley, Locale::Ko, "logs/alley.jsonl");
+        assert!(ko_blk.contains("막다른 골목 길"));
+        assert!(ko_blk.contains("적 #1 차단 중"));
+        assert!(ko_blk.contains("Lv.3/4"));
+
+        let en_blk = render_screen_text(&alley, Locale::En, "logs/alley.jsonl");
+        assert!(en_blk.contains("Dead-End Alley"));
+        assert!(en_blk.contains("Blocked by Enemy #1"));
+        assert!(en_blk.contains("Lv.3/4"));
     }
 }

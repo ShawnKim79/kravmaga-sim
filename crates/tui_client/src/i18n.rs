@@ -11,6 +11,7 @@ use game_core::state::{
     CombatStyle, DefenseState, Direction, EnemyRole, EnemyState, EnemyWeapon, EngagingState,
     OffenseState, PlayerState, SkillTier, StrikeTechnique, StrikeZone,
 };
+use game_core::terrain::{ExitKind, TerrainPreset};
 use game_core::timeline::{DecisionPoint, PlayerCommand};
 use serde::Deserialize;
 
@@ -45,6 +46,18 @@ pub struct LocaleStrings {
     pub fpv_title: String,
     pub timeline_title: String,
     pub menu_title: String,
+    pub terrain_open: String,
+    pub terrain_room: String,
+    pub terrain_alley: String,
+    pub terrain_status_line: String,
+    pub exit_none: String,
+    pub exit_undiscovered: String,
+    pub exit_discovered_clear: String,
+    pub exit_discovered_blocked: String,
+    pub exit_kind_door: String,
+    pub exit_kind_street: String,
+    pub replay_terrain_line: String,
+    pub replay_map_legend: String,
     pub in_fov_header: String,
     pub blind_radar_line: String,
     pub recent_cues_prefix: String,
@@ -214,6 +227,23 @@ impl I18n {
             Direction::Right => &s.dir_right,
             Direction::Back => &s.dir_back,
             Direction::Front => &s.dir_front,
+        }
+    }
+
+    pub fn fmt_terrain(&self, preset: TerrainPreset) -> &str {
+        let s = self.s();
+        match preset {
+            TerrainPreset::OpenField => &s.terrain_open,
+            TerrainPreset::RoomWithDoor => &s.terrain_room,
+            TerrainPreset::AlleyDeadEnd => &s.terrain_alley,
+        }
+    }
+
+    pub fn fmt_exit_kind(&self, kind: ExitKind) -> &str {
+        let s = self.s();
+        match kind {
+            ExitKind::Door => &s.exit_kind_door,
+            ExitKind::StreetEnd => &s.exit_kind_street,
         }
     }
 
@@ -939,6 +969,14 @@ mod tests {
         assert!(ko.health_status_anomaly.contains("이상"));
         assert!(en.log_file_path_line.contains("{path}"));
         assert!(ko.log_file_path_line.contains("{path}"));
+        assert_eq!(en.terrain_open, "Open Field");
+        assert_eq!(ko.terrain_open, "개활지");
+        assert_eq!(en.terrain_room, "Room with Door");
+        assert_eq!(ko.terrain_room, "문이 있는 방");
+        assert_eq!(en.terrain_alley, "Dead-End Alley");
+        assert_eq!(ko.terrain_alley, "막다른 골목 길");
+        assert!(en.exit_undiscovered.contains("Undiscovered"));
+        assert!(ko.exit_undiscovered.contains("출구 미발견"));
     }
 
     #[test]

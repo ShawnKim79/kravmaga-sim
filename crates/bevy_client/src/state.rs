@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bevy::prelude::*;
-use game_core::combat::GameOutcome;
+use game_core::combat::{find_exit_blocking_enemy, GameOutcome, EXIT_PATH_BLOCK_RADIUS_M};
 use game_core::fov::{audio_sector, relative_bearing_deg, AudioSector, BlindSpotCue, FovVisibility};
 use game_core::log::{AnomalyKind, CombatEvent, CombatHealthReport};
 use game_core::replay::{ReplayBuffer, ReplayFrame};
@@ -12,6 +12,7 @@ use game_core::state::{
     CombatStyle, Direction, EnemyProfile, EnemyRole, EnemyState, EnemyWeapon, EntityId, Player,
     PlayerState, SkillTier, StrikeTechnique, StrikeZone, Vec2 as SimVec2,
 };
+use game_core::terrain::{ExitKind, ExitZone, TerrainMap, TerrainPreset};
 use game_core::timeline::{DecisionPoint, PlayerCommand, TICKS_PER_SECOND};
 use game_core::SimulationWorld;
 
@@ -391,6 +392,7 @@ pub struct ClientState {
     pub phase: AppPhase,
     pub world: SimulationWorld,
     pub enemy_count_preset: usize,
+    pub terrain_preset: TerrainPreset,
     pub selected_idx: usize,
     pub live_camera: LiveCameraMode,
     pub locale: UiLocale,
@@ -416,10 +418,12 @@ impl ClientState {
     pub fn from_world(world: SimulationWorld) -> Self {
         let is_replay = world.outcome != GameOutcome::Ongoing;
         let enemy_count_preset = world.enemies.len().clamp(1, 3);
+        let terrain_preset = world.terrain.preset;
         Self {
             phase: AppPhase::Playing,
             world,
             enemy_count_preset,
+            terrain_preset,
             selected_idx: 0,
             live_camera: LiveCameraMode::ThirdPerson,
             locale: UiLocale::Ko,
@@ -443,15 +447,46 @@ impl ClientState {
     pub fn select_title_preset(&mut self, count: usize) {
         let clamped = count.clamp(1, 3);
         self.enemy_count_preset = clamped;
-        self.world = SimulationWorld::preset_scenario(clamped);
+        self.world = SimulationWorld::preset_scenario_with_terrain(clamped, self.terrain_preset);
         self.selected_idx = 0;
         self.replay.reset();
         self.snap_visuals = true;
         self.was_replay_mode = false;
     }
 
+    pub fn select_title_terrain(&mut self, preset: TerrainPreset) {
+        self.terrain_preset = preset;
+        self.world =
+            SimulationWorld::preset_scenario_with_terrain(self.enemy_count_preset, preset);
+        self.selected_idx = 0;
+        self.replay.reset();
+        self.snap_visuals = true;
+        self.was_replay_mode = false;
+    }
+
+    pub fn cycle_terrain_preset(&mut self) {
+        let next = next_terrain_preset(self.terrain_preset);
+        if self.is_title_phase() {
+            self.select_title_terrain(next);
+        } else {
+            self.restart_with_terrain(next);
+        }
+    }
+
+    pub fn cycle_terrain_preset_prev(&mut self) {
+        let prev = prev_terrain_preset(self.terrain_preset);
+        if self.is_title_phase() {
+            self.select_title_terrain(prev);
+        } else {
+            self.restart_with_terrain(prev);
+        }
+    }
+
     pub fn start_combat_from_title(&mut self) {
-        self.world = SimulationWorld::preset_scenario(self.enemy_count_preset);
+        self.world = SimulationWorld::preset_scenario_with_terrain(
+            self.enemy_count_preset,
+            self.terrain_preset,
+        );
         self.phase = AppPhase::Playing;
         self.selected_idx = 0;
         self.replay.reset();
@@ -464,7 +499,10 @@ impl ClientState {
 
     pub fn return_to_title(&mut self) {
         self.phase = AppPhase::Title;
-        self.world = SimulationWorld::preset_scenario(self.enemy_count_preset);
+        self.world = SimulationWorld::preset_scenario_with_terrain(
+            self.enemy_count_preset,
+            self.terrain_preset,
+        );
         self.selected_idx = 0;
         self.replay.reset();
         self.rts_paused = false;
@@ -478,7 +516,21 @@ impl ClientState {
         let clamped = count.clamp(1, 3);
         self.enemy_count_preset = clamped;
         self.phase = AppPhase::Playing;
-        self.world = SimulationWorld::preset_scenario(clamped);
+        self.world = SimulationWorld::preset_scenario_with_terrain(clamped, self.terrain_preset);
+        self.selected_idx = 0;
+        self.replay.reset();
+        self.rts_paused = false;
+        self.rts_tick_accum_s = 0.0;
+        self.last_interrupt = None;
+        self.snap_visuals = true;
+        self.was_replay_mode = false;
+    }
+
+    pub fn restart_with_terrain(&mut self, preset: TerrainPreset) {
+        self.terrain_preset = preset;
+        self.phase = AppPhase::Playing;
+        self.world =
+            SimulationWorld::preset_scenario_with_terrain(self.enemy_count_preset, preset);
         self.selected_idx = 0;
         self.replay.reset();
         self.rts_paused = false;
@@ -886,6 +938,19 @@ pub struct VisibleEnemySummary {
     pub is_target: bool,
 }
 
+/// Spatial exit status summary for HUD display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExitHudSummary {
+    pub id: u32,
+    pub label: String,
+    pub kind: ExitKind,
+    pub discovered: bool,
+    pub distance_m: f32,
+    pub bearing_deg: f32,
+    pub direction: Direction,
+    pub blocker_enemy_id: Option<EntityId>,
+}
+
 /// Pure, deterministic HUD state snapshot derived from [`SimulationWorld`] (unit-testable without UI).
 #[derive(Debug, Clone)]
 pub struct HudSnapshot {
@@ -894,6 +959,11 @@ pub struct HudSnapshot {
     pub player_max_hp: i32,
     pub player_pos: SimVec2,
     pub look_angle_deg: f32,
+    pub terrain_preset: TerrainPreset,
+    pub has_exits: bool,
+    pub exits: Vec<ExitHudSummary>,
+    pub attrition_level: u8,
+    pub outcome: GameOutcome,
     pub escape_unlocked: bool,
     pub is_healthy: bool,
     pub health_report: CombatHealthReport,
@@ -954,6 +1024,31 @@ impl HudSnapshot {
             blind.cue_descriptions.push(format_blind_cue(cue, locale));
         }
 
+        let exits = world
+            .terrain
+            .exits
+            .iter()
+            .map(|exit| {
+                let bearing_deg =
+                    relative_bearing_deg(world.player.pos, world.player.look_angle_deg, exit.center);
+                let blocker_enemy_id = if exit.discovered {
+                    find_exit_blocking_enemy(world.player.pos, &world.enemies, exit, &world.terrain)
+                } else {
+                    None
+                };
+                ExitHudSummary {
+                    id: exit.id,
+                    label: exit.label.clone(),
+                    kind: exit.kind,
+                    discovered: exit.discovered,
+                    distance_m: exit.distance_to(world.player.pos),
+                    bearing_deg,
+                    direction: relative_direction_from_bearing(bearing_deg),
+                    blocker_enemy_id,
+                }
+            })
+            .collect();
+
         let is_healthy = world.is_healthy();
         let health_report = world.health_report();
 
@@ -971,6 +1066,11 @@ impl HudSnapshot {
             player_max_hp: world.player.max_hp,
             player_pos: world.player.pos,
             look_angle_deg: world.player.look_angle_deg,
+            terrain_preset: world.terrain.preset,
+            has_exits: world.terrain.has_exits(),
+            exits,
+            attrition_level: world.attrition_level,
+            outcome: world.outcome,
             escape_unlocked: world.is_escape_unlocked(),
             is_healthy,
             health_report,
@@ -979,6 +1079,264 @@ impl HudSnapshot {
             recent_logs,
         }
     }
+}
+
+/// Cycles terrain presets in canonical order: `OpenField -> RoomWithDoor -> AlleyDeadEnd -> OpenField`.
+pub const fn next_terrain_preset(preset: TerrainPreset) -> TerrainPreset {
+    match preset {
+        TerrainPreset::OpenField => TerrainPreset::RoomWithDoor,
+        TerrainPreset::RoomWithDoor => TerrainPreset::AlleyDeadEnd,
+        TerrainPreset::AlleyDeadEnd => TerrainPreset::OpenField,
+    }
+}
+
+/// Cycles terrain presets in reverse order: `OpenField -> AlleyDeadEnd -> RoomWithDoor -> OpenField`.
+pub const fn prev_terrain_preset(preset: TerrainPreset) -> TerrainPreset {
+    match preset {
+        TerrainPreset::OpenField => TerrainPreset::AlleyDeadEnd,
+        TerrainPreset::RoomWithDoor => TerrainPreset::OpenField,
+        TerrainPreset::AlleyDeadEnd => TerrainPreset::RoomWithDoor,
+    }
+}
+
+/// Converts a signed relative bearing in `[-180, 180]` degrees into a cardinal [`Direction`].
+pub fn relative_direction_from_bearing(bearing_deg: f32) -> Direction {
+    if bearing_deg.abs() <= 45.0 {
+        Direction::Front
+    } else if bearing_deg > 45.0 && bearing_deg <= 135.0 {
+        Direction::Left
+    } else if bearing_deg < -45.0 && bearing_deg >= -135.0 {
+        Direction::Right
+    } else {
+        Direction::Back
+    }
+}
+
+/// Outward escape direction for an [`ExitZone`] touching a terrain boundary edge, matching
+/// `game_core::combat::find_exit_blocking_enemy`.
+fn exit_escape_direction(exit: &ExitZone, terrain: &TerrainMap) -> Option<SimVec2> {
+    let min = exit.min();
+    let max = exit.max();
+    const EDGE_EPS: f32 = 0.05;
+    let mut dir = SimVec2::ZERO;
+    if min.x <= terrain.bounds_min.x + EDGE_EPS {
+        dir.x -= 1.0;
+    }
+    if max.x >= terrain.bounds_max.x - EDGE_EPS {
+        dir.x += 1.0;
+    }
+    if min.y <= terrain.bounds_min.y + EDGE_EPS {
+        dir.y -= 1.0;
+    }
+    if max.y >= terrain.bounds_max.y - EDGE_EPS {
+        dir.y += 1.0;
+    }
+    if dir.length() > 1e-4 {
+        Some(dir.normalize_or_x())
+    } else {
+        None
+    }
+}
+
+/// Checks whether an active, upright enemy in a [`ReplayFrame`] blocks the player's corridor
+/// to `exit` on `terrain` (used to sync 3D exit warning highlights and replay HUD), mirroring
+/// `game_core::combat::find_exit_blocking_enemy` including trailing-pursuer exclusion inside
+/// boundary exits (`forward_proj >= -0.10`).
+pub fn find_replay_exit_blocking_enemy(
+    frame: &ReplayFrame,
+    exit: &ExitZone,
+    terrain: &TerrainMap,
+) -> Option<EntityId> {
+    let player_pos = frame.player_pos;
+    let entry_point = exit.closest_point(player_pos);
+    let inside_exit = exit.contains(player_pos);
+    let escape_dir = exit_escape_direction(exit, terrain);
+    let seg = entry_point - player_pos;
+    let len_sq = seg.x * seg.x + seg.y * seg.y;
+
+    frame
+        .enemies
+        .iter()
+        .filter(|enemy| {
+            if enemy.hp <= 0 {
+                return false;
+            }
+            if matches!(
+                enemy.state_label.as_str(),
+                "NEUTRALIZED" | "KNOCKDOWN"
+            ) || enemy.state_label.starts_with("STAGGER")
+            {
+                return false;
+            }
+            if inside_exit {
+                if enemy.pos.distance(player_pos) > EXIT_PATH_BLOCK_RADIUS_M {
+                    return false;
+                }
+                if !terrain.has_line_of_sight(player_pos, enemy.pos) {
+                    return false;
+                }
+                if let Some(dir) = escape_dir {
+                    let rel = enemy.pos - player_pos;
+                    let forward_proj = rel.x * dir.x + rel.y * dir.y;
+                    return forward_proj >= -0.10;
+                }
+                return true;
+            }
+            if len_sq > 1e-6 {
+                let rel = enemy.pos - player_pos;
+                let dot = rel.x * seg.x + rel.y * seg.y;
+                if dot <= 0.0 {
+                    return false;
+                }
+                let t_raw = dot / len_sq;
+                let t = t_raw.clamp(0.0, 1.0);
+                let closest = player_pos + seg * t;
+                let blocks_corridor = t_raw > 0.05
+                    && enemy.pos.distance(closest) <= EXIT_PATH_BLOCK_RADIUS_M
+                    && terrain.has_line_of_sight(enemy.pos, closest);
+                let blocks_entry = enemy.pos.distance(entry_point) <= EXIT_PATH_BLOCK_RADIUS_M
+                    && terrain.has_line_of_sight(enemy.pos, entry_point);
+                return blocks_corridor || blocks_entry;
+            }
+            enemy.pos.distance(entry_point) <= EXIT_PATH_BLOCK_RADIUS_M
+                && terrain.has_line_of_sight(enemy.pos, entry_point)
+        })
+        .min_by(|a, b| {
+            player_pos
+                .distance(a.pos)
+                .total_cmp(&player_pos.distance(b.pos))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|e| e.id)
+}
+
+pub fn format_terrain_preset(preset: TerrainPreset, locale: UiLocale) -> &'static str {
+    match (locale, preset) {
+        (UiLocale::Ko, TerrainPreset::OpenField) => "개활지",
+        (UiLocale::Ko, TerrainPreset::RoomWithDoor) => "문이 있는 방",
+        (UiLocale::Ko, TerrainPreset::AlleyDeadEnd) => "막다른 골목 길",
+        (UiLocale::En, TerrainPreset::OpenField) => "Open Field",
+        (UiLocale::En, TerrainPreset::RoomWithDoor) => "Room with Door",
+        (UiLocale::En, TerrainPreset::AlleyDeadEnd) => "Dead-End Alley",
+    }
+}
+
+pub fn format_terrain_short(preset: TerrainPreset, locale: UiLocale) -> &'static str {
+    match (locale, preset) {
+        (UiLocale::Ko, TerrainPreset::OpenField) => "개활지",
+        (UiLocale::Ko, TerrainPreset::RoomWithDoor) => "방/문",
+        (UiLocale::Ko, TerrainPreset::AlleyDeadEnd) => "골목길",
+        (UiLocale::En, TerrainPreset::OpenField) => "Open",
+        (UiLocale::En, TerrainPreset::RoomWithDoor) => "Room",
+        (UiLocale::En, TerrainPreset::AlleyDeadEnd) => "Alley",
+    }
+}
+
+pub fn format_terrain_objective(preset: TerrainPreset, locale: UiLocale) -> &'static str {
+    match (locale, preset) {
+        (UiLocale::Ko, TerrainPreset::OpenField) => {
+            "목표: 전원 제압 또는 동시 무력화·4.0m 이탈 (ESCAPE)"
+        }
+        (UiLocale::Ko, TerrainPreset::RoomWithDoor) => {
+            "목표: 출구 문 탐색 → 경로 확보 후 문으로 탈출 (또는 전원 제압)"
+        }
+        (UiLocale::Ko, TerrainPreset::AlleyDeadEnd) => {
+            "목표: 골목 출구 탐색 → 좁은 통로 돌파 후 길 끝 탈출 (또는 전원 제압)"
+        }
+        (UiLocale::En, TerrainPreset::OpenField) => {
+            "Goal: Neutralize all or open 4.0m / simultaneous ESCAPE window"
+        }
+        (UiLocale::En, TerrainPreset::RoomWithDoor) => {
+            "Goal: Locate Exit Door -> clear blockers & escape through door"
+        }
+        (UiLocale::En, TerrainPreset::AlleyDeadEnd) => {
+            "Goal: Locate Alley Street Exit -> break through & escape"
+        }
+    }
+}
+
+pub fn format_exit_kind(kind: ExitKind, locale: UiLocale) -> &'static str {
+    match (locale, kind) {
+        (UiLocale::Ko, ExitKind::Door) => "출구 문",
+        (UiLocale::Ko, ExitKind::StreetEnd) => "골목 끝 출구",
+        (UiLocale::En, ExitKind::Door) => "Exit Door",
+        (UiLocale::En, ExitKind::StreetEnd) => "Alley Exit",
+    }
+}
+
+/// Formats the live HUD terrain & exit guidance panel text without leaking undiscovered exit bearings.
+pub fn format_terrain_exit_hud(snap: &HudSnapshot, locale: UiLocale) -> String {
+    let mut lines = Vec::new();
+    let terrain_name = format_terrain_preset(snap.terrain_preset, locale);
+    let objective = format_terrain_objective(snap.terrain_preset, locale);
+    match locale {
+        UiLocale::Ko => lines.push(format!("지형: {terrain_name}  |  {objective}")),
+        UiLocale::En => lines.push(format!("Terrain: {terrain_name}  |  {objective}")),
+    }
+
+    if snap.outcome == GameOutcome::VictoryEscape {
+        lines.push(match locale {
+            UiLocale::Ko => "★ 출구 탈출 성공! 안전한 이탈 경로를 확보했습니다.".to_string(),
+            UiLocale::En => "★ ESCAPE VICTORY! Safely exited the hazard zone.".to_string(),
+        });
+    } else if snap.has_exits {
+        let discovered: Vec<&ExitHudSummary> = snap.exits.iter().filter(|e| e.discovered).collect();
+        if discovered.is_empty() {
+            // Never reveal direction, angle, or distance before the exit is visually spotted.
+            lines.push(match locale {
+                UiLocale::Ko => "출구 미발견 — 시선을 돌려 출구를 찾으세요".to_string(),
+                UiLocale::En => "Exit undiscovered — Turn head to locate the exit".to_string(),
+            });
+        } else {
+            for exit in discovered {
+                let dir_text = format_direction(exit.direction, locale);
+                let kind_text = format_exit_kind(exit.kind, locale);
+                let path_status = match (locale, exit.blocker_enemy_id) {
+                    (UiLocale::Ko, Some(id)) => format!("적 #{id} 차단 중"),
+                    (UiLocale::Ko, None) => "경로 열림".to_string(),
+                    (UiLocale::En, Some(id)) => format!("Blocked by Enemy #{id}"),
+                    (UiLocale::En, None) => "Path Clear".to_string(),
+                };
+                let cmd_hint = match (locale, exit.blocker_enemy_id) {
+                    (UiLocale::Ko, Some(_)) => "적 제압/경직 후 출구 이동",
+                    (UiLocale::Ko, None) => "명령: 출구 이동 (MoveTowardExit)",
+                    (UiLocale::En, Some(_)) => "Stagger/clear blocker to exit",
+                    (UiLocale::En, None) => "Cmd: MoveTowardExit",
+                };
+                lines.push(match locale {
+                    UiLocale::Ko => format!(
+                        "출구 발견 [{kind_text}]: {dir_text} ({:+.0}°) · {:.1}m · {path_status} | {cmd_hint}",
+                        exit.bearing_deg, exit.distance_m
+                    ),
+                    UiLocale::En => format!(
+                        "Exit Found [{kind_text}]: {dir_text} ({:+.0}°) · {:.1}m · {path_status} | {cmd_hint}",
+                        exit.bearing_deg, exit.distance_m
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(attrition) = format_attrition_status(snap.attrition_level, locale) {
+        lines.push(attrition);
+    }
+
+    lines.join("\n")
+}
+
+/// Formats protracted-fight attrition pressure (`level > 0`), returning `None` when `0`.
+pub fn format_attrition_status(attrition_level: u8, locale: UiLocale) -> Option<String> {
+    if attrition_level == 0 {
+        return None;
+    }
+    Some(match locale {
+        UiLocale::Ko => format!(
+            "▲ 장기전 압박 Lv.{attrition_level}/4 — 스태미나·방어 부담 증가, 신속한 이탈 권장"
+        ),
+        UiLocale::En => format!(
+            "▲ Protracted Attrition Lv.{attrition_level}/4 — Rising fatigue/pressure, escape advised"
+        ),
+    })
 }
 
 pub fn format_combat_style(style: CombatStyle, locale: UiLocale) -> &'static str {

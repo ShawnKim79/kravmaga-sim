@@ -9,9 +9,13 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::math::Isometry3d;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use game_core::combat::{CLOSE_COMBAT_RANGE_M, ESCAPE_DISTANCE_M, GRAPPLE_RANGE_M, MELEE_RANGE_M};
+use game_core::combat::{
+    find_exit_blocking_enemy, CLOSE_COMBAT_RANGE_M, ESCAPE_DISTANCE_M, GRAPPLE_RANGE_M,
+    MELEE_RANGE_M,
+};
 use game_core::fov::FOV_HALF_ANGLE_DEG;
 use game_core::state::{Enemy, EnemyProfile, EnemyWeapon, EntityId, ImpactPhysics, Vec2 as SimVec2};
+use game_core::terrain::{ExitKind, ExitZone, ObstacleKind, ObstacleRect, TerrainMap, TerrainPreset};
 
 use crate::coords::{
     facing_quat_from_sim, first_person_camera_transform, forward_dir_from_look_deg,
@@ -21,7 +25,7 @@ use crate::coords::{
 };
 use crate::model::{
     apply_action_reaction_physics, apply_idle_combat_rhythm, apply_locomotion_gait,
-    collapse_pose_for_progress, enemy_hand_shape_for_profile_state_label,
+    build_lofted_prism, collapse_pose_for_progress, enemy_hand_shape_for_profile_state_label,
     enemy_pose_for_profile_action_phase, getup_pose_for_progress,
     player_hand_shape_for_state_label, player_pose_for_state_label,
     player_state_color_from_label, pose_and_style_for_enemy_profile_state,
@@ -33,7 +37,10 @@ use crate::model::{
     PlayerElbowJoint, PlayerHandVisual, PlayerHeadJoint, PlayerHipJoint, PlayerKneeJoint,
     PlayerPosePivot, PlayerTorsoJoint, PlayerVisualRoot,
 };
-use crate::state::{ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode, UiLocale};
+use crate::state::{
+    find_replay_exit_blocking_enemy, ClientState, HudSnapshot, LiveCameraMode, ReplayCameraMode,
+    UiLocale,
+};
 
 /// Marker for the primary 3D scene camera (`Camera3d`).
 #[derive(Component, Debug, Clone, Copy)]
@@ -42,6 +49,1090 @@ pub struct MainSceneCamera;
 /// Anchor entity centered at the player's ground coordinate carrying 3D distance ring meshes.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct RangeRingAnchor;
+
+/// Root entity owning all spawned 3D visuals for the active [`TerrainMap`]
+/// (floor slab, perimeter landmarks, obstacles, exit structures, and exit tactical highlights).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TerrainVisualRoot {
+    pub preset: TerrainPreset,
+}
+
+/// Marker on each spawned 3D obstacle group (`Wall`, `Furniture`, `Pillar`) mapped from `TerrainMap.obstacles`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TerrainObstacleVisual {
+    pub obstacle_id: u32,
+    pub kind: ObstacleKind,
+}
+
+/// Marker on each spawned 3D physical exit structure (`Door`, `StreetEnd`) mapped from `TerrainMap.exits`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TerrainExitVisual {
+    pub exit_id: u32,
+    pub kind: ExitKind,
+}
+
+/// Visual highlight state of an exit zone's floor marker and overhead beacon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitHighlightState {
+    /// Physical doorway / open alley end is visible in 3D, but tactical neon highlights remain off.
+    Undiscovered,
+    /// Exit has been spotted and the path is clear (emerald escape signal).
+    DiscoveredClear,
+    /// Exit has been spotted, but an active enemy is obstructing the escape corridor (orange-red warning).
+    DiscoveredBlocked,
+}
+
+/// Dynamic highlight material handle attached to each exit's tactical floor zone or beacon.
+#[derive(Component, Debug, Clone)]
+pub struct TerrainExitHighlight {
+    pub exit_id: u32,
+    pub material: Handle<StandardMaterial>,
+    pub is_beacon: bool,
+    pub state: ExitHighlightState,
+}
+
+/// Structural layout signature of a [`TerrainMap`] (ignoring mutable `exit.discovered` flags)
+/// so static 3D geometry is respawned only when the terrain layout itself changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerrainLayoutSignature {
+    pub preset: TerrainPreset,
+    pub bounds_mm: [i32; 4],
+    pub obstacles: Vec<(u32, u8, [i32; 5])>,
+    pub exits: Vec<(u32, u8, [i32; 4])>,
+}
+
+impl TerrainLayoutSignature {
+    pub fn from_terrain(terrain: &TerrainMap) -> Self {
+        let q = |v: f32| (v * 1000.0).round() as i32;
+        let obstacles = terrain
+            .obstacles
+            .iter()
+            .map(|o| {
+                let kind_code = match o.kind {
+                    ObstacleKind::Wall => 0,
+                    ObstacleKind::Furniture => 1,
+                    ObstacleKind::Pillar => 2,
+                };
+                (
+                    o.id,
+                    kind_code,
+                    [q(o.min.x), q(o.min.y), q(o.max.x), q(o.max.y), q(o.height_m)],
+                )
+            })
+            .collect();
+        let exits = terrain
+            .exits
+            .iter()
+            .map(|e| {
+                let kind_code = match e.kind {
+                    ExitKind::Door => 0,
+                    ExitKind::StreetEnd => 1,
+                };
+                (
+                    e.id,
+                    kind_code,
+                    [
+                        q(e.center.x),
+                        q(e.center.y),
+                        q(e.half_extents.x),
+                        q(e.half_extents.y),
+                    ],
+                )
+            })
+            .collect();
+        Self {
+            preset: terrain.preset,
+            bounds_mm: [
+                q(terrain.bounds_min.x),
+                q(terrain.bounds_min.y),
+                q(terrain.bounds_max.x),
+                q(terrain.bounds_max.y),
+            ],
+            obstacles,
+            exits,
+        }
+    }
+}
+
+/// Resource tracking which [`TerrainLayoutSignature`] is currently spawned in the 3D scene.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct ActiveTerrainScene {
+    pub signature: Option<TerrainLayoutSignature>,
+}
+
+/// Builds an angular VF1-style flat-shaded cuboid mesh using
+/// `Mesh::duplicate_vertices()` and `Mesh::compute_flat_normals()`.
+pub fn build_flat_shaded_cuboid(width_x: f32, height_y: f32, depth_z: f32) -> Mesh {
+    let mut mesh = Cuboid::new(width_x.max(0.01), height_y.max(0.01), depth_z.max(0.01))
+        .mesh()
+        .build();
+    mesh.duplicate_vertices();
+    mesh.compute_flat_normals();
+    mesh
+}
+
+/// Returns `(base_color, emissive)` for an exit highlight mesh given its discovery/blocking state.
+pub fn exit_highlight_colors(
+    state: ExitHighlightState,
+    is_beacon: bool,
+) -> (Color, bevy::color::LinearRgba) {
+    match (state, is_beacon) {
+        (ExitHighlightState::Undiscovered, false) => (
+            Color::srgba(0.28, 0.32, 0.38, 0.14),
+            bevy::color::LinearRgba::BLACK,
+        ),
+        (ExitHighlightState::Undiscovered, true) => (
+            Color::srgb(0.26, 0.30, 0.36),
+            bevy::color::LinearRgba::BLACK,
+        ),
+        (ExitHighlightState::DiscoveredClear, false) => (
+            Color::srgba(0.14, 0.94, 0.54, 0.56),
+            bevy::color::LinearRgba::rgb(0.10, 0.85, 0.42),
+        ),
+        (ExitHighlightState::DiscoveredClear, true) => (
+            Color::srgb(0.20, 1.0, 0.60),
+            bevy::color::LinearRgba::rgb(0.26, 1.70, 0.72),
+        ),
+        (ExitHighlightState::DiscoveredBlocked, false) => (
+            Color::srgba(0.98, 0.34, 0.14, 0.62),
+            bevy::color::LinearRgba::rgb(0.96, 0.24, 0.06),
+        ),
+        (ExitHighlightState::DiscoveredBlocked, true) => (
+            Color::srgb(1.0, 0.38, 0.16),
+            bevy::color::LinearRgba::rgb(1.90, 0.44, 0.10),
+        ),
+    }
+}
+
+/// Computes the current [`ExitHighlightState`] for `exit_id` from either a [`ReplayFrame`]
+/// or the live [`SimulationWorld`].
+pub fn compute_exit_highlight_state(
+    exit_id: u32,
+    terrain: &TerrainMap,
+    replay_frame: Option<&game_core::replay::ReplayFrame>,
+    world: &game_core::SimulationWorld,
+) -> ExitHighlightState {
+    let (discovered, blocked) = if let Some(frame) = replay_frame {
+        let disc = frame.discovered_exit_ids.contains(&exit_id);
+        let blk = disc
+            && terrain
+                .exit_by_id(exit_id)
+                .and_then(|ex| find_replay_exit_blocking_enemy(frame, ex, terrain))
+                .is_some();
+        (disc, blk)
+    } else {
+        let disc = terrain
+            .exit_by_id(exit_id)
+            .map(|e| e.discovered)
+            .unwrap_or(false);
+        let blk = disc
+            && terrain
+                .exit_by_id(exit_id)
+                .and_then(|ex| find_exit_blocking_enemy(world.player.pos, &world.enemies, ex, terrain))
+                .is_some();
+        (disc, blk)
+    };
+
+    if !discovered {
+        ExitHighlightState::Undiscovered
+    } else if blocked {
+        ExitHighlightState::DiscoveredBlocked
+    } else {
+        ExitHighlightState::DiscoveredClear
+    }
+}
+
+/// Spawns all VF1 flat-shaded 3D geometry for `terrain` under a single [`TerrainVisualRoot`].
+pub fn spawn_terrain_visuals(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    terrain: &TerrainMap,
+) -> Entity {
+    spawn_terrain_visuals_with_states(commands, meshes, materials, terrain, &|exit| {
+        if exit.discovered {
+            ExitHighlightState::DiscoveredClear
+        } else {
+            ExitHighlightState::Undiscovered
+        }
+    })
+}
+
+fn spawn_terrain_visuals_with_states(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    terrain: &TerrainMap,
+    resolve_state: &dyn Fn(&ExitZone) -> ExitHighlightState,
+) -> Entity {
+    let span_x = (terrain.bounds_max.x - terrain.bounds_min.x).max(1.0);
+    let span_z = (terrain.bounds_max.y - terrain.bounds_min.y).max(1.0);
+    let center_sim = SimVec2::new(
+        (terrain.bounds_min.x + terrain.bounds_max.x) * 0.5,
+        (terrain.bounds_min.y + terrain.bounds_max.y) * 0.5,
+    );
+    let floor_center = sim_to_world_3d(center_sim, -0.02);
+
+    let (floor_color, floor_roughness, floor_pad) = match terrain.preset {
+        TerrainPreset::OpenField => (Color::srgb(0.16, 0.19, 0.23), 0.82, 1.0),
+        TerrainPreset::RoomWithDoor => (Color::srgb(0.28, 0.24, 0.20), 0.76, 0.0),
+        TerrainPreset::AlleyDeadEnd => (Color::srgb(0.16, 0.17, 0.19), 0.90, 0.0),
+    };
+
+    let floor_mesh = meshes.add(build_flat_shaded_cuboid(
+        span_x + floor_pad,
+        0.04,
+        span_z + floor_pad,
+    ));
+    let floor_mat = materials.add(StandardMaterial {
+        base_color: floor_color,
+        perceptual_roughness: floor_roughness,
+        ..default()
+    });
+
+    commands
+        .spawn((
+            TerrainVisualRoot {
+                preset: terrain.preset,
+            },
+            Transform::default(),
+            Visibility::Visible,
+        ))
+        .with_children(|root| {
+            // Playable terrain floor slab
+            root.spawn((
+                Mesh3d(floor_mesh),
+                MeshMaterial3d(floor_mat),
+                Transform::from_translation(floor_center),
+            ));
+
+            // Preset-specific floor trim / open-field perimeter landmarks / fill lights
+            match terrain.preset {
+                TerrainPreset::OpenField => {
+                    let pillar_mesh = meshes.add(build_lofted_prism(
+                        8,
+                        &[
+                            (0.0, 0.15, 0.15, 0.0),
+                            (0.18, 0.12, 0.12, 0.0),
+                            (2.65, 0.12, 0.12, 0.0),
+                            (2.80, 0.15, 0.15, 0.0),
+                        ],
+                        0.0,
+                    ));
+                    let pillar_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.24, 0.28, 0.34),
+                        perceptual_roughness: 0.65,
+                        ..default()
+                    });
+                    let cap_mesh = meshes.add(build_lofted_prism(
+                        8,
+                        &[
+                            (-0.12, 0.10, 0.10, 0.0),
+                            (0.0, 0.16, 0.16, 0.0),
+                            (0.12, 0.10, 0.10, 0.0),
+                        ],
+                        0.0,
+                    ));
+                    let pillar_radius = (span_x.max(span_z) * 0.5) + 0.7;
+                    for i in 0..8 {
+                        let angle = (i as f32) * TAU / 8.0;
+                        let px = center_sim.x + angle.cos() * pillar_radius;
+                        let pz = -center_sim.y + angle.sin() * pillar_radius;
+                        let cap_color = match i {
+                            0 => Color::srgb(0.25, 0.85, 0.55), // +X Front reference
+                            4 => Color::srgb(0.92, 0.32, 0.32), // -X Rear reference
+                            _ => Color::srgb(0.38, 0.52, 0.72),
+                        };
+                        let cap_mat = materials.add(StandardMaterial {
+                            base_color: cap_color,
+                            emissive: cap_color.to_linear() * 0.25,
+                            ..default()
+                        });
+                        root.spawn((
+                            Mesh3d(pillar_mesh.clone()),
+                            MeshMaterial3d(pillar_mat.clone()),
+                            Transform::from_xyz(px, 0.0, pz),
+                        ));
+                        root.spawn((
+                            Mesh3d(cap_mesh.clone()),
+                            MeshMaterial3d(cap_mat),
+                            Transform::from_xyz(px, 2.92, pz),
+                        ));
+                    }
+                }
+                TerrainPreset::RoomWithDoor => {
+                    // Overhead warm interior room fill light so flat-shaded walls & furniture read clearly
+                    root.spawn((
+                        PointLight {
+                            color: Color::srgb(1.0, 0.96, 0.88),
+                            intensity: 320_000.0,
+                            range: 18.0,
+                            shadows_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_translation(sim_to_world_3d(center_sim, 3.6)),
+                    ));
+                    // Subtle low-poly interior floor planks / center carpet mat for spatial reading
+                    let rug_mesh = meshes.add(build_flat_shaded_cuboid(
+                        (span_x * 0.48).max(2.0),
+                        0.012,
+                        (span_z * 0.44).max(1.8),
+                    ));
+                    let rug_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.22, 0.26, 0.32),
+                        perceptual_roughness: 0.90,
+                        ..default()
+                    });
+                    root.spawn((
+                        Mesh3d(rug_mesh),
+                        MeshMaterial3d(rug_mat),
+                        Transform::from_translation(sim_to_world_3d(center_sim, 0.006)),
+                    ));
+                }
+                TerrainPreset::AlleyDeadEnd => {
+                    // Overhead urban alley streetlamps distributed proportionally along terrain X span
+                    for frac in [0.27_f32, 0.62, 0.93] {
+                        let x_sim = terrain.bounds_min.x + span_x * frac;
+                        root.spawn((
+                            PointLight {
+                                color: if frac > 0.80 {
+                                    Color::srgb(0.92, 0.97, 1.0)
+                                } else {
+                                    Color::srgb(1.0, 0.88, 0.72)
+                                },
+                                intensity: 260_000.0,
+                                range: 16.0,
+                                shadows_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_translation(sim_to_world_3d(
+                                SimVec2::new(x_sim, center_sim.y),
+                                3.4,
+                            )),
+                        ));
+                    }
+                    // Concrete side curbs + center alley drainage seam
+                    let curb_mesh = meshes.add(build_flat_shaded_cuboid(span_x, 0.05, 0.22));
+                    let curb_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.34, 0.35, 0.37),
+                        perceptual_roughness: 0.85,
+                        ..default()
+                    });
+                    for side in [-1.0_f32, 1.0_f32] {
+                        let y_sim = if side > 0.0 {
+                            terrain.bounds_max.y - 0.36
+                        } else {
+                            terrain.bounds_min.y + 0.36
+                        };
+                        root.spawn((
+                            Mesh3d(curb_mesh.clone()),
+                            MeshMaterial3d(curb_mat.clone()),
+                            Transform::from_translation(sim_to_world_3d(
+                                SimVec2::new(center_sim.x, y_sim),
+                                0.025,
+                            )),
+                        ));
+                    }
+                    let seam_mesh = meshes.add(build_flat_shaded_cuboid(span_x - 0.8, 0.01, 0.08));
+                    let seam_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.24, 0.25, 0.28),
+                        perceptual_roughness: 0.92,
+                        ..default()
+                    });
+                    root.spawn((
+                        Mesh3d(seam_mesh),
+                        MeshMaterial3d(seam_mat),
+                        Transform::from_translation(sim_to_world_3d(center_sim, 0.005)),
+                    ));
+                }
+            }
+
+            // Static terrain obstacles driven directly by TerrainMap.obstacles
+            for obs in &terrain.obstacles {
+                spawn_obstacle_visual(root, meshes, materials, obs, terrain.preset);
+            }
+
+            // Spatial exit structures and dynamic highlights driven directly by TerrainMap.exits
+            for exit in &terrain.exits {
+                let initial_state = resolve_state(exit);
+                spawn_exit_visual(root, meshes, materials, exit, terrain, initial_state);
+            }
+        })
+        .id()
+}
+
+fn spawn_obstacle_visual(
+    parent: &mut ChildBuilder,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    obs: &ObstacleRect,
+    preset: TerrainPreset,
+) {
+    let w = (obs.max.x - obs.min.x).max(0.05);
+    let d = (obs.max.y - obs.min.y).max(0.05);
+    let h = obs.height_m.max(0.10);
+    let center_sim = obs.center();
+    let base_pos = sim_to_world_3d(center_sim, 0.0);
+
+    parent
+        .spawn((
+            TerrainObstacleVisual {
+                obstacle_id: obs.id,
+                kind: obs.kind,
+            },
+            Transform::from_translation(base_pos),
+            Visibility::Visible,
+        ))
+        .with_children(|node| match obs.kind {
+            ObstacleKind::Wall => {
+                let (wall_col, base_col, cap_col) = match preset {
+                    TerrainPreset::AlleyDeadEnd => (
+                        Color::srgb(0.39, 0.33, 0.31),
+                        Color::srgb(0.23, 0.22, 0.23),
+                        Color::srgb(0.50, 0.49, 0.46),
+                    ),
+                    _ => (
+                        Color::srgb(0.52, 0.50, 0.46),
+                        Color::srgb(0.26, 0.27, 0.30),
+                        Color::srgb(0.38, 0.40, 0.44),
+                    ),
+                };
+                let base_h = (h * 0.14).min(0.35);
+                let cap_h = (h * 0.06).min(0.14);
+                let main_h = (h - base_h - cap_h).max(0.1);
+
+                let base_mesh = meshes.add(build_flat_shaded_cuboid(w, base_h, d));
+                let main_mesh = meshes.add(build_flat_shaded_cuboid(w, main_h, d));
+                let cap_mesh = meshes.add(build_flat_shaded_cuboid(w + 0.03, cap_h, d + 0.03));
+
+                node.spawn((
+                    Mesh3d(base_mesh),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: base_col,
+                        perceptual_roughness: 0.85,
+                        ..default()
+                    })),
+                    Transform::from_xyz(0.0, base_h * 0.5, 0.0),
+                ));
+                node.spawn((
+                    Mesh3d(main_mesh),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: wall_col,
+                        perceptual_roughness: 0.78,
+                        ..default()
+                    })),
+                    Transform::from_xyz(0.0, base_h + main_h * 0.5, 0.0),
+                ));
+                node.spawn((
+                    Mesh3d(cap_mesh),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: cap_col,
+                        perceptual_roughness: 0.68,
+                        ..default()
+                    })),
+                    Transform::from_xyz(0.0, base_h + main_h + cap_h * 0.5, 0.0),
+                ));
+            }
+            ObstacleKind::Pillar => {
+                let ped_h = (h * 0.12).min(0.28);
+                let cap_h = (h * 0.10).min(0.22);
+                let shaft_h = (h - ped_h - cap_h).max(0.1);
+
+                let concrete_mat = materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.52, 0.54, 0.57),
+                    perceptual_roughness: 0.80,
+                    ..default()
+                });
+                let trim_mat = materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.36, 0.38, 0.42),
+                    perceptual_roughness: 0.74,
+                    ..default()
+                });
+                let hazard_mat = materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.88, 0.70, 0.14),
+                    perceptual_roughness: 0.55,
+                    ..default()
+                });
+
+                node.spawn((
+                    Mesh3d(meshes.add(build_flat_shaded_cuboid(w, ped_h, d))),
+                    MeshMaterial3d(trim_mat.clone()),
+                    Transform::from_xyz(0.0, ped_h * 0.5, 0.0),
+                ));
+                node.spawn((
+                    Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.88, shaft_h, d * 0.88))),
+                    MeshMaterial3d(concrete_mat),
+                    Transform::from_xyz(0.0, ped_h + shaft_h * 0.5, 0.0),
+                ));
+                node.spawn((
+                    Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.92, 0.16, d * 0.92))),
+                    MeshMaterial3d(hazard_mat),
+                    Transform::from_xyz(0.0, (h * 0.46).clamp(0.4, h - 0.3), 0.0),
+                ));
+                node.spawn((
+                    Mesh3d(meshes.add(build_flat_shaded_cuboid(w, cap_h, d))),
+                    MeshMaterial3d(trim_mat),
+                    Transform::from_xyz(0.0, ped_h + shaft_h + cap_h * 0.5, 0.0),
+                ));
+            }
+            ObstacleKind::Furniture => {
+                let lower_label = obs.label.to_ascii_lowercase();
+                if lower_label.contains("dumpster") || preset == TerrainPreset::AlleyDeadEnd {
+                    // Alley dumpster: industrial olive-green bin with darker angled top lid & steel ribs
+                    let body_h = h * 0.84;
+                    let lid_h = h - body_h;
+                    let bin_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.20, 0.39, 0.25),
+                        perceptual_roughness: 0.68,
+                        ..default()
+                    });
+                    let lid_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.14, 0.16, 0.19),
+                        perceptual_roughness: 0.60,
+                        ..default()
+                    });
+                    let rim_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.28, 0.48, 0.32),
+                        perceptual_roughness: 0.62,
+                        ..default()
+                    });
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.94, body_h, d * 0.94))),
+                        MeshMaterial3d(bin_mat),
+                        Transform::from_xyz(0.0, body_h * 0.5, 0.0),
+                    ));
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w, 0.10, d))),
+                        MeshMaterial3d(rim_mat),
+                        Transform::from_xyz(0.0, body_h - 0.05, 0.0),
+                    ));
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.98, lid_h, d * 0.96))),
+                        MeshMaterial3d(lid_mat),
+                        Transform::from_xyz(0.0, body_h + lid_h * 0.5, 0.0),
+                    ));
+                } else if !obs.blocks_los || h <= 0.95 || lower_label.contains("table") {
+                    // Waist-high dining table: flat-shaded oak tabletop + 4 angular corner legs
+                    let top_h = (h * 0.14).clamp(0.07, 0.13);
+                    let leg_h = (h - top_h).max(0.15);
+                    let leg_w = (w.min(d) * 0.12).clamp(0.07, 0.12);
+                    let top_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.60, 0.40, 0.23),
+                        perceptual_roughness: 0.66,
+                        ..default()
+                    });
+                    let leg_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.36, 0.23, 0.14),
+                        perceptual_roughness: 0.72,
+                        ..default()
+                    });
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w, top_h, d))),
+                        MeshMaterial3d(top_mat),
+                        Transform::from_xyz(0.0, leg_h + top_h * 0.5, 0.0),
+                    ));
+                    let leg_mesh = meshes.add(build_flat_shaded_cuboid(leg_w, leg_h, leg_w));
+                    let ox = (w * 0.5 - leg_w * 0.7).max(0.05);
+                    let oz = (d * 0.5 - leg_w * 0.7).max(0.05);
+                    for (sx, sz) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                        node.spawn((
+                            Mesh3d(leg_mesh.clone()),
+                            MeshMaterial3d(leg_mat.clone()),
+                            Transform::from_xyz(sx * ox, leg_h * 0.5, sz * oz),
+                        ));
+                    }
+                } else if h >= 1.15 || lower_label.contains("shelf") {
+                    // Tall storage shelf: steel frame + layered wood shelf decks
+                    let frame_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.32, 0.39, 0.47),
+                        perceptual_roughness: 0.60,
+                        ..default()
+                    });
+                    let deck_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.56, 0.43, 0.29),
+                        perceptual_roughness: 0.74,
+                        ..default()
+                    });
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.96, h * 0.96, d * 0.94))),
+                        MeshMaterial3d(frame_mat),
+                        Transform::from_xyz(0.0, h * 0.48, 0.0),
+                    ));
+                    let deck_mesh = meshes.add(build_flat_shaded_cuboid(w, 0.07, d));
+                    for frac in [0.30_f32, 0.64, 0.96] {
+                        node.spawn((
+                            Mesh3d(deck_mesh.clone()),
+                            MeshMaterial3d(deck_mat.clone()),
+                            Transform::from_xyz(0.0, h * frac, 0.0),
+                        ));
+                    }
+                } else {
+                    // Side counter / solid cabinet: darker base cabinet + light bevelled countertop
+                    let top_h = (h * 0.12).clamp(0.08, 0.14);
+                    let body_h = (h - top_h).max(0.2);
+                    let cabinet_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.42, 0.38, 0.34),
+                        perceptual_roughness: 0.74,
+                        ..default()
+                    });
+                    let counter_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.68, 0.64, 0.58),
+                        perceptual_roughness: 0.56,
+                        ..default()
+                    });
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w * 0.96, body_h, d * 0.96))),
+                        MeshMaterial3d(cabinet_mat),
+                        Transform::from_xyz(0.0, body_h * 0.5, 0.0),
+                    ));
+                    node.spawn((
+                        Mesh3d(meshes.add(build_flat_shaded_cuboid(w, top_h, d))),
+                        MeshMaterial3d(counter_mat),
+                        Transform::from_xyz(0.0, body_h + top_h * 0.5, 0.0),
+                    ));
+                }
+            }
+        });
+}
+
+fn spawn_exit_visual(
+    parent: &mut ChildBuilder,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    exit: &ExitZone,
+    terrain: &TerrainMap,
+    initial_state: ExitHighlightState,
+) {
+    let zone_w = (exit.half_extents.x * 2.0).max(0.20);
+    let zone_d = (exit.half_extents.y * 2.0).max(0.20);
+    let center_3d = sim_to_world_3d(exit.center, 0.0);
+
+    let (floor_col, floor_emissive) = exit_highlight_colors(initial_state, false);
+    let (beacon_col, beacon_emissive) = exit_highlight_colors(initial_state, true);
+
+    let floor_hl_mat = materials.add(StandardMaterial {
+        base_color: floor_col,
+        emissive: floor_emissive,
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.45,
+        ..default()
+    });
+    let beacon_hl_mat = materials.add(StandardMaterial {
+        base_color: beacon_col,
+        emissive: beacon_emissive,
+        perceptual_roughness: 0.35,
+        ..default()
+    });
+
+    parent
+        .spawn((
+            TerrainExitVisual {
+                exit_id: exit.id,
+                kind: exit.kind,
+            },
+            Transform::from_translation(center_3d),
+            Visibility::Visible,
+        ))
+        .with_children(|node| {
+            // Dynamic floor escape zone highlight slab (always flat-shaded cuboid)
+            node.spawn((
+                TerrainExitHighlight {
+                    exit_id: exit.id,
+                    material: floor_hl_mat.clone(),
+                    is_beacon: false,
+                    state: initial_state,
+                },
+                Mesh3d(meshes.add(build_flat_shaded_cuboid(zone_w, 0.022, zone_d))),
+                MeshMaterial3d(floor_hl_mat),
+                Transform::from_xyz(0.0, 0.014, 0.0),
+            ));
+
+            match exit.kind {
+                ExitKind::Door => {
+                    // Align door assembly with West, East, North, or South perimeter edge.
+                    let on_west = exit.min().x <= terrain.bounds_min.x + 0.15;
+                    let on_east = exit.max().x >= terrain.bounds_max.x - 0.15;
+                    let on_north = !on_west && !on_east && exit.max().y >= terrain.bounds_max.y - 0.15;
+                    let on_south = !on_west && !on_east && exit.min().y <= terrain.bounds_min.y + 0.15;
+                    let (arch_yaw_rad, wall_offset_x, outward_sign, opening_d) = if on_west {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_min.x + 0.125) - exit.center.x,
+                            -1.0_f32,
+                            (zone_d + 0.10).max(1.2),
+                        )
+                    } else if on_east {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_max.x - 0.125) - exit.center.x,
+                            1.0_f32,
+                            (zone_d + 0.10).max(1.2),
+                        )
+                    } else if on_north {
+                        // Local +X rotates to Bevy -Z (+sim Y, North) via +FRAC_PI_2 around Y
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_max.y - 0.125) - exit.center.y,
+                            1.0_f32,
+                            (zone_w + 0.10).max(1.2),
+                        )
+                    } else if on_south {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_min.y + 0.125) - exit.center.y,
+                            -1.0_f32,
+                            (zone_w + 0.10).max(1.2),
+                        )
+                    } else {
+                        (0.0_f32, 0.0_f32, 1.0_f32, (zone_d + 0.10).max(1.2))
+                    };
+                    let door_h = 2.28_f32;
+                    let jamb_z = opening_d * 0.5;
+
+                    let frame_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.30, 0.25, 0.20),
+                        perceptual_roughness: 0.65,
+                        ..default()
+                    });
+                    let transom_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.50, 0.48, 0.44),
+                        perceptual_roughness: 0.78,
+                        ..default()
+                    });
+                    let threshold_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.60, 0.63, 0.68),
+                        metallic: 0.45,
+                        perceptual_roughness: 0.45,
+                        ..default()
+                    });
+                    let door_leaf_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.33, 0.42, 0.52),
+                        perceptual_roughness: 0.58,
+                        ..default()
+                    });
+                    let outside_apron_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.36, 0.39, 0.44),
+                        perceptual_roughness: 0.80,
+                        ..default()
+                    });
+
+                    node.spawn((
+                        Transform::from_rotation(Quat::from_rotation_y(arch_yaw_rad)),
+                        Visibility::Inherited,
+                    ))
+                    .with_children(|door| {
+                        // Two physical door jamb posts + lintel + transom wall header above doorway
+                        let jamb_mesh = meshes.add(build_flat_shaded_cuboid(0.28, door_h, 0.12));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            door.spawn((
+                                Mesh3d(jamb_mesh.clone()),
+                                MeshMaterial3d(frame_mat.clone()),
+                                Transform::from_xyz(wall_offset_x, door_h * 0.5, side * jamb_z),
+                            ));
+                        }
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.30,
+                                0.14,
+                                opening_d + 0.24,
+                            ))),
+                            MeshMaterial3d(frame_mat),
+                            Transform::from_xyz(wall_offset_x, door_h + 0.07, 0.0),
+                        ));
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.25,
+                                0.38,
+                                opening_d + 0.12,
+                            ))),
+                            MeshMaterial3d(transom_mat),
+                            Transform::from_xyz(wall_offset_x, door_h + 0.33, 0.0),
+                        ));
+
+                        // Metallic door threshold strip + exterior hallway apron
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.24, 0.026, opening_d))),
+                            MeshMaterial3d(threshold_mat),
+                            Transform::from_xyz(wall_offset_x, 0.013, 0.0),
+                        ));
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                1.20,
+                                0.036,
+                                opening_d + 0.5,
+                            ))),
+                            MeshMaterial3d(outside_apron_mat),
+                            Transform::from_xyz(wall_offset_x + outward_sign * 0.72, -0.018, 0.0),
+                        ));
+
+                        // Slightly open door leaf swinging outward so doorway is unmistakable even before discovery
+                        let leaf_w = 0.88_f32;
+                        let leaf_angle = outward_sign * 0.92;
+                        let hinge_x = wall_offset_x + outward_sign * 0.12;
+                        let hinge_z = -jamb_z + 0.06;
+                        let leaf_center_x = hinge_x + outward_sign * (leaf_w * 0.45);
+                        let leaf_center_z = hinge_z + (leaf_w * 0.26);
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.07,
+                                door_h - 0.08,
+                                leaf_w,
+                            ))),
+                            MeshMaterial3d(door_leaf_mat),
+                            Transform::from_xyz(
+                                leaf_center_x,
+                                (door_h - 0.08) * 0.5,
+                                leaf_center_z,
+                            )
+                            .with_rotation(Quat::from_rotation_y(leaf_angle)),
+                        ));
+
+                        // Overhead EXIT beacon sign bar + vertical jamb light strips
+                        door.spawn((
+                            TerrainExitHighlight {
+                                exit_id: exit.id,
+                                material: beacon_hl_mat.clone(),
+                                is_beacon: true,
+                                state: initial_state,
+                            },
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.14, 0.22, 0.96))),
+                            MeshMaterial3d(beacon_hl_mat.clone()),
+                            Transform::from_xyz(
+                                wall_offset_x - outward_sign * 0.18,
+                                door_h + 0.25,
+                                0.0,
+                            ),
+                        ));
+                        let strip_mesh =
+                            meshes.add(build_flat_shaded_cuboid(0.05, door_h - 0.10, 0.05));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            door.spawn((
+                                TerrainExitHighlight {
+                                    exit_id: exit.id,
+                                    material: beacon_hl_mat.clone(),
+                                    is_beacon: true,
+                                    state: initial_state,
+                                },
+                                Mesh3d(strip_mesh.clone()),
+                                MeshMaterial3d(beacon_hl_mat.clone()),
+                                Transform::from_xyz(
+                                    wall_offset_x - outward_sign * 0.15,
+                                    (door_h - 0.10) * 0.5,
+                                    side * (jamb_z - 0.07),
+                                ),
+                            ));
+                        }
+                    });
+                }
+                ExitKind::StreetEnd => {
+                    let on_east = exit.max().x >= terrain.bounds_max.x - 0.15;
+                    let on_west = exit.min().x <= terrain.bounds_min.x + 0.15;
+                    let on_north = !on_west && !on_east && exit.max().y >= terrain.bounds_max.y - 0.15;
+                    let on_south = !on_west && !on_east && exit.min().y <= terrain.bounds_min.y + 0.15;
+                    let (arch_yaw_rad, edge_offset_x, outward_sign, span_opening) = if on_east {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_max.x - 0.08) - exit.center.x,
+                            1.0_f32,
+                            zone_d,
+                        )
+                    } else if on_west {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_min.x + 0.08) - exit.center.x,
+                            -1.0_f32,
+                            zone_d,
+                        )
+                    } else if on_north {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_max.y - 0.08) - exit.center.y,
+                            1.0_f32,
+                            zone_w,
+                        )
+                    } else if on_south {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_min.y + 0.08) - exit.center.y,
+                            -1.0_f32,
+                            zone_w,
+                        )
+                    } else {
+                        (0.0_f32, 0.0_f32, 1.0_f32, zone_d)
+                    };
+                    let post_z = (span_opening * 0.5 - 0.12).max(0.6);
+
+                    let post_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.32, 0.35, 0.40),
+                        metallic: 0.35,
+                        perceptual_roughness: 0.55,
+                        ..default()
+                    });
+                    let street_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.28, 0.30, 0.34),
+                        perceptual_roughness: 0.85,
+                        ..default()
+                    });
+                    let stripe_mat = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.84, 0.85, 0.82),
+                        perceptual_roughness: 0.72,
+                        ..default()
+                    });
+
+                    node.spawn((
+                        Transform::from_rotation(Quat::from_rotation_y(arch_yaw_rad)),
+                        Visibility::Inherited,
+                    ))
+                    .with_children(|street| {
+                        // Twin street-end bollards + tall arch posts + overhead street frame
+                        let bollard_mesh = meshes.add(build_flat_shaded_cuboid(0.22, 1.05, 0.22));
+                        let arch_post_mesh = meshes.add(build_flat_shaded_cuboid(0.14, 2.70, 0.14));
+                        let beacon_cap_mesh =
+                            meshes.add(build_flat_shaded_cuboid(0.24, 0.18, 0.24));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            street.spawn((
+                                Mesh3d(bollard_mesh.clone()),
+                                MeshMaterial3d(post_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x - outward_sign * 0.28,
+                                    0.525,
+                                    side * (post_z - 0.24),
+                                ),
+                            ));
+                            street.spawn((
+                                TerrainExitHighlight {
+                                    exit_id: exit.id,
+                                    material: beacon_hl_mat.clone(),
+                                    is_beacon: true,
+                                    state: initial_state,
+                                },
+                                Mesh3d(beacon_cap_mesh.clone()),
+                                MeshMaterial3d(beacon_hl_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x - outward_sign * 0.28,
+                                    1.14,
+                                    side * (post_z - 0.24),
+                                ),
+                            ));
+                            street.spawn((
+                                Mesh3d(arch_post_mesh.clone()),
+                                MeshMaterial3d(post_mat.clone()),
+                                Transform::from_xyz(edge_offset_x, 1.35, side * post_z),
+                            ));
+                        }
+                        // Overhead gantry beam + street exit beacon bar
+                        street.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.18,
+                                0.16,
+                                post_z * 2.0 + 0.16,
+                            ))),
+                            MeshMaterial3d(post_mat),
+                            Transform::from_xyz(edge_offset_x, 2.74, 0.0),
+                        ));
+                        street.spawn((
+                            TerrainExitHighlight {
+                                exit_id: exit.id,
+                                material: beacon_hl_mat.clone(),
+                                is_beacon: true,
+                                state: initial_state,
+                            },
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.16, 0.20, 1.60))),
+                            MeshMaterial3d(beacon_hl_mat),
+                            Transform::from_xyz(edge_offset_x - outward_sign * 0.14, 2.54, 0.0),
+                        ));
+
+                        // Open street crosswalk apron outside the alley mouth
+                        street.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                2.20,
+                                0.036,
+                                span_opening + 1.2,
+                            ))),
+                            MeshMaterial3d(street_mat),
+                            Transform::from_xyz(edge_offset_x + outward_sign * 1.18, -0.018, 0.0),
+                        ));
+                        let stripe_mesh = meshes.add(build_flat_shaded_cuboid(1.20, 0.012, 0.28));
+                        for idx in -2..=2 {
+                            street.spawn((
+                                Mesh3d(stripe_mesh.clone()),
+                                MeshMaterial3d(stripe_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x + outward_sign * 0.90,
+                                    0.008,
+                                    (idx as f32) * 0.62,
+                                ),
+                            ));
+                        }
+                    });
+                }
+            }
+        });
+}
+
+/// Synchronizes 3D terrain geometry (`TerrainVisualRoot`) on preset change / restart / title / replay,
+/// and updates every [`TerrainExitHighlight`] material to reflect live or replay exit discovery
+/// and enemy path blocking.
+pub fn sync_terrain_visuals(
+    mut commands: Commands,
+    client: Res<ClientState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut active_terrain: ResMut<ActiveTerrainScene>,
+    terrain_roots: Query<Entity, With<TerrainVisualRoot>>,
+    mut exit_highlights: Query<&mut TerrainExitHighlight>,
+) {
+    let replay_frame = if client.is_replay_mode() {
+        client.active_replay_frame()
+    } else {
+        None
+    };
+
+    let terrain_owned: TerrainMap;
+    let terrain_ref: &TerrainMap = if let Some(frame) = replay_frame {
+        if frame.terrain_preset == client.world.terrain.preset {
+            &client.world.terrain
+        } else {
+            terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+            &terrain_owned
+        }
+    } else {
+        &client.world.terrain
+    };
+
+    let desired_sig = TerrainLayoutSignature::from_terrain(terrain_ref);
+    let root_count = terrain_roots.iter().count();
+    let needs_respawn = active_terrain.signature.as_ref() != Some(&desired_sig) || root_count != 1;
+
+    if needs_respawn {
+        for entity in &terrain_roots {
+            commands.entity(entity).despawn_recursive();
+        }
+        spawn_terrain_visuals_with_states(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            terrain_ref,
+            &|exit| compute_exit_highlight_state(exit.id, terrain_ref, replay_frame, &client.world),
+        );
+        active_terrain.signature = Some(desired_sig);
+        return;
+    }
+
+    for mut hl in &mut exit_highlights {
+        let next_state =
+            compute_exit_highlight_state(hl.exit_id, terrain_ref, replay_frame, &client.world);
+
+        if hl.state != next_state {
+            hl.state = next_state;
+            let (base_col, emissive) = exit_highlight_colors(next_state, hl.is_beacon);
+            if let Some(mat) = materials.get_mut(&hl.material) {
+                mat.base_color = base_col;
+                mat.emissive = emissive;
+            }
+        }
+    }
+}
 
 /// Range ring metadata `(radius_m, inner_thickness_m, srgb_color)`.
 pub const TACTICAL_RINGS: [(f32, f32, [f32; 3]); 4] = [
@@ -88,64 +1179,42 @@ pub fn setup_3d_scene(
         Transform::from_xyz(-4.0, 5.5, -4.0),
     ));
 
-    // Outer dojo floor + inner tatami mat plane
-    let outer_floor_mesh = meshes.add(Plane3d::default().mesh().size(28.0, 28.0));
+    // Outer backdrop plane beneath all terrain presets
+    let outer_floor_mesh = meshes.add(Plane3d::default().mesh().size(32.0, 32.0));
     let outer_floor_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.11, 0.13, 0.16),
-        perceptual_roughness: 0.88,
+        base_color: Color::srgb(0.09, 0.11, 0.14),
+        perceptual_roughness: 0.90,
         ..default()
     });
     commands.spawn((
         Mesh3d(outer_floor_mesh),
         MeshMaterial3d(outer_floor_mat),
-        Transform::from_xyz(0.0, -0.005, 0.0),
+        Transform::from_xyz(0.0, -0.045, 0.0),
     ));
 
-    let tatami_mesh = meshes.add(Plane3d::default().mesh().size(14.0, 14.0));
-    let tatami_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.16, 0.19, 0.23),
-        perceptual_roughness: 0.82,
-        ..default()
+    // Active terrain 3D floor, walls, furniture, pillars, and exits (VF1 flat-shaded)
+    let init_replay_frame = if client.is_replay_mode() {
+        client.active_replay_frame()
+    } else {
+        None
+    };
+    spawn_terrain_visuals_with_states(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &client.world.terrain,
+        &|exit| {
+            compute_exit_highlight_state(
+                exit.id,
+                &client.world.terrain,
+                init_replay_frame,
+                &client.world,
+            )
+        },
+    );
+    commands.insert_resource(ActiveTerrainScene {
+        signature: Some(TerrainLayoutSignature::from_terrain(&client.world.terrain)),
     });
-    commands.spawn((
-        Mesh3d(tatami_mesh),
-        MeshMaterial3d(tatami_mat),
-        Transform::from_xyz(0.0, 0.0, 0.0),
-    ));
-
-    // Dojo perimeter pillars (8 landmarks around r = 7.2m for clear spatial orientation on head turns)
-    let pillar_mesh = meshes.add(Cylinder::new(0.12, 2.8));
-    let pillar_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.24, 0.28, 0.34),
-        perceptual_roughness: 0.65,
-        ..default()
-    });
-    let cap_mesh = meshes.add(Sphere::new(0.15));
-    for i in 0..8 {
-        let angle = (i as f32) * TAU / 8.0;
-        let px = angle.cos() * 7.2;
-        let pz = angle.sin() * 7.2;
-        let cap_color = match i {
-            0 => Color::srgb(0.25, 0.85, 0.55), // +X Front reference
-            4 => Color::srgb(0.92, 0.32, 0.32), // -X Rear reference
-            _ => Color::srgb(0.38, 0.52, 0.72),
-        };
-        let cap_mat = materials.add(StandardMaterial {
-            base_color: cap_color,
-            emissive: cap_color.to_linear() * 0.25,
-            ..default()
-        });
-        commands.spawn((
-            Mesh3d(pillar_mesh.clone()),
-            MeshMaterial3d(pillar_mat.clone()),
-            Transform::from_xyz(px, 1.4, pz),
-        ));
-        commands.spawn((
-            Mesh3d(cap_mesh.clone()),
-            MeshMaterial3d(cap_mat),
-            Transform::from_xyz(px, 2.88, pz),
-        ));
-    }
 
     // Player-centered 3D range ring meshes (0.5m, 1.0m, 1.5m, 4.0m)
     let initial_player_3d = sim_to_world_3d(client.world.player.pos, 0.0);
@@ -1143,30 +2212,85 @@ pub fn sync_3d_world_visuals(
     }
 }
 
-/// Renders the 3D dojo floor grid, crisp concentric distance rings (`0.5m`, `1.0m`, `1.5m`, `4.0m`),
-/// forward-FOV range markers, `±55°` FOV boundary rays, blind-spot warning arcs, and replay trail.
+/// Renders the terrain-bounded 1m floor grid, crisp concentric distance rings (`0.5m`, `1.0m`, `1.5m`, `4.0m`),
+/// discovered exit zone outlines, forward-FOV range markers, `±55°` FOV boundary rays,
+/// blind-spot warning arcs, and replay trail.
 pub fn draw_dojo_and_range_gizmos(mut gizmos: Gizmos, client: Res<ClientState>) {
-    // 1. Dojo 1m x 1m floor grid (-7m..=7m)
-    let grid_half = 7;
-    let grid_y = 0.004;
-    for i in -grid_half..=grid_half {
-        let coord = i as f32;
-        let is_axis = i == 0;
-        let line_color = if is_axis {
-            Color::srgba(0.38, 0.50, 0.66, 0.65)
+    let replay_frame = if client.is_replay_mode() {
+        client.active_replay_frame()
+    } else {
+        None
+    };
+    let terrain_owned: TerrainMap;
+    let terrain: &TerrainMap = if let Some(frame) = replay_frame {
+        if frame.terrain_preset == client.world.terrain.preset {
+            &client.world.terrain
         } else {
-            Color::srgba(0.26, 0.32, 0.40, 0.40)
+            terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+            &terrain_owned
+        }
+    } else {
+        &client.world.terrain
+    };
+    let min_x = terrain.bounds_min.x;
+    let max_x = terrain.bounds_max.x;
+    let min_z = -terrain.bounds_max.y;
+    let max_z = -terrain.bounds_min.y;
+
+    // 1. Terrain-fitted 1m x 1m floor grid
+    let grid_y = 0.004;
+    let ix_min = min_x.ceil() as i32;
+    let ix_max = max_x.floor() as i32;
+    let iz_min = min_z.ceil() as i32;
+    let iz_max = max_z.floor() as i32;
+
+    for i in ix_min..=ix_max {
+        let x = i as f32;
+        let line_color = if i == 0 {
+            Color::srgba(0.38, 0.50, 0.66, 0.60)
+        } else {
+            Color::srgba(0.26, 0.32, 0.40, 0.36)
         };
-        gizmos.line(
-            Vec3::new(-grid_half as f32, grid_y, coord),
-            Vec3::new(grid_half as f32, grid_y, coord),
-            line_color,
-        );
-        gizmos.line(
-            Vec3::new(coord, grid_y, -grid_half as f32),
-            Vec3::new(coord, grid_y, grid_half as f32),
-            line_color,
-        );
+        gizmos.line(Vec3::new(x, grid_y, min_z), Vec3::new(x, grid_y, max_z), line_color);
+    }
+    for k in iz_min..=iz_max {
+        let z = k as f32;
+        let line_color = if k == 0 {
+            Color::srgba(0.38, 0.50, 0.66, 0.60)
+        } else {
+            Color::srgba(0.26, 0.32, 0.40, 0.36)
+        };
+        gizmos.line(Vec3::new(min_x, grid_y, z), Vec3::new(max_x, grid_y, z), line_color);
+    }
+
+    // 1b. Discovered exit floor perimeter gizmo (never drawn for undiscovered exits)
+    for exit in &terrain.exits {
+        let (discovered, blocked) = if let Some(frame) = replay_frame {
+            let disc = frame.discovered_exit_ids.contains(&exit.id);
+            let blk = disc && find_replay_exit_blocking_enemy(frame, exit, terrain).is_some();
+            (disc, blk)
+        } else {
+            let disc = exit.discovered;
+            let blk = disc
+                && find_exit_blocking_enemy(client.world.player.pos, &client.world.enemies, exit, terrain)
+                    .is_some();
+            (disc, blk)
+        };
+        if discovered {
+            let e_min = exit.min();
+            let e_max = exit.max();
+            let y_g = 0.032;
+            let c0 = sim_to_world_3d(SimVec2::new(e_min.x, e_min.y), y_g);
+            let c1 = sim_to_world_3d(SimVec2::new(e_max.x, e_min.y), y_g);
+            let c2 = sim_to_world_3d(SimVec2::new(e_max.x, e_max.y), y_g);
+            let c3 = sim_to_world_3d(SimVec2::new(e_min.x, e_max.y), y_g);
+            let col = if blocked {
+                Color::srgba(1.0, 0.38, 0.16, 0.96)
+            } else {
+                Color::srgba(0.18, 0.98, 0.58, 0.96)
+            };
+            gizmos.linestrip([c0, c1, c2, c3, c0], col);
+        }
     }
 
     let (player_pos, look_angle_deg) = if client.is_replay_mode() {
