@@ -333,10 +333,11 @@ fn spawn_terrain_visuals_with_states(
                         ],
                         0.0,
                     ));
+                    let pillar_radius = (span_x.max(span_z) * 0.5) + 0.7;
                     for i in 0..8 {
                         let angle = (i as f32) * TAU / 8.0;
-                        let px = angle.cos() * 7.2;
-                        let pz = angle.sin() * 7.2;
+                        let px = center_sim.x + angle.cos() * pillar_radius;
+                        let pz = -center_sim.y + angle.sin() * pillar_radius;
                         let cap_color = match i {
                             0 => Color::srgb(0.25, 0.85, 0.55), // +X Front reference
                             4 => Color::srgb(0.92, 0.32, 0.32), // -X Rear reference
@@ -389,12 +390,12 @@ fn spawn_terrain_visuals_with_states(
                     ));
                 }
                 TerrainPreset::AlleyDeadEnd => {
-                    // Overhead urban alley streetlamps so narrow brick walls, concrete pillar,
-                    // dumpster, and exit crosswalk show crisp VF1 flat-shaded facets
-                    for x_sim in [-3.0_f32, 1.5, 5.6] {
+                    // Overhead urban alley streetlamps distributed proportionally along terrain X span
+                    for frac in [0.27_f32, 0.62, 0.93] {
+                        let x_sim = terrain.bounds_min.x + span_x * frac;
                         root.spawn((
                             PointLight {
-                                color: if x_sim > 4.0 {
+                                color: if frac > 0.80 {
                                     Color::srgb(0.92, 0.97, 1.0)
                                 } else {
                                     Color::srgb(1.0, 0.88, 0.72)
@@ -405,7 +406,7 @@ fn spawn_terrain_visuals_with_states(
                                 ..default()
                             },
                             Transform::from_translation(sim_to_world_3d(
-                                SimVec2::new(x_sim, 0.0),
+                                SimVec2::new(x_sim, center_sim.y),
                                 3.4,
                             )),
                         ));
@@ -748,19 +749,44 @@ fn spawn_exit_visual(
 
             match exit.kind {
                 ExitKind::Door => {
-                    // Determine wall-aligned plane (RoomWithDoor West wall: exit near bounds_min.x)
+                    // Align door assembly with West, East, North, or South perimeter edge.
                     let on_west = exit.min().x <= terrain.bounds_min.x + 0.15;
                     let on_east = exit.max().x >= terrain.bounds_max.x - 0.15;
-                    let wall_offset_x = if on_west {
-                        (terrain.bounds_min.x + 0.125) - exit.center.x
+                    let on_north = !on_west && !on_east && exit.max().y >= terrain.bounds_max.y - 0.15;
+                    let on_south = !on_west && !on_east && exit.min().y <= terrain.bounds_min.y + 0.15;
+                    let (arch_yaw_rad, wall_offset_x, outward_sign, opening_d) = if on_west {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_min.x + 0.125) - exit.center.x,
+                            -1.0_f32,
+                            (zone_d + 0.10).max(1.2),
+                        )
                     } else if on_east {
-                        (terrain.bounds_max.x - 0.125) - exit.center.x
+                        (
+                            0.0_f32,
+                            (terrain.bounds_max.x - 0.125) - exit.center.x,
+                            1.0_f32,
+                            (zone_d + 0.10).max(1.2),
+                        )
+                    } else if on_north {
+                        // Local +X rotates to Bevy -Z (+sim Y, North) via +FRAC_PI_2 around Y
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_max.y - 0.125) - exit.center.y,
+                            1.0_f32,
+                            (zone_w + 0.10).max(1.2),
+                        )
+                    } else if on_south {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_min.y + 0.125) - exit.center.y,
+                            -1.0_f32,
+                            (zone_w + 0.10).max(1.2),
+                        )
                     } else {
-                        0.0
+                        (0.0_f32, 0.0_f32, 1.0_f32, (zone_d + 0.10).max(1.2))
                     };
-                    let outward_sign = if on_west { -1.0_f32 } else { 1.0_f32 };
                     let door_h = 2.28_f32;
-                    let opening_d = (zone_d + 0.10).max(1.2);
                     let jamb_z = opening_d * 0.5;
 
                     let frame_mat = materials.add(StandardMaterial {
@@ -790,107 +816,151 @@ fn spawn_exit_visual(
                         ..default()
                     });
 
-                    // Two physical door jamb posts + lintel + transom wall header above doorway
-                    let jamb_mesh = meshes.add(build_flat_shaded_cuboid(0.28, door_h, 0.12));
-                    for side in [-1.0_f32, 1.0_f32] {
-                        node.spawn((
-                            Mesh3d(jamb_mesh.clone()),
-                            MeshMaterial3d(frame_mat.clone()),
-                            Transform::from_xyz(wall_offset_x, door_h * 0.5, side * jamb_z),
+                    node.spawn((
+                        Transform::from_rotation(Quat::from_rotation_y(arch_yaw_rad)),
+                        Visibility::Inherited,
+                    ))
+                    .with_children(|door| {
+                        // Two physical door jamb posts + lintel + transom wall header above doorway
+                        let jamb_mesh = meshes.add(build_flat_shaded_cuboid(0.28, door_h, 0.12));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            door.spawn((
+                                Mesh3d(jamb_mesh.clone()),
+                                MeshMaterial3d(frame_mat.clone()),
+                                Transform::from_xyz(wall_offset_x, door_h * 0.5, side * jamb_z),
+                            ));
+                        }
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.30,
+                                0.14,
+                                opening_d + 0.24,
+                            ))),
+                            MeshMaterial3d(frame_mat),
+                            Transform::from_xyz(wall_offset_x, door_h + 0.07, 0.0),
                         ));
-                    }
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(
-                            0.30,
-                            0.14,
-                            opening_d + 0.24,
-                        ))),
-                        MeshMaterial3d(frame_mat),
-                        Transform::from_xyz(wall_offset_x, door_h + 0.07, 0.0),
-                    ));
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(
-                            0.25,
-                            0.38,
-                            opening_d + 0.12,
-                        ))),
-                        MeshMaterial3d(transom_mat),
-                        Transform::from_xyz(wall_offset_x, door_h + 0.33, 0.0),
-                    ));
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.25,
+                                0.38,
+                                opening_d + 0.12,
+                            ))),
+                            MeshMaterial3d(transom_mat),
+                            Transform::from_xyz(wall_offset_x, door_h + 0.33, 0.0),
+                        ));
 
-                    // Metallic door threshold strip + exterior hallway apron
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(0.24, 0.026, opening_d))),
-                        MeshMaterial3d(threshold_mat),
-                        Transform::from_xyz(wall_offset_x, 0.013, 0.0),
-                    ));
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(1.20, 0.036, opening_d + 0.5))),
-                        MeshMaterial3d(outside_apron_mat),
-                        Transform::from_xyz(wall_offset_x + outward_sign * 0.72, -0.018, 0.0),
-                    ));
+                        // Metallic door threshold strip + exterior hallway apron
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.24, 0.026, opening_d))),
+                            MeshMaterial3d(threshold_mat),
+                            Transform::from_xyz(wall_offset_x, 0.013, 0.0),
+                        ));
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                1.20,
+                                0.036,
+                                opening_d + 0.5,
+                            ))),
+                            MeshMaterial3d(outside_apron_mat),
+                            Transform::from_xyz(wall_offset_x + outward_sign * 0.72, -0.018, 0.0),
+                        ));
 
-                    // Slightly open door leaf swinging outward so doorway is unmistakable even before discovery
-                    let leaf_w = 0.88_f32;
-                    let leaf_angle = outward_sign * 0.92;
-                    let hinge_x = wall_offset_x + outward_sign * 0.12;
-                    let hinge_z = -jamb_z + 0.06;
-                    let leaf_center_x = hinge_x + outward_sign * (leaf_w * 0.45);
-                    let leaf_center_z = hinge_z + (leaf_w * 0.26);
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(0.07, door_h - 0.08, leaf_w))),
-                        MeshMaterial3d(door_leaf_mat),
-                        Transform::from_xyz(leaf_center_x, (door_h - 0.08) * 0.5, leaf_center_z)
+                        // Slightly open door leaf swinging outward so doorway is unmistakable even before discovery
+                        let leaf_w = 0.88_f32;
+                        let leaf_angle = outward_sign * 0.92;
+                        let hinge_x = wall_offset_x + outward_sign * 0.12;
+                        let hinge_z = -jamb_z + 0.06;
+                        let leaf_center_x = hinge_x + outward_sign * (leaf_w * 0.45);
+                        let leaf_center_z = hinge_z + (leaf_w * 0.26);
+                        door.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.07,
+                                door_h - 0.08,
+                                leaf_w,
+                            ))),
+                            MeshMaterial3d(door_leaf_mat),
+                            Transform::from_xyz(
+                                leaf_center_x,
+                                (door_h - 0.08) * 0.5,
+                                leaf_center_z,
+                            )
                             .with_rotation(Quat::from_rotation_y(leaf_angle)),
-                    ));
+                        ));
 
-                    // Overhead EXIT beacon sign bar + vertical jamb light strips
-                    node.spawn((
-                        TerrainExitHighlight {
-                            exit_id: exit.id,
-                            material: beacon_hl_mat.clone(),
-                            is_beacon: true,
-                            state: initial_state,
-                        },
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(0.14, 0.22, 0.96))),
-                        MeshMaterial3d(beacon_hl_mat.clone()),
-                        Transform::from_xyz(
-                            wall_offset_x - outward_sign * 0.18,
-                            door_h + 0.25,
-                            0.0,
-                        ),
-                    ));
-                    let strip_mesh = meshes.add(build_flat_shaded_cuboid(0.05, door_h - 0.10, 0.05));
-                    for side in [-1.0_f32, 1.0_f32] {
-                        node.spawn((
+                        // Overhead EXIT beacon sign bar + vertical jamb light strips
+                        door.spawn((
                             TerrainExitHighlight {
                                 exit_id: exit.id,
                                 material: beacon_hl_mat.clone(),
                                 is_beacon: true,
                                 state: initial_state,
                             },
-                            Mesh3d(strip_mesh.clone()),
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.14, 0.22, 0.96))),
                             MeshMaterial3d(beacon_hl_mat.clone()),
                             Transform::from_xyz(
-                                wall_offset_x - outward_sign * 0.15,
-                                (door_h - 0.10) * 0.5,
-                                side * (jamb_z - 0.07),
+                                wall_offset_x - outward_sign * 0.18,
+                                door_h + 0.25,
+                                0.0,
                             ),
                         ));
-                    }
+                        let strip_mesh =
+                            meshes.add(build_flat_shaded_cuboid(0.05, door_h - 0.10, 0.05));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            door.spawn((
+                                TerrainExitHighlight {
+                                    exit_id: exit.id,
+                                    material: beacon_hl_mat.clone(),
+                                    is_beacon: true,
+                                    state: initial_state,
+                                },
+                                Mesh3d(strip_mesh.clone()),
+                                MeshMaterial3d(beacon_hl_mat.clone()),
+                                Transform::from_xyz(
+                                    wall_offset_x - outward_sign * 0.15,
+                                    (door_h - 0.10) * 0.5,
+                                    side * (jamb_z - 0.07),
+                                ),
+                            ));
+                        }
+                    });
                 }
                 ExitKind::StreetEnd => {
                     let on_east = exit.max().x >= terrain.bounds_max.x - 0.15;
                     let on_west = exit.min().x <= terrain.bounds_min.x + 0.15;
-                    let edge_offset_x = if on_east {
-                        (terrain.bounds_max.x - 0.08) - exit.center.x
+                    let on_north = !on_west && !on_east && exit.max().y >= terrain.bounds_max.y - 0.15;
+                    let on_south = !on_west && !on_east && exit.min().y <= terrain.bounds_min.y + 0.15;
+                    let (arch_yaw_rad, edge_offset_x, outward_sign, span_opening) = if on_east {
+                        (
+                            0.0_f32,
+                            (terrain.bounds_max.x - 0.08) - exit.center.x,
+                            1.0_f32,
+                            zone_d,
+                        )
                     } else if on_west {
-                        (terrain.bounds_min.x + 0.08) - exit.center.x
+                        (
+                            0.0_f32,
+                            (terrain.bounds_min.x + 0.08) - exit.center.x,
+                            -1.0_f32,
+                            zone_d,
+                        )
+                    } else if on_north {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_max.y - 0.08) - exit.center.y,
+                            1.0_f32,
+                            zone_w,
+                        )
+                    } else if on_south {
+                        (
+                            FRAC_PI_2,
+                            (terrain.bounds_min.y + 0.08) - exit.center.y,
+                            -1.0_f32,
+                            zone_w,
+                        )
                     } else {
-                        0.0
+                        (0.0_f32, 0.0_f32, 1.0_f32, zone_d)
                     };
-                    let outward_sign = if on_west { -1.0_f32 } else { 1.0_f32 };
-                    let post_z = (zone_d * 0.5 - 0.12).max(0.6);
+                    let post_z = (span_opening * 0.5 - 0.12).max(0.6);
 
                     let post_mat = materials.add(StandardMaterial {
                         base_color: Color::srgb(0.32, 0.35, 0.40),
@@ -909,73 +979,92 @@ fn spawn_exit_visual(
                         ..default()
                     });
 
-                    // Twin street-end bollards + tall arch posts + overhead street frame
-                    let bollard_mesh = meshes.add(build_flat_shaded_cuboid(0.22, 1.05, 0.22));
-                    let arch_post_mesh = meshes.add(build_flat_shaded_cuboid(0.14, 2.70, 0.14));
-                    let beacon_cap_mesh = meshes.add(build_flat_shaded_cuboid(0.24, 0.18, 0.24));
-                    for side in [-1.0_f32, 1.0_f32] {
-                        node.spawn((
-                            Mesh3d(bollard_mesh.clone()),
-                            MeshMaterial3d(post_mat.clone()),
-                            Transform::from_xyz(edge_offset_x - outward_sign * 0.28, 0.525, side * (post_z - 0.24)),
+                    node.spawn((
+                        Transform::from_rotation(Quat::from_rotation_y(arch_yaw_rad)),
+                        Visibility::Inherited,
+                    ))
+                    .with_children(|street| {
+                        // Twin street-end bollards + tall arch posts + overhead street frame
+                        let bollard_mesh = meshes.add(build_flat_shaded_cuboid(0.22, 1.05, 0.22));
+                        let arch_post_mesh = meshes.add(build_flat_shaded_cuboid(0.14, 2.70, 0.14));
+                        let beacon_cap_mesh =
+                            meshes.add(build_flat_shaded_cuboid(0.24, 0.18, 0.24));
+                        for side in [-1.0_f32, 1.0_f32] {
+                            street.spawn((
+                                Mesh3d(bollard_mesh.clone()),
+                                MeshMaterial3d(post_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x - outward_sign * 0.28,
+                                    0.525,
+                                    side * (post_z - 0.24),
+                                ),
+                            ));
+                            street.spawn((
+                                TerrainExitHighlight {
+                                    exit_id: exit.id,
+                                    material: beacon_hl_mat.clone(),
+                                    is_beacon: true,
+                                    state: initial_state,
+                                },
+                                Mesh3d(beacon_cap_mesh.clone()),
+                                MeshMaterial3d(beacon_hl_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x - outward_sign * 0.28,
+                                    1.14,
+                                    side * (post_z - 0.24),
+                                ),
+                            ));
+                            street.spawn((
+                                Mesh3d(arch_post_mesh.clone()),
+                                MeshMaterial3d(post_mat.clone()),
+                                Transform::from_xyz(edge_offset_x, 1.35, side * post_z),
+                            ));
+                        }
+                        // Overhead gantry beam + street exit beacon bar
+                        street.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                0.18,
+                                0.16,
+                                post_z * 2.0 + 0.16,
+                            ))),
+                            MeshMaterial3d(post_mat),
+                            Transform::from_xyz(edge_offset_x, 2.74, 0.0),
                         ));
-                        node.spawn((
+                        street.spawn((
                             TerrainExitHighlight {
                                 exit_id: exit.id,
                                 material: beacon_hl_mat.clone(),
                                 is_beacon: true,
                                 state: initial_state,
                             },
-                            Mesh3d(beacon_cap_mesh.clone()),
-                            MeshMaterial3d(beacon_hl_mat.clone()),
-                            Transform::from_xyz(edge_offset_x - outward_sign * 0.28, 1.14, side * (post_z - 0.24)),
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(0.16, 0.20, 1.60))),
+                            MeshMaterial3d(beacon_hl_mat),
+                            Transform::from_xyz(edge_offset_x - outward_sign * 0.14, 2.54, 0.0),
                         ));
-                        node.spawn((
-                            Mesh3d(arch_post_mesh.clone()),
-                            MeshMaterial3d(post_mat.clone()),
-                            Transform::from_xyz(edge_offset_x, 1.35, side * post_z),
-                        ));
-                    }
-                    // Overhead gantry beam + street exit beacon bar
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(
-                            0.18,
-                            0.16,
-                            post_z * 2.0 + 0.16,
-                        ))),
-                        MeshMaterial3d(post_mat),
-                        Transform::from_xyz(edge_offset_x, 2.74, 0.0),
-                    ));
-                    node.spawn((
-                        TerrainExitHighlight {
-                            exit_id: exit.id,
-                            material: beacon_hl_mat.clone(),
-                            is_beacon: true,
-                            state: initial_state,
-                        },
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(0.16, 0.20, 1.60))),
-                        MeshMaterial3d(beacon_hl_mat),
-                        Transform::from_xyz(edge_offset_x - outward_sign * 0.14, 2.54, 0.0),
-                    ));
 
-                    // Open street crosswalk apron outside the alley mouth
-                    node.spawn((
-                        Mesh3d(meshes.add(build_flat_shaded_cuboid(2.20, 0.036, zone_d + 1.2))),
-                        MeshMaterial3d(street_mat),
-                        Transform::from_xyz(edge_offset_x + outward_sign * 1.18, -0.018, 0.0),
-                    ));
-                    let stripe_mesh = meshes.add(build_flat_shaded_cuboid(1.20, 0.012, 0.28));
-                    for idx in -2..=2 {
-                        node.spawn((
-                            Mesh3d(stripe_mesh.clone()),
-                            MeshMaterial3d(stripe_mat.clone()),
-                            Transform::from_xyz(
-                                edge_offset_x + outward_sign * 0.90,
-                                0.008,
-                                (idx as f32) * 0.62,
-                            ),
+                        // Open street crosswalk apron outside the alley mouth
+                        street.spawn((
+                            Mesh3d(meshes.add(build_flat_shaded_cuboid(
+                                2.20,
+                                0.036,
+                                span_opening + 1.2,
+                            ))),
+                            MeshMaterial3d(street_mat),
+                            Transform::from_xyz(edge_offset_x + outward_sign * 1.18, -0.018, 0.0),
                         ));
-                    }
+                        let stripe_mesh = meshes.add(build_flat_shaded_cuboid(1.20, 0.012, 0.28));
+                        for idx in -2..=2 {
+                            street.spawn((
+                                Mesh3d(stripe_mesh.clone()),
+                                MeshMaterial3d(stripe_mat.clone()),
+                                Transform::from_xyz(
+                                    edge_offset_x + outward_sign * 0.90,
+                                    0.008,
+                                    (idx as f32) * 0.62,
+                                ),
+                            ));
+                        }
+                    });
                 }
             }
         });
@@ -2127,7 +2216,22 @@ pub fn sync_3d_world_visuals(
 /// discovered exit zone outlines, forward-FOV range markers, `±55°` FOV boundary rays,
 /// blind-spot warning arcs, and replay trail.
 pub fn draw_dojo_and_range_gizmos(mut gizmos: Gizmos, client: Res<ClientState>) {
-    let terrain = &client.world.terrain;
+    let replay_frame = if client.is_replay_mode() {
+        client.active_replay_frame()
+    } else {
+        None
+    };
+    let terrain_owned: TerrainMap;
+    let terrain: &TerrainMap = if let Some(frame) = replay_frame {
+        if frame.terrain_preset == client.world.terrain.preset {
+            &client.world.terrain
+        } else {
+            terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+            &terrain_owned
+        }
+    } else {
+        &client.world.terrain
+    };
     let min_x = terrain.bounds_min.x;
     let max_x = terrain.bounds_max.x;
     let min_z = -terrain.bounds_max.y;
@@ -2160,11 +2264,6 @@ pub fn draw_dojo_and_range_gizmos(mut gizmos: Gizmos, client: Res<ClientState>) 
     }
 
     // 1b. Discovered exit floor perimeter gizmo (never drawn for undiscovered exits)
-    let replay_frame = if client.is_replay_mode() {
-        client.active_replay_frame()
-    } else {
-        None
-    };
     for exit in &terrain.exits {
         let (discovered, blocked) = if let Some(frame) = replay_frame {
             let disc = frame.discovered_exit_ids.contains(&exit.id);

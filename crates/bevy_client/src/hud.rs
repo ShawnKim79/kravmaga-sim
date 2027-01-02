@@ -1272,10 +1272,11 @@ pub fn handle_keyboard_and_scroll_input(
                 return;
             }
         }
-        if keys.just_pressed(KeyCode::ArrowUp)
-            || keys.just_pressed(KeyCode::ArrowDown)
-            || keys.just_pressed(KeyCode::KeyT)
-        {
+        if keys.just_pressed(KeyCode::ArrowUp) {
+            client.cycle_terrain_preset_prev();
+            return;
+        }
+        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyT) {
             client.cycle_terrain_preset();
             return;
         }
@@ -2672,8 +2673,15 @@ pub fn sync_hud_panels(
                     } else {
                         String::new()
                     };
+                    let terrain_owned;
+                    let terrain_ref = if frame.terrain_preset == client.world.terrain.preset {
+                        &client.world.terrain
+                    } else {
+                        terrain_owned = TerrainMap::from_preset(frame.terrain_preset);
+                        &terrain_owned
+                    };
                     let terrain_tag = format_terrain_preset(frame.terrain_preset, locale);
-                    let exit_tag = if frame.terrain_preset == TerrainPreset::OpenField {
+                    let exit_tag = if !terrain_ref.has_exits() {
                         match locale {
                             UiLocale::Ko => "출구: 없음".to_string(),
                             UiLocale::En => "Exits: N/A".to_string(),

@@ -473,6 +473,15 @@ impl ClientState {
         }
     }
 
+    pub fn cycle_terrain_preset_prev(&mut self) {
+        let prev = prev_terrain_preset(self.terrain_preset);
+        if self.is_title_phase() {
+            self.select_title_terrain(prev);
+        } else {
+            self.restart_with_terrain(prev);
+        }
+    }
+
     pub fn start_combat_from_title(&mut self) {
         self.world = SimulationWorld::preset_scenario_with_terrain(
             self.enemy_count_preset,
@@ -1081,6 +1090,15 @@ pub const fn next_terrain_preset(preset: TerrainPreset) -> TerrainPreset {
     }
 }
 
+/// Cycles terrain presets in reverse order: `OpenField -> AlleyDeadEnd -> RoomWithDoor -> OpenField`.
+pub const fn prev_terrain_preset(preset: TerrainPreset) -> TerrainPreset {
+    match preset {
+        TerrainPreset::OpenField => TerrainPreset::AlleyDeadEnd,
+        TerrainPreset::RoomWithDoor => TerrainPreset::OpenField,
+        TerrainPreset::AlleyDeadEnd => TerrainPreset::RoomWithDoor,
+    }
+}
+
 /// Converts a signed relative bearing in `[-180, 180]` degrees into a cardinal [`Direction`].
 pub fn relative_direction_from_bearing(bearing_deg: f32) -> Direction {
     if bearing_deg.abs() <= 45.0 {
@@ -1094,8 +1112,36 @@ pub fn relative_direction_from_bearing(bearing_deg: f32) -> Direction {
     }
 }
 
+/// Outward escape direction for an [`ExitZone`] touching a terrain boundary edge, matching
+/// `game_core::combat::find_exit_blocking_enemy`.
+fn exit_escape_direction(exit: &ExitZone, terrain: &TerrainMap) -> Option<SimVec2> {
+    let min = exit.min();
+    let max = exit.max();
+    const EDGE_EPS: f32 = 0.05;
+    let mut dir = SimVec2::ZERO;
+    if min.x <= terrain.bounds_min.x + EDGE_EPS {
+        dir.x -= 1.0;
+    }
+    if max.x >= terrain.bounds_max.x - EDGE_EPS {
+        dir.x += 1.0;
+    }
+    if min.y <= terrain.bounds_min.y + EDGE_EPS {
+        dir.y -= 1.0;
+    }
+    if max.y >= terrain.bounds_max.y - EDGE_EPS {
+        dir.y += 1.0;
+    }
+    if dir.length() > 1e-4 {
+        Some(dir.normalize_or_x())
+    } else {
+        None
+    }
+}
+
 /// Checks whether an active, upright enemy in a [`ReplayFrame`] blocks the player's corridor
-/// to `exit` on `terrain` (used to sync 3D exit warning highlights and replay HUD).
+/// to `exit` on `terrain` (used to sync 3D exit warning highlights and replay HUD), mirroring
+/// `game_core::combat::find_exit_blocking_enemy` including trailing-pursuer exclusion inside
+/// boundary exits (`forward_proj >= -0.10`).
 pub fn find_replay_exit_blocking_enemy(
     frame: &ReplayFrame,
     exit: &ExitZone,
@@ -1104,6 +1150,7 @@ pub fn find_replay_exit_blocking_enemy(
     let player_pos = frame.player_pos;
     let entry_point = exit.closest_point(player_pos);
     let inside_exit = exit.contains(player_pos);
+    let escape_dir = exit_escape_direction(exit, terrain);
     let seg = entry_point - player_pos;
     let len_sq = seg.x * seg.x + seg.y * seg.y;
 
@@ -1122,8 +1169,18 @@ pub fn find_replay_exit_blocking_enemy(
                 return false;
             }
             if inside_exit {
-                return enemy.pos.distance(player_pos) <= EXIT_PATH_BLOCK_RADIUS_M
-                    && terrain.has_line_of_sight(player_pos, enemy.pos);
+                if enemy.pos.distance(player_pos) > EXIT_PATH_BLOCK_RADIUS_M {
+                    return false;
+                }
+                if !terrain.has_line_of_sight(player_pos, enemy.pos) {
+                    return false;
+                }
+                if let Some(dir) = escape_dir {
+                    let rel = enemy.pos - player_pos;
+                    let forward_proj = rel.x * dir.x + rel.y * dir.y;
+                    return forward_proj >= -0.10;
+                }
+                return true;
             }
             if len_sq > 1e-6 {
                 let rel = enemy.pos - player_pos;

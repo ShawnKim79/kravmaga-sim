@@ -4258,3 +4258,102 @@ fn exit_discovery_blocking_attrition_and_replay_sync_3d_highlights_and_hud() {
         "Replay frame 2 must show DiscoveredClear in 3D"
     );
 }
+
+#[test]
+fn replay_exit_blocking_excludes_trailing_pursuer_inside_exit_matching_game_core() {
+    use crate::scene::{ExitHighlightState, TerrainExitHighlight};
+    use crate::state::find_replay_exit_blocking_enemy;
+    use game_core::combat::find_exit_blocking_enemy;
+    use game_core::terrain::TerrainPreset;
+
+    // 1. RoomWithDoor (West exit at x=-4.05, escape dir = -X):
+    //    Player inside exit at (-3.95, 0.0), pursuer trailing 0.70m behind at (-3.25, 0.0).
+    let mut room = SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::RoomWithDoor);
+    room.player.pos = SimVec2::new(-3.95, 0.0);
+    room.player.look_angle_deg = 180.0;
+    room.enemies[0].pos = SimVec2::new(-3.25, 0.0);
+    room.update_exit_discovery();
+    let room_exit = &room.terrain.exits[0];
+    assert_eq!(
+        find_exit_blocking_enemy(room.player.pos, &room.enemies, room_exit, &room.terrain),
+        None,
+        "game_core must allow escaping past a trailing pursuer inside RoomWithDoor exit"
+    );
+    room.tick += 1;
+    let tick = room.tick;
+    let player = room.player.clone();
+    let enemies = room.enemies.clone();
+    let terrain = room.terrain.clone();
+    room.replay
+        .record_with_terrain(tick, &player, &enemies, &terrain, 0);
+    let room_frame = room.replay.frames().last().unwrap();
+    assert_eq!(
+        find_replay_exit_blocking_enemy(room_frame, room_exit, &room.terrain),
+        None,
+        "Replay exit blocker must match game_core and exclude trailing pursuer behind -X exit"
+    );
+
+    // 2. AlleyDeadEnd (East exit at x=+5.90, escape dir = +X):
+    //    Player inside exit at (5.45, 0.0), pursuer trailing 0.70m behind at (4.75, 0.0).
+    let mut alley = SimulationWorld::preset_scenario_with_terrain(1, TerrainPreset::AlleyDeadEnd);
+    alley.player.pos = SimVec2::new(5.45, 0.0);
+    alley.player.look_angle_deg = 0.0;
+    alley.enemies[0].pos = SimVec2::new(4.75, 0.0);
+    alley.update_exit_discovery();
+    let alley_exit = &alley.terrain.exits[0];
+    assert_eq!(
+        find_exit_blocking_enemy(alley.player.pos, &alley.enemies, alley_exit, &alley.terrain),
+        None
+    );
+    alley.tick += 1;
+    let tick = alley.tick;
+    let player = alley.player.clone();
+    let enemies = alley.enemies.clone();
+    let terrain = alley.terrain.clone();
+    alley
+        .replay
+        .record_with_terrain(tick, &player, &enemies, &terrain, 0);
+    let alley_frame = alley.replay.frames().last().unwrap();
+    assert_eq!(
+        find_replay_exit_blocking_enemy(alley_frame, alley_exit, &alley.terrain),
+        None,
+        "Replay exit blocker must exclude trailing pursuer behind +X alley exit"
+    );
+
+    // Enemy positioned directly ahead along the escape direction (+X) inside the exit still blocks
+    alley.enemies[0].pos = SimVec2::new(5.95, 0.0);
+    alley.tick += 1;
+    let tick = alley.tick;
+    let player = alley.player.clone();
+    let enemies = alley.enemies.clone();
+    let terrain = alley.terrain.clone();
+    alley
+        .replay
+        .record_with_terrain(tick, &player, &enemies, &terrain, 0);
+    let blocked_frame = alley.replay.frames().last().unwrap();
+    assert_eq!(
+        find_replay_exit_blocking_enemy(blocked_frame, alley_exit, &alley.terrain),
+        Some(1)
+    );
+
+    // Verify 3D Replay renders DiscoveredClear (not DiscoveredBlocked) on the RoomWithDoor VictoryEscape frame
+    room.outcome = GameOutcome::VictoryEscape;
+    let mut client = ClientState::from_world(room);
+    client.replay.playing = false;
+    client.replay.cursor = client.world.replay.frames().len() - 1;
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, HierarchyPlugin, TransformPlugin))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_plugins(CoreScenePlugin)
+        .insert_resource(client);
+    app.update();
+    app.update();
+    assert!(
+        app.world_mut()
+            .query::<&TerrainExitHighlight>()
+            .iter(app.world())
+            .all(|h| h.state == ExitHighlightState::DiscoveredClear),
+        "3D Replay on VictoryEscape frame with trailing pursuer must stay DiscoveredClear"
+    );
+}
